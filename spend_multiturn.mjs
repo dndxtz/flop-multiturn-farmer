@@ -413,7 +413,15 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   let scanFrom;
   let lastLogAt = 0;
   for (;;) {
-    const { block, channel } = await rt.snapshot(channelId);
+    let snap;
+    try {
+      snap = await rt.snapshot(channelId);
+    } catch (wsErr) {
+      console.log(`   [allowance] WS reconnect (${String(wsErr?.message || wsErr).slice(0, 60)}) — waiting 6s...`);
+      await sleep(6000);
+      continue;
+    }
+    const { block, channel } = snap;
     if (!channel || channel.state !== 'Open') throw new Error('Channel is no longer Open before settlement');
     const cap = channel.snapshotCap === null || channel.currentCap === null
       ? 0n : (channel.snapshotCap < channel.currentCap ? channel.snapshotCap : channel.currentCap);
