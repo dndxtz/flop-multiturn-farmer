@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// init_did.mjs — Buat identitas Ed25519 terenkripsi (~/.technocore/identity.pem)
-// sekaligus keystore Polkadot (~/.flop/keystore.json) dalam 1 perintah (nol Python).
+// init_did.mjs — Create an encrypted Ed25519 identity (~/.technocore/identity.pem)
+// and matching Polkadot JSON keystore (~/.flop/keystore.json) in one command.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -49,20 +49,12 @@ function promptHidden(label) {
     let buf = '';
     const onData = (ch) => {
       if (ch === '\r' || ch === '\n' || ch === '\u0004') {
-        stdin.setRawMode(false);
-        stdin.pause();
-        stdin.removeListener('data', onData);
-        process.stdout.write('\n');
-        resolve(buf);
+        stdin.setRawMode(false); stdin.pause(); stdin.removeListener('data', onData);
+        process.stdout.write('\n'); resolve(buf);
       } else if (ch === '\u0003') {
-        stdin.setRawMode(false);
-        process.stdout.write('\n');
-        process.exit(130);
-      } else if (ch === '\u007f' || ch === '\b') {
-        buf = buf.slice(0, -1);
-      } else {
-        buf += ch;
-      }
+        stdin.setRawMode(false); process.stdout.write('\n'); process.exit(130);
+      } else if (ch === '\u007f' || ch === '\b') buf = buf.slice(0, -1);
+      else buf += ch;
     };
     stdin.on('data', onData);
   });
@@ -83,24 +75,24 @@ async function main() {
   const ksPath = path.join(os.homedir(), '.flop', 'keystore.json');
 
   if (fs.existsSync(keyPath)) {
-    console.error(`STOP: Identitas sudah ada di ${keyPath}. Jangan timpa DID lama!`);
+    console.error(`STOP: Identity already exists at ${keyPath}. Refusing to overwrite!`);
     process.exit(1);
   }
 
   const cli = findFlopCli();
   if (!cli) {
-    console.error('ERROR: @flop-labs/cli belum terpasang. Jalankan `npm install` dulu.');
+    console.error('ERROR: @flop-labs/cli not installed. Run `npm install` first.');
     process.exit(1);
   }
 
-  const pass = await promptHidden('Password baru (min 12 karakter, BUKAN seed phrase wallet utama): ');
+  const pass = await promptHidden('New passphrase (min 12 chars, do NOT reuse a mainnet seed phrase): ');
   if (pass.length < 12) {
-    console.error('ERROR: Password minimal 12 karakter.');
+    console.error('ERROR: Passphrase must be at least 12 characters.');
     process.exit(1);
   }
-  const confirm = await promptHidden('Ulangi password: ');
+  const confirm = await promptHidden('Confirm passphrase: ');
   if (pass !== confirm) {
-    console.error('ERROR: Password tidak cocok.');
+    console.error('ERROR: Passphrases do not match.');
     process.exit(1);
   }
 
@@ -123,20 +115,20 @@ async function main() {
     env, encoding: 'utf8', timeout: 60_000,
   });
   if (imp.status !== 0) {
-    console.error('ERROR membuat keystore:', (imp.stderr || imp.stdout).slice(-300));
+    console.error('ERROR creating keystore:', (imp.stderr || imp.stdout).slice(-300));
     process.exit(1);
   }
   fs.chmodSync(ksPath, 0o600);
 
   console.log('\n=================================================');
-  console.log('IDENTITAS BARU BERHASIL DIBUAT!');
+  console.log('NEW IDENTITY CREATED SUCCESSFULLY!');
   console.log(`DID            : ${did}`);
-  console.log(`Alamat SS58    : ${ss58}`);
+  console.log(`SS58 Address   : ${ss58}`);
   console.log(`Identity PEM   : ${keyPath} (chmod 600)`);
   console.log(`Keystore JSON  : ${ksPath} (chmod 600)`);
   console.log('=================================================');
-  console.log('CATAT password kamu & backup file di atas. Jangan pernah commit/share!');
-  console.log('Langkah berikutnya: node claim_async.mjs');
+  console.log('Back up both files and record your passphrase safely. Never commit or share them!');
+  console.log('Next step: node claim_async.mjs --tries 120');
 }
 
 main().catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });

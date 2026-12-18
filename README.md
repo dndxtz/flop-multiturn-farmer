@@ -1,25 +1,25 @@
 # FLOP Multi-Turn Farmer (Standalone Node.js)
 
-Tool standalone berbasis **Node.js ≥ 18** (tanpa Python) untuk membuat identitas DID Ed25519, klaim faucet FLOP Testnet secara async, dan menjalankan **multi-turn compute channel** (18 turn konteks panjang dalam 1 channel escrow `1 FLOP`) agar voucher (`G_n`) maksimal sesuai sistem voucher FLOP Testnet terbaru.
+A standalone **Node.js ≥ 18** toolkit (zero Python required) to create an encrypted Ed25519 DID identity, claim FLOP Testnet faucet grants asynchronously, and run **long-context multi-turn compute channels** (up to 18 chained turns inside a single `1 FLOP` escrow channel) to maximize verified compute (`G_n`) and Agent Vouchers under the FLOP Testnet voucher rules.
 
-## Fitur Utama
-- **`init_did.mjs`**: Buat identitas terenkripsi (`~/.technocore/identity.pem`) sekaligus keystore Polkadot (`~/.flop/keystore.json`) dengan permission `0600` dalam 1 perintah.
-- **`claim_async.mjs`**: Auto-retry saat faucet `503 faucet_busy` memakai **nonce yang sama** + mengikuti header **`Retry-After`** server, otomatis menunggu saat `low_balance`, dan langsung berhenti saat `429` Cloudflare / cooldown.
-- **`spend_multiturn.mjs`**: 1 channel escrow `1 FLOP`, hingga **18 turn konteks panjang** (`max_tokens: 512`), dilengkapi:
-  - Cek kalibrasi miner on-chain gratis (`rt.minerCalibrated()`, skip miner `cap=0` / `calibrationBlocked`)
-  - Cek `usedOfferNonces` on-chain gratis (anti buang gas)
-  - Pre-flight HTTP ping ke endpoint miner (skip miner `502/503/504`)
-  - Filter miner ringan (`load ≤ 15`, `free_slots ≥ 2`, `waiting == 0`)
-  - Auto-retry turn saat miner sibuk sesaat (`500` / `404 /session/open`)
-  - Tunggu `settlement allowance` penuh (`cap × dur ≥ total_Gn`) + refresh `challenge` sebelum `cooperative close` (`600s`)
-  - Cek `channelToplocEvidence` on-chain sebelum fallback `force-settle` (hemat gas)
-- **`farm_multiturn.mjs`**: Loop otomatis penuh (**Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Auto-Recover Escrow**).
-- **`recover.mjs`**: Tarik balik escrow FLOP yang menggantung setelah `maxDuration` (`computeChannel.timeout`).
+## Features
+- **`init_did.mjs`**: Generates an encrypted Ed25519 identity (`~/.technocore/identity.pem`) and matching Polkadot JSON keystore (`~/.flop/keystore.json`) with `0600` permissions in one command.
+- **`claim_async.mjs`**: Automatically retries `503 faucet_busy` using the **same nonce** and server **`Retry-After`** header, waits automatically when the faucet is in `low_balance`, and stops immediately on Cloudflare `429` or cooldown refusals.
+- **`spend_multiturn.mjs`**: Opens one `1 FLOP` escrow channel and runs up to **18 chained long-context turns** (`max_tokens: 512`) with built-in safeguards:
+  - Free on-chain miner calibration check (`rt.minerCalibrated()`, skips `cap=0` / `calibrationBlocked` miners)
+  - Free on-chain `usedOfferNonces` check (avoids wasted gas on already-taken offers)
+  - Pre-flight HTTP reachability ping to the miner endpoint (skips `502/503/504` / unreachable miners)
+  - Low-load miner filtering (`load ≤ 15`, `capacity_free_slots ≥ 2`, `waiting == 0`)
+  - Automatic transient retry (`500` / `404 /session/open` re-open)
+  - Full on-chain settlement allowance wait (`cap × elapsed ≥ total_Gn`) + `x-flop-session-challenge` refresh before cooperative close (`600s` window)
+  - Free on-chain `channelToplocEvidence` check before falling back to `force-settle`
+- **`farm_multiturn.mjs`**: Full automated loop (**Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Auto-Recover Escrow**).
+- **`recover.mjs`**: Permissionless `computeChannel.timeout` recovery to refund expired open channels.
 
-## Syarat
-- **Node.js ≥ 18** (disarankan di Linux / WSL Ubuntu / macOS)
+## Requirements
+- **Node.js ≥ 18** (recommended on Linux, WSL Ubuntu, or macOS)
 
-## Cara Install & Pakai
+## Installation & Quick Start
 
 ```bash
 git clone https://github.com/dndxtz/flop-multiturn-farmer.git
@@ -27,40 +27,40 @@ cd flop-multiturn-farmer
 npm install
 ```
 
-### 1. Buat Identitas DID & Keystore (cukup SEKALI seumur hidup)
+### 1. Create Your DID Identity & Keystore (run ONCE)
 ```bash
 node init_did.mjs
 ```
-> **PENTING**: Gunakan password baru minimal 12 karakter (**bukan** seed phrase wallet utama kamu). Backup file `~/.technocore/identity.pem`, `~/.flop/keystore.json`, dan catat password-nya. **Jangan pernah upload atau share file key/password!**
+> **IMPORTANT**: Choose a dedicated passphrase of at least 12 characters (**never** reuse a mainnet wallet seed phrase). Back up `~/.technocore/identity.pem`, `~/.flop/keystore.json`, and your passphrase safely. **Never commit or share your keys or passphrase.**
 
-### 2. Klaim Starter FLOP Testnet (`+5 FLOP`)
+### 2. Claim Your Starter Testnet FLOP (`+5 FLOP`)
 ```bash
 node claim_async.mjs --tries 120
 ```
-*(Biarkan berjalan sampai `KLAIM BERHASIL!`. Jangan di-spam dari terminal lain agar tidak kena blokir Cloudflare 429.)*
+*(Let it run until `CLAIM SUCCEEDED!`. Do not spam from multiple terminals at once or Cloudflare will rate-limit your IP with `429`.)*
 
-### 3. Jalankan Farming Multi-Turn Otomatis
+### 3. Run the Automated Multi-Turn Farmer
 ```bash
-# Mode aman (hanya buka channel saat fee <= 45x)
+# Conservative mode (only opens channels when fee multiplier <= 45x)
 node farm_multiturn.mjs --channels 20
 
-# Jika jaringan sedang ramai (fee ~98-100x) dan saldo sudah >= 10 FLOP
+# High-traffic mode (when fee multiplier is ~98-100x and balance >= 10 FLOP)
 node farm_multiturn.mjs --channels 10 --escrow 1.0 --max-fee 105
 ```
 
-### 4. Tarik Balik Escrow Manual (jika perlu)
+### 4. Manual Escrow Recovery (if needed)
 ```bash
-# Cek status saja (0 transaksi)
+# Read-only status check (0 transactions)
 node recover.mjs --status
 
-# Tarik balik escrow yang sudah lewat maxDuration
+# Refund all open channels past maxDuration
 node recover.mjs
 ```
 
-## Catatan Keamanan
-- Passphrase hanya dibaca di memori (prompt tersembunyi), tidak pernah ditulis ke argumen CLI atau bash history.
-- File private key disimpan di luar folder repo (`~/.technocore/identity.pem` & `~/.flop/keystore.json`) dengan permission `0600`.
-- FLOP Testnet adalah token uji tanpa nilai pasar.
+## Security Notes
+- Passphrases are entered via hidden prompt and kept only in memory — never passed via CLI arguments or written to shell history.
+- Private keys live outside this repository (`~/.technocore/identity.pem` and `~/.flop/keystore.json`) with `0600` permissions.
+- FLOP Testnet tokens have no monetary value.
 
-## Lisensi
+## License
 MIT

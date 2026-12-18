@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// claim_async.mjs — Async auto-retry Testnet FLOP faucet claimer (nol dependency, Node >= 18).
-// Pola aman:
-//   * Passphrase TIDAK pernah lewat argumen CLI (baca dari --passphrase-file, env TECHNOCORE_PASS, atau prompt tersembunyi).
-//   * Cek /chain (verifikasi network=testnet + genesisHash) sebelum signing.
-//   * 503 faucet_busy -> retry dengan NONCE SAMA sesuai header Retry-After server (~30 dtk).
-//   * 429 Cloudflare / ip_cooldown / agent_spend_missing -> STOP segera (tidak memperparah throttle).
-//   * Tampilkan ringkasan saldo sebelum & sesudah + jumlah percobaan.
+// claim_async.mjs — Async auto-retry FLOP Testnet faucet claimer (zero extra dependencies, Node >= 18).
+// Safety design:
+//   * Passphrase is NEVER passed via CLI args (reads --passphrase-file, TECHNOCORE_PASS env, or hidden prompt).
+//   * Verifies /chain (network=testnet + genesisHash) before signing.
+//   * Retries 503 faucet_busy with the SAME nonce honoring the server Retry-After header (~30s).
+//   * Stops immediately on Cloudflare 429 / ip_cooldown / agent_spend_missing to avoid throttling.
+//   * Displays before/after balance and retry summary.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -137,7 +137,7 @@ function parseArgs(argv) {
     else if (a === '--nonce' && argv[i + 1]) opts.nonce = String(argv[++i]);
     else if (a === '--status') opts.statusOnly = true;
     else if (a === '-h' || a === '--help') {
-      console.log('Pakai: node claim_async.mjs [--key PATH] [--passphrase-file PATH] [--tries N] [--nonce N] [--status]');
+      console.log('Usage: node claim_async.mjs [--key PATH] [--passphrase-file PATH] [--tries N] [--nonce N] [--status]');
       process.exit(0);
     }
   }
@@ -147,7 +147,7 @@ function parseArgs(argv) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(opts.key)) {
-    console.error(`Identity tidak ditemukan: ${opts.key}\nJalankan init dulu: node init_did.mjs`);
+    console.error(`Identity not found: ${opts.key}\nRun init first: node init_did.mjs`);
     process.exit(1);
   }
 
@@ -156,14 +156,14 @@ async function main() {
     pass = fs.readFileSync(opts.passphraseFile, 'utf8').replace(/\r?\n$/, '');
   }
   if (!pass) {
-    pass = await promptHidden(`Passphrase untuk ${opts.key}: `);
+    pass = await promptHidden(`Passphrase for ${opts.key}: `);
   }
 
   let priv;
   try {
     priv = crypto.createPrivateKey({ key: fs.readFileSync(opts.key), passphrase: pass, format: 'pem' });
   } catch (e) {
-    console.error(`Gagal decrypt identity (${e.code || e.message}) — cek passphrase kamu.`);
+    console.error(`Failed to decrypt identity (${e.code || e.message}) — check your passphrase.`);
     process.exit(1);
   }
 
@@ -179,14 +179,14 @@ async function main() {
   ]);
 
   if (chainRes.status !== 200 || chainRes.json.network !== 'testnet' || !chainRes.json.genesisHash) {
-    console.error(`Gagal verifikasi /chain testnet (HTTP ${chainRes.status}, network=${chainRes.json?.network}). Berhenti demi keamanan.`);
+    console.error(`Failed to verify testnet /chain (HTTP ${chainRes.status}, network=${chainRes.json?.network}). Aborting for safety.`);
     process.exit(1);
   }
 
   const genesis = chainRes.json.genesisHash;
   const f = limRes.json?.faucet || {};
-  console.log(`Alamat SS58    : ${address}`);
-  console.log(`Saldo sebelum  : ${balBefore.toFixed(4)} FLOP`);
+  console.log(`SS58 Address   : ${address}`);
+  console.log(`Balance before : ${balBefore.toFixed(4)} FLOP`);
   console.log(`Faucet         : status=${f.status ?? '?'} · pending=${f.pendingGrants ?? '?'}`);
   if (spend) {
     const spentFlop = Number(BigInt(spend.totalSpentRaw || 0)) / 1e18;
@@ -194,29 +194,29 @@ async function main() {
   }
 
   if (opts.statusOnly) {
-    console.log('\n(--status: tidak mengirim klaim)');
+    console.log('\n(--status: no claim sent)');
     return;
   }
 
-  // Jika faucet sedang low_balance / belum open, pantau GET /limits tiap 60 dtk (aman, bukan spam POST)
+  // If faucet is low_balance / not open, poll GET /limits every 60s (safe, no POST spam)
   let waitLow = 0;
   let curStatus = f.status;
   while (curStatus && curStatus !== 'open') {
     waitLow++;
     const nowStr = new Date().toLocaleTimeString('id-ID', { hour12: false });
-    console.log(`[${nowStr}] Faucet sedang ${curStatus} (tunggu refill, cek #${waitLow}) — cek ulang /limits 60s lagi...`);
+    console.log(`[${nowStr}] Faucet is ${curStatus} (waiting for refill, check #${waitLow}) — re-checking /limits in 60s...`);
     await sleep(60_000);
     const l2 = await httpJson(`${FAUCET}/limits`);
     curStatus = l2.json?.faucet?.status || curStatus;
   }
-  if (waitLow > 0) console.log('Faucet sudah OPEN! Langsung klaim sekarang...');
+  if (waitLow > 0) console.log('Faucet is OPEN! Starting claim now...');
 
   const nonce = opts.nonce || String(Date.now());
   const msg = Buffer.from(`flop-faucet-agent/v1|${genesis}|${address}|${nonce}`, 'utf8');
   const signature = '0x' + crypto.sign(null, msg, priv).toString('hex');
   const payload = { address, nonce, signature };
 
-  console.log(`\nMulai klaim async: nonce=${nonce} (maks ${opts.maxTries} percobaan, nonce SAMA di tiap retry 503)`);
+  console.log(`\nStarting async claim: nonce=${nonce} (max ${opts.maxTries} tries, SAME nonce on 503 retries)`);
   const startedAt = Date.now();
   let busyCount = 0;
 
@@ -226,13 +226,13 @@ async function main() {
 
     if (r.json.success || r.json.txHash || r.json.amount) {
       const elapsedMin = ((Date.now() - startedAt) / 60000).toFixed(1);
-      console.log(`\nKLAIM BERHASIL! +${r.json.amount ?? '?'} FLOP  tx=${r.json.txHash ?? '-'}`);
+      console.log(`\nCLAIM SUCCEEDED! +${r.json.amount ?? '?'} FLOP  tx=${r.json.txHash ?? '-'}`);
       await sleep(8000);
       const balAfter = await rpcBalance(address).catch(() => balBefore);
       console.log('------------------------------------------------');
-      console.log(`Saldo sebelum  : ${balBefore.toFixed(4)} FLOP`);
-      console.log(`Saldo sekarang : ${balAfter.toFixed(4)} FLOP (estimasi +${r.json.amount ?? '?'} FLOP)`);
-      console.log(`Percobaan      : ${busyCount}x 503 faucet_busy dalam ~${elapsedMin} menit (total ${attempt} req)`);
+      console.log(`Balance before : ${balBefore.toFixed(4)} FLOP`);
+      console.log(`Balance now    : ${balAfter.toFixed(4)} FLOP (est. +${r.json.amount ?? '?'} FLOP)`);
+      console.log(`Attempts       : ${busyCount}x 503 faucet_busy in ~${elapsedMin} min (total ${attempt} reqs)`);
       console.log(`Nonce          : ${nonce}`);
       console.log('------------------------------------------------');
       return;
@@ -240,7 +240,7 @@ async function main() {
 
     if (r.status === 429) {
       const ra = Number(r.headers.get('retry-after') || 0);
-      console.error(`STOP [429 Cloudflare]: Retry-After ${ra || '?'}s. Jangan retry — tunggu sampai cooldown selesai.`);
+      console.error(`STOP [429 Cloudflare]: Retry-After ${ra || '?'}s. Do not retry — wait until cooldown expires.`);
       process.exit(1);
     }
 
@@ -250,24 +250,24 @@ async function main() {
       const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
       const waitSec = ra > 0 ? ra : opts.defaultWaitSec;
       const waitMs = Math.max(3000, waitSec * 1000 + 500 + Math.random() * 2000);
-      console.log(`[${attempt}/${opts.maxTries}] 503 faucet_busy — tunggu ${(waitMs / 1000).toFixed(1)}s` +
-        (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' lalu ulang nonce SAMA...');
+      console.log(`[${attempt}/${opts.maxTries}] 503 faucet_busy — waiting ${(waitMs / 1000).toFixed(1)}s` +
+        (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' then retrying SAME nonce...');
       if (attempt < opts.maxTries) {
         await sleep(waitMs);
         continue;
       }
-      console.error(`Batas ${opts.maxTries} percobaan tercapai. Jalankan ulang nanti dengan --nonce ${nonce}.`);
+      console.error(`Reached max ${opts.maxTries} attempts. Resume later with --nonce ${nonce}.`);
       process.exit(1);
     }
 
     if (r.status === 0) {
-      console.log(`[${attempt}/${opts.maxTries}] Network timeout (${reason}) — tunggu 15s lalu cek ulang nonce SAMA...`);
+      console.log(`[${attempt}/${opts.maxTries}] Network timeout (${reason}) — waiting 15s then re-checking SAME nonce...`);
       if (attempt < opts.maxTries) { await sleep(15_000); continue; }
     }
 
-    console.error(`DITOLAK (HTTP ${r.status}): ${reason}`);
-    if (/cooldown/i.test(reason)) console.error('-> Tunggu 24 jam (atau ganti IP). Jangan retry.');
-    else if (/spend/i.test(reason)) console.error('-> Spend dulu min 0.5 FLOP settled (node spend_multiturn.mjs), baru klaim lagi.');
+    console.error(`REJECTED (HTTP ${r.status}): ${reason}`);
+    if (/cooldown/i.test(reason)) console.error('-> Wait 24h (or use another IP). Do not retry.');
+    else if (/spend/i.test(reason)) console.error('-> Settle at least 0.50 FLOP of inference first (node spend_multiturn.mjs), then claim again.');
     process.exit(1);
   }
 }

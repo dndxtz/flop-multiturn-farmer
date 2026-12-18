@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// farm_multiturn.mjs — Otomatisasi penuh loop 17 Des:
-//   Multi-Turn Spend (1 channel, 1 FLOP escrow, 20 turn nyambung -> settle)
-//   <-> Auto Refill Claim (async nonce sama + Retry-After, +10 FLOP s/d cap 100/hari)
+// farm_multiturn.mjs — Automated FLOP Testnet multi-turn farming loop:
+//   Multi-Turn Spend (1 channel, 1 FLOP escrow, up to 18 chained turns -> settle)
+//   <-> Auto Refill Claim (async same-nonce + Retry-After, +10 FLOP up to 100/24h cap)
 //
-// Passphrase cukup dimasukkan SEKALI di awal (tersembunyi, hanya di memori env child process).
+// Passphrase is entered ONCE via hidden prompt and kept in memory only.
 //
-// Pakai:
-//   node farm_multiturn.mjs                  # jalan otomatis sampai cap/batas (default maks 15 channel)
-//   node farm_multiturn.mjs --channels 5     # jalankan tepat 5 channel multi-turn lalu berhenti
+// Usage:
+//   node farm_multiturn.mjs                  # run automatically (default max 15 channels)
+//   node farm_multiturn.mjs --channels 5     # run 5 multi-turn channels then stop
 //   node farm_multiturn.mjs --escrow 1.0 --turns 18 --max-fee 45
 
 import fs from 'node:fs';
@@ -84,7 +84,7 @@ function parseArgs(argv) {
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, Number(argv[++i]));
     else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = Math.max(10, Number(argv[++i]));
     else if (a === '-h' || a === '--help') {
-      console.log('Pakai: node farm_multiturn.mjs [--channels 15] [--escrow 1.0] [--turns 18] [--max-fee 45]');
+      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 1.0] [--turns 18] [--max-fee 45]');
       process.exit(0);
     }
   }
@@ -125,13 +125,13 @@ function runNodeScript(scriptName, args, pass) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(opts.keystore)) {
-    console.error(`Keystore tidak ditemukan: ${opts.keystore}`);
+    console.error(`Keystore not found: ${opts.keystore}`);
     process.exit(1);
   }
 
   let pass = process.env.FLOP_KPASS || process.env.TECHNOCORE_PASS || '';
   if (!pass) {
-    pass = await promptHidden('Password DID/keystore (diminta sekali saja): ');
+    pass = await promptHidden('DID/keystore passphrase (prompted once): ');
   }
 
   await cryptoWaitReady();
@@ -140,19 +140,19 @@ async function main() {
   try {
     pair.decodePkcs8(pass);
   } catch (e) {
-    console.error(`Password salah (${e.message}).`);
+    console.error(`Invalid passphrase (${e.message}).`);
     process.exit(1);
   }
 
   const address = pair.address;
-  const minRunBal = opts.escrow + 0.55; // sisakan cadangan fee yang lega
+  const minRunBal = opts.escrow + 0.55; // keep safe fee buffer
   let channelsDone = 0;
   let claimsDone = 0;
   let consecutiveSpendFails = 0;
 
   console.log('======================================================');
-  console.log(`FARM MULTI-TURN OTOMATIS — ${address}`);
-  console.log(`Target : maks ${opts.channels} channel · escrow ${opts.escrow} FLOP · ${opts.turns} turn/channel`);
+  console.log(`AUTOMATED MULTI-TURN FARM — ${address}`);
+  console.log(`Target : max ${opts.channels} channels · escrow ${opts.escrow} FLOP · ${opts.turns} turns/channel`);
   console.log('======================================================');
 
   while (channelsDone < opts.channels) {
@@ -161,21 +161,21 @@ async function main() {
     const pend = chRes && Array.isArray(chRes.data) ? chRes.data.filter((c) => c.status === 'open').length : 0;
 
     if (pend >= 3) {
-      console.log(`\n[PENDING ${pend} channel >= 3] Tunggu & auto-recover via recover.mjs...`);
+      console.log(`\n[PENDING ${pend} channels >= 3] Waiting & auto-recovering via recover.mjs...`);
       runNodeScript('recover.mjs', ['--rpc', 'wss://testnet.flop.network', '--keystore', opts.keystore], pass);
       await sleep(60_000);
       continue;
     }
     if (pend > 0 && channelsDone > 0 && channelsDone % 2 === 0) {
-      console.log('\n[AUTO-RECOVER CHECK] Cek apakah channel lama sudah lewat maxDuration...');
+      console.log('\n[AUTO-RECOVER CHECK] Checking if older open channels passed maxDuration...');
       runNodeScript('recover.mjs', ['--rpc', 'wss://testnet.flop.network', '--keystore', opts.keystore], pass);
     }
 
     if (bal < minRunBal) {
-      console.log(`\n[SALDO ${bal.toFixed(4)} FLOP < ${minRunBal.toFixed(2)} FLOP] -> Otomatis klaim refill faucet...`);
+      console.log(`\n[BALANCE ${bal.toFixed(4)} FLOP < ${minRunBal.toFixed(2)} FLOP] -> Auto-claiming faucet refill...`);
       const cRes = runNodeScript('claim_async.mjs', ['--tries', String(opts.claimTries)], pass);
       if (cRes.status !== 0) {
-        console.log('-> Klaim refill belum tersedia / mencapai cap harian. Berhenti rapi.');
+        console.log('-> Refill claim unavailable or daily cap reached. Stopping cleanly.');
         break;
       }
       claimsDone++;
@@ -185,7 +185,7 @@ async function main() {
         if (rpcBalance(address) >= minRunBal) break;
       }
       if (rpcBalance(address) < minRunBal) {
-        console.log('-> Saldo belum cukup setelah klaim. Berhenti.');
+        console.log('-> Balance still insufficient after claim. Stopping.');
         break;
       }
       continue;
@@ -199,13 +199,13 @@ async function main() {
       const curFee = Number((feeRes.stdout || '').trim());
       if (Number.isFinite(curFee) && curFee > opts.maxFee) {
         const nowStr = new Date().toLocaleTimeString('id-ID', { hour12: false });
-        console.log(`[${nowStr}] Fee testnet ${curFee.toFixed(2)}x > batas ${opts.maxFee}x — tunggu gas turun 60s...`);
+        console.log(`[${nowStr}] Testnet fee ${curFee.toFixed(2)}x > ceiling ${opts.maxFee}x — waiting 60s for lower fees...`);
         await sleep(60_000);
         continue;
       }
     } catch {}
 
-    console.log(`\n>>> CHANNEL #${channelsDone + 1}/${opts.channels} | Saldo: ${bal.toFixed(4)} FLOP <<<`);
+    console.log(`\n>>> CHANNEL #${channelsDone + 1}/${opts.channels} | Balance: ${bal.toFixed(4)} FLOP <<<`);
     const sRes = runNodeScript('spend_multiturn.mjs', [
       '--escrow', String(opts.escrow),
       '--turns', String(opts.turns),
@@ -216,31 +216,31 @@ async function main() {
     if (sRes.status === 0) {
       channelsDone++;
       consecutiveSpendFails = 0;
-      console.log(`Channel #${channelsDone} selesai! Jeda 8 detik sebelum lanjut...`);
+      console.log(`Channel #${channelsDone} completed! Pausing 8s before next channel...`);
       await sleep(8000);
     } else {
       consecutiveSpendFails++;
-      console.log(`Spend gagal (${consecutiveSpendFails}/3).`);
+      console.log(`Spend failed (${consecutiveSpendFails}/3).`);
       if (consecutiveSpendFails >= 3) {
-        console.log('-> Gagal 3x berturut-turut, berhenti aman.');
+        console.log('-> Failed 3 times in a row, stopping safely.');
         break;
       }
-      console.log('Menunggu 30 detik sebelum coba lagi...');
+      console.log('Waiting 30s before retrying...');
       await sleep(30_000);
     }
   }
 
   const finalBal = rpcBalance(address);
   const vou = await fetchJson(`${READER}/api/accounts/${address}/vouchers`);
-  console.log('\n================ RINGKASAN FARM ================');
-  console.log(`Alamat SS58    : ${address}`);
-  console.log(`Channel sukses : ${channelsDone} channel`);
-  console.log(`Refill sukses  : ${claimsDone}x klaim`);
-  console.log(`Saldo akhir    : ${finalBal.toFixed(4)} FLOP`);
+  console.log('\n================ FARM SUMMARY ================');
+  console.log(`SS58 Address   : ${address}`);
+  console.log(`Channels OK    : ${channelsDone}`);
+  console.log(`Refills OK     : ${claimsDone}`);
+  console.log(`Final balance  : ${finalBal.toFixed(4)} FLOP`);
   if (vou) {
     const units = (vou.streams || []).reduce((a, s) => a + Number(BigInt(s.totalUnits || 0)) / 1e18, 0);
     const mints = (vou.streams || []).reduce((a, s) => a + Number(s.mints || 0), 0);
-    console.log(`Total Voucher  : ${units.toFixed(6)} unit (${mints} mint)`);
+    console.log(`Total Vouchers : ${units.toFixed(6)} units (${mints} mints)`);
   }
   console.log('================================================');
 }

@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// spend_multiturn.mjs — Multi-turn compute channel (1 channel, 15-20 turn konteks nyambung, escrow 1 FLOP)
-// Sesuai update FLOP Testnet 17 Des 2026: voucher dihitung dari komputasi nyata (G_n),
-// dibatasi oleh escrow. Multi-turn konteks nyambung memaksimalkan voucher per 1 FLOP!
+// spend_multiturn.mjs — Multi-turn compute channel (1 channel, up to 18 chained long-context turns, 1 FLOP escrow)
+// Built for FLOP Testnet G_n-metered voucher rules: long chained context maximizes verified compute per FLOP.
+
 //
-// Pakai:
-//   node spend_multiturn.mjs                     # 1 channel, escrow 1.0 FLOP, sampai 18 turn nyambung
-//   node spend_multiturn.mjs --escrow 1.0 --turns 18 --max-tokens 256
-//   node spend_multiturn.mjs --max-fee 45        # batas fee multiplier (default 45x)
+// Usage:
+//   node spend_multiturn.mjs                     # 1 channel, 1.0 FLOP escrow, up to 18 chained turns
+//   node spend_multiturn.mjs --escrow 1.0 --turns 18 --max-tokens 512
+//   node spend_multiturn.mjs --max-fee 45        # max fee multiplier ceiling (default 45x)
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -55,7 +55,7 @@ const INDEXER_URL = 'https://mailbox.testnet.flop.network';
 const READER = 'https://testnet-reader.flop.network';
 const BLACKLIST = new Set(['5eeojaplt8ckftq66ebeuuuwtw7mdt9hflszx1kc6ac9tgtp']);
 
-// Prompt berantai yang menjaga konteks terus tumbuh (memaksimalkan G_n komputasi nyata)
+// Chained technical prompts that grow context continuously to maximize verified G_n
 const INITIAL_CONTEXT = [
   'SYSTEM SPECIFICATION BRIEF — VERIFIABLE DECENTRALIZED COMPUTE NETWORK (v4.2):',
   'Section 1 (Architecture): A decentralized AI inference marketplace connects autonomous Agents, GPU Miners, and Validators over a Substrate-based settlement layer. Each Agent holds an Ed25519 DID (did:key) that maps deterministically to an SS58 account. Miners register hardware calibration profiles (measured GFLOPS/sec burst caps, supported model hashes, quantization precision such as FP16/BF16/INT8, and decode policy hashes) and publish signed session offers to a public offer mailbox.',
@@ -149,7 +149,7 @@ function parseArgs(argv) {
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, Number(argv[++i]));
     else if (a === '--miner' && argv[i + 1]) opts.miner = argv[++i];
     else if (a === '-h' || a === '--help') {
-      console.log('Pakai: node spend_multiturn.mjs [--escrow 1.0] [--turns 18] [--max-tokens 256] [--max-fee 45]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 1.0] [--turns 18] [--max-tokens 512] [--max-fee 45]');
       process.exit(0);
     }
   }
@@ -180,7 +180,7 @@ async function discoverMiners(maxEscrow = 1.0) {
     Number(m.minEscrowFlop || 0) >= 0.05 && Number(m.minEscrowFlop || 0) <= maxEscrow
   );
   // Prioritaskan miner dengan slot kosong terbanyak & load paling ringan, lalu latency rendah
-  // Hindari miner overload (load > 15) kalau masih ada yang lebih ringan
+  // Avoid overloaded miners (load > 15) when lighter miners are available
   const light = rows.filter((m) => Number(m.in_progress || 0) <= 15);
   const pool = light.length >= 3 ? light : rows;
   pool.sort((a, b) =>
@@ -196,15 +196,15 @@ async function connectWithRetry() {
     for (const ep of RPCS) {
       try {
         const api = await connectFlopApi(ep, undefined, { timeoutMs: 20_000 });
-        console.log(`Terhubung ke   : ${ep}`);
+        console.log(`Connected to   : ${ep}`);
         return api;
       } catch (e) {
-        console.log(`   RPC ${ep} (${i}/3) gagal: ${String(e.message).slice(0, 70)}`);
+        console.log(`   RPC ${ep} (${i}/3) failed: ${String(e.message).slice(0, 70)}`);
       }
     }
     await sleep(4000);
   }
-  throw new Error('Tidak bisa terhubung ke RPC testnet');
+  throw new Error('Unable to connect to testnet RPC');
 }
 
 async function getFreeBalance(api, address) {
@@ -245,7 +245,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     offer.minEscrow <= maxFlop &&
     offer.maxDuration >= rt.maxDuration
   );
-  // Prioritaskan offer paling baru (expiry tertinggi) & cek on-chain usedOfferNonces (GRATIS, nol gas!)
+  // Prefer newest offers (highest expiry) and check usedOfferNonces on-chain (free, 0 gas)
   offers.sort((a, b) => (b.offer.expiry > a.offer.expiry ? 1 : b.offer.expiry < a.offer.expiry ? -1 : 0));
   let signed = null;
   for (const cand of offers) {
@@ -259,7 +259,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     if (!used) { signed = cand; break; }
   }
   if (!signed) {
-    throw new Error('Miner belum punya live signed offer yang cocok untuk escrow/durasi ini');
+    throw new Error('Miner has no matching live signed offer for this escrow/duration');
   }
 
   const accepted = {
@@ -276,16 +276,16 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key),
   };
 
-  // Cek kalibrasi miner on-chain dulu (GRATIS, 0 FLOP!) — skip miner cap=0 / calibrationBlocked sebelum buka channel!
+  // Check miner calibration on-chain first (free, 0 gas) — skip cap=0 / calibrationBlocked miners
   if (!await rt.minerCalibrated()) {
-    throw new Error('Miner kalibrasi tidak aktif / cap=0 (skip sebelum buka channel)');
+    throw new Error('Miner calibration inactive / cap=0 (skipped before channel open)');
   }
   assertFeeMultiplierWithin(await rt.nextFeeMultiplier?.(), maxFeeRaw, 'multi-turn open');
 
-  console.log('Membuka 1 compute channel on-chain...');
+  console.log('Opening 1 compute channel on-chain...');
   const openedTx = await rt.chain.openChannelWithOffer(openParams);
   const channelId = openedTx.channelId;
-  console.log(`Channel dibuka : ${u8aToHex(channelId)}`);
+  console.log(`Channel opened : ${u8aToHex(channelId)}`);
   try {
 
   let opened;
@@ -299,11 +299,11 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     }
     await rt.pause();
   }
-  if (!opened) throw new Error('Channel tidak kunjung berstatus Open di finalized head');
+  if (!opened) throw new Error('Channel did not reach Open state at finalized head');
 
   const info = await rt.info(channelId, key);
   if (!info.isReady || !info.modelIdentity) {
-    throw new Error('Miner /session/info tidak ready setelah channel open');
+    throw new Error('Miner /session/info not ready after channel open');
   }
 
   const transport = rt.transport(channelId, key, remainingBlocks);
@@ -358,19 +358,19 @@ async function runMultiTurnChannel(api, pair, target, opts) {
         const isUnknownChan = /unknown channel|session\/open/i.test(m);
         const isTransient = isUnknownChan || /500|502|503|429|Pre-lock|queue|AbortError|timeout|ECONNRESET/i.test(m);
         if (isTransient && retry < 4) {
-          console.log(`  [Turn #${t + 1} retry ${retry}/3] ${isUnknownChan ? 'Re-open /session/open...' : 'Miner sibuk sesaat'} — tunggu 6s lalu lanjut...`);
+          console.log(`  [Turn #${t + 1} retry ${retry}/3] ${isUnknownChan ? 'Re-open /session/open...' : 'Miner momentarily busy'} — waiting 6s before retry...`);
           await sleep(6000);
           if (isUnknownChan) { try { await rt.open(channelId, key); } catch {} }
           continue;
         }
         messages.pop();
         if (/TARIFF_LIMIT|exceeds escrow|TURN_TOO_LARGE/i.test(m)) {
-          console.log(`  -> Berhenti di turn ${turnsOk}: ${m.slice(0, 120)}. Lanjut settle!`);
+          console.log(`  -> Stopped at turn ${turnsOk}: ${m.slice(0, 120)}. Proceeding to settle!`);
           stopAll = true;
           break;
         }
         if (turnsOk >= 1) {
-          console.log(`  -> Turn #${t + 1} gagal setelah ${retry}x (${m.slice(0, 120)}), tapi ${turnsOk} turn aman — lanjut settle!`);
+          console.log(`  -> Turn #${t + 1} failed after ${retry}x (${m.slice(0, 120)}), keeping ${turnsOk} verified turns — proceeding to settle!`);
           stopAll = true;
           break;
         }
@@ -388,63 +388,63 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     totalGn = session.aggregateGn();
     const payable = forceSettlePayable(rt.basePerTurn, turnsOk, totalGn, opened.pricePerGn);
     const pct = Number((payable * 100n) / maxFlop);
-    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${opts.turns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tarif=${(Number(payable) / 1e18).toFixed(4)}/${opts.escrow} FLOP (${pct}%)`);
+    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${opts.turns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${(Number(payable) / 1e18).toFixed(4)}/${opts.escrow} FLOP (${pct}%)`);
 
     if (pct >= 75) {
-      console.log('  -> Tarif sudah mendekati batas escrow (~75%+), lanjut settle sekarang!');
+      console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
       break;
     }
     const snapCap = opened.snapshotCap ?? 0n;
     if (snapCap > 0n && totalGn >= snapCap * 450n) {
-      console.log(`  -> total_Gn (${totalGn}) sudah optimal untuk cap miner (${snapCap}/blok), lanjut settle sekarang!`);
+      console.log(`  -> total_Gn (${totalGn}) reached optimal cap target (${snapCap}/block) — proceeding to settle!`);
       break;
     }
     await sleep(1500);
   }
 
   if (turnsOk === 0) {
-    throw new Error('Tidak ada turn yang berhasil sebelum settle');
+    throw new Error('No turns succeeded before settlement');
   }
 
   // Tunggu sampai allowance kalibrasi on-chain (cap * dur) BENAR-BENAR >= totalGn!
   // PENTING: Jangan pernah panggil closeCooperative sebelum totalGn <= cap * dur,
   // kalau terlalu cepat blockchain akan menolak settle miner!
-  console.log(`\nMenunggu finalized settlement allowance untuk ${turnsOk} turn (total_Gn=${totalGn})...`);
+  console.log(`\nWaiting for finalized settlement allowance for ${turnsOk} turns (total_Gn=${totalGn})...`);
   let scanFrom;
   let lastLogAt = 0;
   for (;;) {
     const { block, channel } = await rt.snapshot(channelId);
-    if (!channel || channel.state !== 'Open') throw new Error('Channel sudah tidak Open saat hendak settle');
+    if (!channel || channel.state !== 'Open') throw new Error('Channel is no longer Open before settlement');
     const cap = channel.snapshotCap === null || channel.currentCap === null
       ? 0n : (channel.snapshotCap < channel.currentCap ? channel.snapshotCap : channel.currentCap);
     if (block > channel.openedAt + channel.maxDuration || (totalGn > 0n && (cap <= 0n || totalGn > cap * channel.maxDuration))) {
-      throw new Error(`Allowance kalibrasi miner (cap=${cap} * maxDur=${channel.maxDuration}) tidak bisa menutup total_Gn=${totalGn}`);
+      throw new Error(`Miner calibration allowance (cap=${cap} * maxDur=${channel.maxDuration}) cannot cover total_Gn=${totalGn}`);
     }
     const elapsed = block > channel.authoredOpenedAt ? block - channel.authoredOpenedAt : 1n;
     const dur = elapsed < channel.maxDuration ? elapsed : channel.maxDuration;
     const allowance = cap * dur;
     if (totalGn <= allowance) {
-      console.log(`   Allowance terpenuhi! (${allowance} >= ${totalGn} G_n di blok ${block})`);
+      console.log(`   Allowance satisfied! (${allowance} >= ${totalGn} G_n at block ${block})`);
       scanFrom = block;
       break;
     }
     const now = Date.now();
     if (now - lastLogAt >= 15_000) {
       const needBlocks = cap > 0n ? (totalGn - allowance + cap - 1n) / cap : 0n;
-      console.log(`   [allowance] ${allowance} / ${totalGn} G_n (cap=${cap}, kurang ~${needBlocks} blok)...`);
+      console.log(`   [allowance] ${allowance} / ${totalGn} G_n (cap=${cap}, ~${needBlocks} blocks remaining)...`);
       lastLogAt = now;
     }
     await sleep(6000);
   }
 
-  // Refresh session auth challenge dulu sebelum /session/close (penting setelah 15+ turn!)
+  // Refresh session auth challenge before /session/close (important after long multi-turn runs)
   try {
     await rt.info(channelId, key);
   } catch (reInfoErr) {
-    console.log(`   Info refresh sebelum close gagal (${String(reInfoErr.message).slice(0, 80)}), lanjut close...`);
+    console.log(`   Pre-close info refresh failed (${String(reInfoErr.message).slice(0, 80)}), continuing to close...`);
   }
 
-  console.log('Menutup & settle channel (cooperative close)...');
+  console.log('Closing & settling channel (cooperative close)...');
   let settlement;
   try {
     settlement = await session.closeCooperative(async (claim) => {
@@ -458,11 +458,11 @@ async function runMultiTurnChannel(api, pair, target, opts) {
             timer.unref?.();
           }),
         ]);
-        if (!res) throw new Error('miner tidak punya cooperative submitter');
+        if (!res) throw new Error('miner has no cooperative submitter');
         return res;
       } catch (closeErr) {
         if (closeErr?.cause) {
-          console.log(`   Detail close error: ${String(closeErr.cause?.message || closeErr.cause).slice(0, 200)}`);
+          console.log(`   Close error detail: ${String(closeErr.cause?.message || closeErr.cause).slice(0, 200)}`);
         }
         throw closeErr;
       } finally {
@@ -470,10 +470,10 @@ async function runMultiTurnChannel(api, pair, target, opts) {
       }
     });
   } catch (coopErr) {
-    console.log(`   Cooperative close gagal (${String(coopErr.message).slice(0, 90)}), cek state & fallback force-settle...`);
+    console.log(`   Cooperative close failed (${String(coopErr.message).slice(0, 90)}), checking state & force-settle fallback...`);
     const snap = await rt.snapshot(channelId).catch(() => null);
     if (snap?.channel && snap.channel.state !== 'Open') {
-      console.log(`   Channel ternyata sudah berstatus ${snap.channel.state} di chain!`);
+      console.log(`   Channel is already ${snap.channel.state} on-chain!`);
       settlement = { txHash: '(settled-by-miner)' };
     } else {
       // Cek dulu apakah miner sudah submit TOPLOC evidence (gratis, nol gas) — kalau belum, force-settle pasti revert RequiredToplocEvidenceMissing
@@ -483,7 +483,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
         hasEvidence = Boolean(ev && !ev.isEmpty);
       } catch {}
       if (!hasEvidence) {
-        throw new Error('Miner tidak mengirim TOPLOC evidence dalam 600s — lewati force-settle (hemat gas), akan di-refund otomatis oleh recover.mjs');
+        throw new Error('Miner did not submit TOPLOC evidence within 600s — skipping force-settle to save gas (will auto-refund via recover.mjs)');
       }
       settlement = await session.close();
     }
@@ -499,13 +499,13 @@ async function runMultiTurnChannel(api, pair, target, opts) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(opts.keystore)) {
-    console.error(`Keystore tidak ditemukan: ${opts.keystore}`);
+    console.error(`Keystore not found: ${opts.keystore}`);
     process.exit(1);
   }
 
   let pass = process.env.FLOP_KPASS || '';
   if (!pass) {
-    pass = await promptHidden(`Password keystore (${opts.keystore}): `);
+    pass = await promptHidden(`Keystore password (${opts.keystore}): `);
   }
 
   await cryptoWaitReady();
@@ -515,24 +515,24 @@ async function main() {
   try {
     pair.decodePkcs8(pass);
   } catch (e) {
-    console.error(`Gagal membuka keystore (${e.message}) — cek password kamu.`);
+    console.error(`Failed to unlock keystore (${e.message}) — check your password.`);
     process.exit(1);
   }
 
   const address = pair.address;
-  console.log(`Alamat SS58    : ${address}`);
-  console.log(`Target         : 1 channel · escrow ${opts.escrow} FLOP · maks ${opts.turns} turn nyambung · max_tokens ${opts.maxTokens}`);
+  console.log(`SS58 Address   : ${address}`);
+  console.log(`Target         : 1 channel · escrow ${opts.escrow} FLOP · max ${opts.turns} chained turns · max_tokens ${opts.maxTokens}`);
 
   // Cek pending channel
   try {
     const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${address}`);
     const pend = Array.isArray(chRes?.data) ? chRes.data.filter((c) => c.status === 'open').length : 0;
     if (pend >= 3) {
-      console.error(`STOP: Ada ${pend} channel menggantung belum settled (>= 3). Bereskan dulu dengan recover.mjs.`);
+      console.error(`STOP: ${pend} open pending channels detected (>= 3). Recover them first with recover.mjs.`);
       process.exit(1);
     }
     if (pend > 0) {
-      console.log(`Catatan: ada ${pend} channel lama menunggu expiry (akan di-refund otomatis setelah maxDuration). Lanjut channel baru...`);
+      console.log(`Note: ${pend} older open channel(s) awaiting expiry (will auto-refund after maxDuration). Proceeding...`);
     }
   } catch { /* lanjut jika reader sibuk */ }
 
@@ -541,20 +541,20 @@ async function main() {
     const mult = await api.query.transactionPayment.nextFeeMultiplier();
     const multNum = Number(BigInt(String(mult))) / 1e18;
     const balStart = await getFreeBalance(api, address);
-    console.log(`Fee multiplier : ${multNum.toFixed(2)}x (batas ${opts.maxFee}x)`);
-    console.log(`Saldo awal     : ${balStart.toFixed(4)} FLOP`);
+    console.log(`Fee multiplier : ${multNum.toFixed(2)}x (ceiling ${opts.maxFee}x)`);
+    console.log(`Start balance  : ${balStart.toFixed(4)} FLOP`);
 
     if (balStart < opts.escrow + 0.15) {
-      console.error(`Saldo ${balStart.toFixed(4)} FLOP kurang untuk escrow ${opts.escrow} FLOP + cadangan fee.`);
+      console.error(`Balance ${balStart.toFixed(4)} FLOP is insufficient for ${opts.escrow} FLOP escrow + fee buffer.`);
       process.exit(1);
     }
     if (multNum > opts.maxFee) {
-      console.error(`Fee multiplier ${multNum.toFixed(2)}x melebihi batas ${opts.maxFee}x. Tunggu turun atau naikkan --max-fee.`);
+      console.error(`Fee multiplier ${multNum.toFixed(2)}x exceeds ceiling ${opts.maxFee}x. Wait or raise --max-fee.`);
       process.exit(1);
     }
 
     const miners = await discoverMiners(opts.escrow);
-    if (!miners.length) throw new Error('Tidak ada miner ready dengan slot kosong >= 2');
+    if (!miners.length) throw new Error('No ready miners found with >= 2 free slots');
 
     let result = null;
     for (const target of miners.slice(0, 5)) {
@@ -572,38 +572,38 @@ async function main() {
         console.log(`   Skip miner ${target.miner.slice(0, 14)}… (endpoint unreachable: ${String(pe.message).slice(0, 50)})`);
         continue;
       }
-      console.log(`\nMencoba miner  : ${target.miner.slice(0, 14)}… | load=${target.in_progress} | free=${target.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
+      console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${target.in_progress} | free=${target.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
       try {
         result = await runMultiTurnChannel(api, pair, target, opts);
         break;
       } catch (e) {
         const msg = String(e?.message || e);
-        console.log(`   Gagal di miner ini: ${msg.slice(0, 200)}`);
+        console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
         if (e?.channelOpened || /Channel dibuka|not ready|tidak kunjung/i.test(msg)) {
-          console.error('STOP: Channel sudah sempat dibuka — berhenti agar tidak membuka channel kedua.');
+          console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
           process.exit(1);
         }
       }
     }
 
-    if (!result) throw new Error('Semua kandidat miner gagal sebelum membuka channel');
+    if (!result) throw new Error('All candidate miners failed before opening a channel');
 
     await sleep(6000);
     const balEnd = await getFreeBalance(api, address);
     let vou = null;
     try { vou = await fetchJson(`${READER}/api/accounts/${address}/vouchers`); } catch {}
 
-    console.log('\n================ RINGKASAN MULTI-TURN ================');
-    console.log(`Alamat SS58    : ${address}`);
+    console.log('\n================ MULTI-TURN SUMMARY ================');
+    console.log(`SS58 Address   : ${address}`);
     console.log(`Channel ID     : ${result.channelId}`);
-    console.log(`Total turn OK  : ${result.turnsOk} turn (konteks nyambung)`);
+    console.log(`Turns completed: ${result.turnsOk} chained turns`);
     console.log(`Total G_n      : ${result.totalGn}`);
     console.log(`Settle TX      : ${result.settleTx}`);
-    console.log(`Saldo          : ${balStart.toFixed(4)} -> ${balEnd.toFixed(4)} FLOP`);
+    console.log(`Balance        : ${balStart.toFixed(4)} -> ${balEnd.toFixed(4)} FLOP`);
     if (vou) {
       const units = (vou.streams || []).reduce((a, s) => a + Number(BigInt(s.totalUnits || 0)) / 1e18, 0);
       const mints = (vou.streams || []).reduce((a, s) => a + Number(s.mints || 0), 0);
-      console.log(`Total Voucher  : ${units.toFixed(6)} unit (${mints} mint)`);
+      console.log(`Total Vouchers : ${units.toFixed(6)} units (${mints} mints)`);
     }
     console.log('======================================================');
   } finally {
