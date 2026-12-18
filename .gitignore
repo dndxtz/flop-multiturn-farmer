@@ -1,0 +1,17 @@
+node_modules/
+*.pem
+*.key
+*.p12
+*.pfx
+keystore*.json
+wallet*.json
+passphrase*
+.env
+.env.*
+*.secret
+*secret*.txt
+*secret*.json
+*token*.txt
+*.log
+.technocore/
+.flop/

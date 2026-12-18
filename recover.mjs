@@ -1,0 +1,139 @@
+#!/usr/bin/env node
+// recover.mjs — Tarik balik escrow FLOP yang nyangkut di compute channel (computeChannel.timeout).
+// Pakai:
+//   node recover.mjs --status --agent <SS58>     # cek saja, 0 tx
+//   node recover.mjs --keystore ~/.flop/keystore.json
+//   FLOP_KPASS=... node recover.mjs              # headless
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { connectFlopApi } from '@flop-labs/sdk';
+import { Keyring } from '@polkadot/keyring';
+import { cryptoWaitReady } from '@polkadot/util-crypto';
+
+const argv = process.argv.slice(2);
+const flag = (n) => { const i = argv.indexOf(n); return i >= 0 ? (argv[i + 1] ?? true) : null; };
+const RPC = flag('--rpc') || 'wss://testnet.flop.network';
+const READER = 'https://testnet-reader.flop.network';
+const KEYSTORE = (flag('--keystore') || path.join(os.homedir(), '.flop', 'keystore.json')).replace(/^~/, os.homedir());
+const STATUS_ONLY = argv.includes('--status');
+const AGENT = flag('--agent');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function promptHidden(label) {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(label);
+    const stdin = process.stdin;
+    if (!stdin.isTTY) {
+      let data = '';
+      stdin.setEncoding('utf8');
+      stdin.on('data', (c) => { data += c; });
+      stdin.on('end', () => resolve(data.replace(/\r?\n$/, '')));
+      stdin.on('error', reject);
+      return;
+    }
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.setEncoding('utf8');
+    let buf = '';
+    const onData = (ch) => {
+      if (ch === '\r' || ch === '\n' || ch === '\u0004') {
+        stdin.setRawMode(false); stdin.pause(); stdin.removeListener('data', onData);
+        process.stdout.write('\n'); resolve(buf);
+      } else if (ch === '\u0003') {
+        stdin.setRawMode(false); process.stdout.write('\n'); process.exit(130);
+      } else if (ch === '\u007f' || ch === '\b') buf = buf.slice(0, -1);
+      else buf += ch;
+    };
+    stdin.on('data', onData);
+  });
+}
+
+async function openChannels(agent) {
+  for (let i = 1; i <= 5; i++) {
+    try {
+      const r = await fetch(`${READER}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' } });
+      const j = await r.json();
+      if (!Array.isArray(j.data)) throw new Error('format reader tidak valid');
+      return j.data.filter((c) => c.status === 'open');
+    } catch (e) {
+      console.log(`   reader ${i}/5 gagal (${String(e.message).slice(0, 60)})...`);
+      await sleep(5000);
+    }
+  }
+  throw new Error('reader tidak bisa dihubungi');
+}
+
+async function main() {
+  let agent = AGENT;
+  if (!agent && fs.existsSync(KEYSTORE)) {
+    agent = JSON.parse(fs.readFileSync(KEYSTORE, 'utf8')).address;
+  }
+  if (!agent) {
+    console.error('Pakai --agent <SS58> atau pastikan ~/.flop/keystore.json ada.');
+    process.exit(1);
+  }
+
+  console.log(`agent : ${agent}`);
+  console.log(`mode  : ${STATUS_ONLY ? 'CEK SAJA (nol tx)' : 'TIMEOUT + REFUND'}`);
+
+  const chans = await openChannels(agent);
+  console.log(`channel open: ${chans.length}`);
+  if (!chans.length) { console.log('Tidak ada escrow nyangkut. Selesai.'); return; }
+
+  let pair = null;
+  if (!STATUS_ONLY) {
+    let pass = process.env.FLOP_KPASS || '';
+    if (!pass) pass = await promptHidden(`Password keystore (${KEYSTORE}): `);
+    await cryptoWaitReady();
+    const kr = new Keyring({ type: 'ed25519' });
+    pair = kr.addFromJson(JSON.parse(fs.readFileSync(KEYSTORE, 'utf8')));
+    pair.decodePkcs8(pass);
+  }
+
+  const api = await connectFlopApi(RPC, undefined, { timeoutMs: 25_000 });
+  try {
+    const blockNow = (await api.query.system.number()).toNumber();
+    console.log(`block now   : ${blockNow}`);
+    let refunded = 0, skipped = 0, failed = 0;
+
+    for (const c of chans) {
+      const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
+      if (!ch) { skipped++; continue; }
+      const esc = Number(BigInt(ch.escrow)) / 1e18;
+      const age = blockNow - ch.openedAt;
+      const maxDur = ch.sla?.maxDuration ?? 0;
+      const isOpen = ch.state && Object.prototype.hasOwnProperty.call(ch.state, 'open');
+      console.log(`\n${c.channelId.slice(0, 16)}…  escrow ${esc} FLOP | umur ${age}/${maxDur}`);
+      if (!isOpen) { console.log('  lewati: sudah tidak open'); skipped++; continue; }
+      if (age <= maxDur) { console.log(`  lewati: kurang ${maxDur - age} blok lagi`); skipped++; continue; }
+      if (STATUS_ONLY) { console.log(`  ELIGIBLE refund ${esc} FLOP`); continue; }
+
+      try {
+        const tx = api.tx.computeChannel.timeout(c.channelId);
+        let done;
+        const finished = new Promise((r) => { done = r; });
+        await tx.signAndSend(pair, ({ status, dispatchError, txHash }) => {
+          if (dispatchError) {
+            const m = api.registry.findMetaError(dispatchError.asModule);
+            console.log(`  DITOLAK ${m.section}.${m.method}`);
+            failed++; done();
+          } else if (status.isInBlock || status.isFinalized) {
+            console.log(`  OK tx ${txHash.toHex()}`);
+            refunded++; done();
+          }
+        });
+        await Promise.race([finished, sleep(90_000)]);
+      } catch (e) {
+        console.log(`  ERROR: ${String(e.message).slice(0, 140)}`);
+        failed++;
+      }
+    }
+    console.log(`\nringkas: refund ${refunded} · lewati ${skipped} · gagal ${failed}`);
+  } finally {
+    await api.disconnect().catch(() => {});
+  }
+}
+
+main().catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });
