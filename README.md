@@ -59,7 +59,7 @@ flowchart LR
 | Script | Purpose |
 | :--- | :--- |
 | `init_did.mjs` | Generates an encrypted Ed25519 DID (`~/.technocore/identity.pem`) and matching Polkadot keystore (`~/.flop/keystore.json`) with `0600` permissions. |
-| `claim_async.mjs` | Claims starter (`+5 FLOP`) and refill (`max(10 FLOP, 2× spend)`) grants with automatic `503 faucet_busy` same-nonce retries honoring `Retry-After` with a 135–155s Cloudflare-safe minimum pacing floor. |
+| `claim_async.mjs` | Claims starter (`+5 FLOP`) and refill (`max(10 FLOP, 2× spend)`) grants with automatic `503 faucet_busy` same-nonce retries honoring `Retry-After` with a 95–105s Cloudflare-safe minimum pacing floor. |
 | `spend_multiturn.mjs` | Executes a single hardened multi-turn compute channel with high-cap miner ranking, 15-section technical context, and automatic `28k`-token safety brake. |
 | `farm_multiturn.mjs` | End-to-end automated loop orchestrating **Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Permissionless Escrow Recovery**. |
 | `recover.mjs` | Inspects open channels (`--status`) and executes permissionless `computeChannel.timeout` refunds for any channel past `maxDuration`. |
@@ -175,7 +175,7 @@ node recover.mjs
 
 | Symptom / Error | Cause | Resolution |
 | :--- | :--- | :--- |
-| `503 faucet_busy` | Faucet queue is saturated | Normal — `claim_async.mjs` automatically retries using the **same nonce** and a 135–155s Cloudflare-safe retry floor (`max(135s, Retry-After + 20s)`). |
+| `503 faucet_busy` | Faucet queue is saturated | Normal — `claim_async.mjs` automatically retries using the **same nonce** and a 95–105s Cloudflare-safe retry floor (`max(95s, Retry-After + 10s)`, configurable via `--min-wait`). |
 | `403 agent_spend_missing` | No new settled spend (`≥ 0.50 FLOP`) since last faucet grant | Settle at least 1 channel via `spend_multiturn.mjs` or `farm_multiturn.mjs`, then claim again. |
 | `429` / `ip_cooldown` | Cloudflare or daily IP grant cap (`3/24h`) reached | Stop claiming and wait for the cooldown window to reset. |
 | `RequiredToplocEvidenceMissing` | Miner did not submit TOPLOC commitment within `600s` | Script skips `force-settle` to save gas; escrow is refunded automatically once `maxDuration` elapses. |

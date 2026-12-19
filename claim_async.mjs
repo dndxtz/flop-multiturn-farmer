@@ -127,6 +127,7 @@ function parseArgs(argv) {
     passphraseFile: null,
     maxTries: Number(process.env.FLOP_TRIES || 40),
     defaultWaitSec: Number(process.env.FLOP_WAIT_SEC || 30),
+    minWait: Number(process.env.FLOP_MIN_WAIT || 95),
     statusOnly: false,
     nonce: null,
   };
@@ -136,9 +137,10 @@ function parseArgs(argv) {
     else if (a === '--passphrase-file' && argv[i + 1]) opts.passphraseFile = argv[++i].replace(/^~/, os.homedir());
     else if (a === '--tries' && argv[i + 1]) opts.maxTries = Math.max(1, Math.floor(numArg(argv[++i], opts.maxTries)));
     else if (a === '--nonce' && argv[i + 1]) opts.nonce = String(argv[++i]);
+    else if (a === '--min-wait' && argv[i + 1]) opts.minWait = Math.max(15, Math.floor(numArg(argv[++i], opts.minWait)));
     else if (a === '--status') opts.statusOnly = true;
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node claim_async.mjs [--key PATH] [--passphrase-file PATH] [--tries N] [--nonce N] [--status]');
+      console.log('Usage: node claim_async.mjs [--key PATH] [--passphrase-file PATH] [--tries N] [--min-wait SEC] [--nonce N] [--status]');
       process.exit(0);
     }
   }
@@ -250,8 +252,8 @@ async function main() {
       busyCount++;
       const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
       const waitSec = ra > 0 ? ra : opts.defaultWaitSec;
-      const safeSec = Math.max(135, waitSec + 20);
-      const waitMs = safeSec * 1000 + Math.random() * 20_000;
+      const safeSec = Math.max(opts.minWait, waitSec + 10);
+      const waitMs = safeSec * 1000 + Math.random() * 10_000;
       console.log(`[${attempt}/${opts.maxTries}] 503 faucet_busy — waiting ${(waitMs / 1000).toFixed(1)}s` +
         (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' then retrying SAME nonce...');
       if (attempt < opts.maxTries) {
