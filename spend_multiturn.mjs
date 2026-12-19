@@ -111,7 +111,7 @@ const PROMPTS = [
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const numArg = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
+const numArg = (v, fallback) => { const s = String(v ?? '').trim(); if (!s) return fallback; const n = Number(s); return Number.isFinite(n) ? n : fallback; };
 
 function isSafeEndpoint(raw) {
   try {
@@ -122,6 +122,7 @@ function isSafeEndpoint(raw) {
     if (h === '::1' || h === '0.0.0.0' || /^fe80:/i.test(h) || /^f[cd][0-9a-f]{2}:/i.test(h)) return false;
     if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return false;
     if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return false;
+    if (/^::ffff:/i.test(h) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return false;
     return true;
   } catch {
     return false;

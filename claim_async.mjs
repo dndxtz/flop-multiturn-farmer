@@ -19,7 +19,7 @@ const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const ACCOUNT_STORAGE_PREFIX = '0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const numArg = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
+const numArg = (v, fallback) => { const s = String(v ?? '').trim(); if (!s) return fallback; const n = Number(s); return Number.isFinite(n) ? n : fallback; };
 
 function b58Encode(buf) {
   let n = BigInt('0x' + (buf.length ? buf.toString('hex') : '0'));

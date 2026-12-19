@@ -27,7 +27,7 @@ const cryptoWaitReady = utilCrypto.cryptoWaitReady || utilCrypto.default?.crypto
 
 const READER = 'https://testnet-reader.flop.network';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const numArg = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
+const numArg = (v, fallback) => { const s = String(v ?? '').trim(); if (!s) return fallback; const n = Number(s); return Number.isFinite(n) ? n : fallback; };
 
 function promptHidden(label) {
   return new Promise((resolve, reject) => {
