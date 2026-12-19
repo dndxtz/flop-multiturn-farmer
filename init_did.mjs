@@ -60,11 +60,10 @@ function promptHidden(label) {
   });
 }
 
-function findFlopCli() {
-  const bin = process.platform === 'win32' ? 'flop.cmd' : 'flop';
+function findFlopCliEntry() {
   for (const cand of [
-    path.join(__dirname, 'node_modules', '.bin', bin),
-    path.join(os.homedir(), '.flop', 'node_modules', '.bin', bin),
+    path.join(__dirname, 'node_modules', '@flop-labs', 'cli', 'dist', 'cli.js'),
+    path.join(os.homedir(), '.flop', 'node_modules', '@flop-labs', 'cli', 'dist', 'cli.js'),
   ]) {
     if (fs.existsSync(cand)) return cand;
   }
@@ -80,8 +79,8 @@ async function main() {
     process.exit(1);
   }
 
-  const cli = findFlopCli();
-  if (!cli) {
+  const cliEntry = findFlopCliEntry();
+  if (!cliEntry) {
     console.error('ERROR: @flop-labs/cli not installed. Run `npm install` first.');
     process.exit(1);
   }
@@ -112,8 +111,8 @@ async function main() {
 
   fs.mkdirSync(path.dirname(ksPath), { recursive: true, mode: 0o700 });
   const env = { ...process.env, FLOP_SECRET: '0x' + seed32.toString('hex'), FLOP_KPASS: pass };
-  const imp = spawnSync(cli, ['keys', 'import', '--secret-env', 'FLOP_SECRET', '--out', ksPath, '--password-env', 'FLOP_KPASS', '--type', 'ed25519', '--json'], {
-    env, encoding: 'utf8', timeout: 60_000, shell: process.platform === 'win32',
+  const imp = spawnSync(process.execPath, [cliEntry, 'keys', 'import', '--secret-env', 'FLOP_SECRET', '--out', ksPath, '--password-env', 'FLOP_KPASS', '--type', 'ed25519', '--json'], {
+    env, encoding: 'utf8', timeout: 60_000,
   });
   if (imp.status !== 0) {
     console.error('ERROR creating keystore:', (imp.stderr || imp.stdout).slice(-300));
