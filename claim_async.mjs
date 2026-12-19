@@ -249,8 +249,8 @@ async function main() {
       busyCount++;
       const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
       const waitSec = ra > 0 ? ra : opts.defaultWaitSec;
-      const safeSec = Math.max(65, waitSec + 15);
-      const waitMs = safeSec * 1000 + Math.random() * 10_000;
+      const safeSec = Math.max(135, waitSec + 20);
+      const waitMs = safeSec * 1000 + Math.random() * 20_000;
       console.log(`[${attempt}/${opts.maxTries}] 503 faucet_busy — waiting ${(waitMs / 1000).toFixed(1)}s` +
         (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' then retrying SAME nonce...');
       if (attempt < opts.maxTries) {
