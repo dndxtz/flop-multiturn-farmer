@@ -142,18 +142,25 @@ async function main() {
           continue;
         }
         let done;
+        let settled = false;
+        let unsub;
         const finished = new Promise((r) => { done = r; });
-        await tx.signAndSend(pair, ({ status, dispatchError, txHash }) => {
+        const finish = () => { if (!settled) { settled = true; try { unsub?.(); } catch {} done(); } };
+        unsub = await tx.signAndSend(pair, ({ status, dispatchError, txHash }) => {
+          if (settled) return;
           if (dispatchError) {
-            const m = api.registry.findMetaError(dispatchError.asModule);
-            console.log(`  REJECTED ${m.section}.${m.method}`);
-            failed++; done();
+            const msg = dispatchError.isModule
+              ? (() => { const m = api.registry.findMetaError(dispatchError.asModule); return `${m.section}.${m.method}`; })()
+              : dispatchError.toString();
+            console.log(`  REJECTED ${msg}`);
+            failed++; finish();
           } else if (status.isInBlock || status.isFinalized) {
             console.log(`  OK tx ${txHash.toHex()}`);
-            refunded++; done();
+            refunded++; finish();
           }
         });
         await Promise.race([finished, sleep(90_000)]);
+        if (!settled) { try { unsub?.(); } catch {} }
       } catch (e) {
         console.log(`  ERROR: ${String(e.message).slice(0, 140)}`);
         failed++;

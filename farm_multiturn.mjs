@@ -27,6 +27,7 @@ const cryptoWaitReady = utilCrypto.cryptoWaitReady || utilCrypto.default?.crypto
 
 const READER = 'https://testnet-reader.flop.network';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const numArg = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
 
 function promptHidden(label) {
   return new Promise((resolve, reject) => {
@@ -78,13 +79,13 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--channels' && argv[i + 1]) opts.channels = Math.max(1, Number(argv[++i]));
-    else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, Number(argv[++i]));
-    else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Number(argv[++i])));
-    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Math.min(1024, Number(argv[++i])));
-    else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, Number(argv[++i]));
-    else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = Math.max(10, Number(argv[++i]));
-    else if (a === '--claim-every' && argv[i + 1]) opts.claimEvery = Math.max(0, Number(argv[++i]));
+    if (a === '--channels' && argv[i + 1]) opts.channels = Math.max(1, Math.floor(numArg(argv[++i], opts.channels)));
+    else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, numArg(argv[++i], opts.escrow));
+    else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Math.floor(numArg(argv[++i], opts.turns))));
+    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Math.min(1024, Math.floor(numArg(argv[++i], opts.maxTokens))));
+    else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, numArg(argv[++i], opts.maxFee));
+    else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = Math.max(10, Math.floor(numArg(argv[++i], opts.claimTries)));
+    else if (a === '--claim-every' && argv[i + 1]) opts.claimEvery = Math.max(0, Math.floor(numArg(argv[++i], opts.claimEvery)));
     else if (a === '-h' || a === '--help') {
       console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 0.55] [--turns 25] [--max-fee 45] [--claim-every 2]');
       process.exit(0);
@@ -102,7 +103,7 @@ function rpcBalance(address) {
     const v = Number(r.stdout.trim());
     if (Number.isFinite(v)) return v;
   }
-  return 0;
+  return null;
 }
 
 async function fetchJson(url) {
@@ -160,6 +161,11 @@ async function main() {
 
   while (channelsDone < opts.channels) {
     const bal = rpcBalance(address);
+    if (bal === null) {
+      console.log("\n[RPC] Temporary balance check failed — retrying in 20s...");
+      await sleep(20_000);
+      continue;
+    }
     const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${address}`);
     const pend = chRes && Array.isArray(chRes.data) ? chRes.data.filter((c) => c.status === 'open').length : 0;
 
@@ -183,11 +189,18 @@ async function main() {
       }
       claimsDone++;
       // Tunggu saldo masuk on-chain (maks 90 dtk)
+      let postBal = null;
       for (let w = 0; w < 9; w++) {
         await sleep(10_000);
-        if (rpcBalance(address) >= minRunBal) break;
+        postBal = rpcBalance(address);
+        if (postBal !== null && postBal >= minRunBal) break;
       }
-      if (rpcBalance(address) < minRunBal) {
+      if (postBal === null) {
+        console.log("-> RPC balance re-check failed — retrying next cycle...");
+        await sleep(20_000);
+        continue;
+      }
+      if (postBal < minRunBal) {
         console.log('-> Balance still insufficient after claim. Stopping.');
         break;
       }
@@ -245,7 +258,7 @@ async function main() {
     }
   }
 
-  const finalBal = rpcBalance(address);
+  const finalBal = rpcBalance(address) ?? 0;
   const vou = await fetchJson(`${READER}/api/accounts/${address}/vouchers`);
   console.log('\n================ FARM SUMMARY ================');
   console.log(`SS58 Address   : ${address}`);

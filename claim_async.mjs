@@ -19,6 +19,7 @@ const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const ACCOUNT_STORAGE_PREFIX = '0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const numArg = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
 
 function b58Encode(buf) {
   let n = BigInt('0x' + (buf.length ? buf.toString('hex') : '0'));
@@ -133,7 +134,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--key' && argv[i + 1]) opts.key = argv[++i].replace(/^~/, os.homedir());
     else if (a === '--passphrase-file' && argv[i + 1]) opts.passphraseFile = argv[++i].replace(/^~/, os.homedir());
-    else if (a === '--tries' && argv[i + 1]) opts.maxTries = Math.max(1, Number(argv[++i]));
+    else if (a === '--tries' && argv[i + 1]) opts.maxTries = Math.max(1, Math.floor(numArg(argv[++i], opts.maxTries)));
     else if (a === '--nonce' && argv[i + 1]) opts.nonce = String(argv[++i]);
     else if (a === '--status') opts.statusOnly = true;
     else if (a === '-h' || a === '--help') {

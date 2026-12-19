@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 // init_did.mjs — Create an encrypted Ed25519 identity (~/.technocore/identity.pem)
-// and matching Polkadot JSON keystore (~/.flop/keystore.json) in one command.
+// and matching Polkadot JSON keystore (~/.flop/keystore.json) in one command, 100% in-process.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FLOP_NM = fs.existsSync(path.join(__dirname, 'node_modules', '@polkadot', 'keyring'))
+  ? path.join(__dirname, 'node_modules')
+  : path.join(os.homedir(), '.flop', 'node_modules');
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 function b58Encode(buf) {
@@ -60,28 +62,28 @@ function promptHidden(label) {
   });
 }
 
-function findFlopCliEntry() {
-  for (const cand of [
-    path.join(__dirname, 'node_modules', '@flop-labs', 'cli', 'dist', 'cli.js'),
-    path.join(os.homedir(), '.flop', 'node_modules', '@flop-labs', 'cli', 'dist', 'cli.js'),
-  ]) {
-    if (fs.existsSync(cand)) return cand;
-  }
-  return null;
-}
-
 async function main() {
+  if (process.argv.includes('-h') || process.argv.includes('--help')) {
+    console.log('Usage: node init_did.mjs');
+    process.exit(0);
+  }
+
   const keyPath = path.join(os.homedir(), '.technocore', 'identity.pem');
   const ksPath = path.join(os.homedir(), '.flop', 'keystore.json');
 
-  if (fs.existsSync(keyPath)) {
-    console.error(`STOP: Identity already exists at ${keyPath}. Refusing to overwrite!`);
+  if (fs.existsSync(keyPath) || fs.existsSync(ksPath)) {
+    console.error(`STOP: Identity or keystore already exists (${keyPath} / ${ksPath}). Refusing to overwrite!`);
     process.exit(1);
   }
 
-  const cliEntry = findFlopCliEntry();
-  if (!cliEntry) {
-    console.error('ERROR: @flop-labs/cli not installed. Run `npm install` first.');
+  let Keyring, cryptoWaitReady;
+  try {
+    const keyringMod = await import(pathToFileURL(path.join(FLOP_NM, '@polkadot', 'keyring', 'index.js')).href);
+    const utilCrypto = await import(pathToFileURL(path.join(FLOP_NM, '@polkadot', 'util-crypto', 'index.js')).href);
+    Keyring = keyringMod.Keyring || keyringMod.default?.Keyring;
+    cryptoWaitReady = utilCrypto.cryptoWaitReady || utilCrypto.default?.cryptoWaitReady;
+  } catch {
+    console.error('ERROR: @polkadot/keyring not installed. Run `npm install` first.');
     process.exit(1);
   }
 
@@ -96,29 +98,38 @@ async function main() {
     process.exit(1);
   }
 
+  await cryptoWaitReady();
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
   const pem = privateKey.export({ type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase: pass });
-  const pkcs8Raw = privateKey.export({ type: 'pkcs8', format: 'der' });
-  const seed32 = pkcs8Raw.subarray(pkcs8Raw.length - 32);
+  const pkcs8Raw = Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }));
+  const seed32 = Buffer.from(pkcs8Raw.subarray(pkcs8Raw.length - 32));
   const spki = publicKey.export({ type: 'spki', format: 'der' });
   const pub32 = spki.subarray(spki.length - 32);
 
   const did = didFromPub32(pub32);
   const ss58 = ss58FromPub32(pub32);
 
-  fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(keyPath, pem, { mode: 0o600, flag: 'wx' });
+  let wrotePem = false;
+  try {
+    const kr = new Keyring({ type: 'ed25519' });
+    const pair = kr.addFromSeed(seed32);
+    const ksJson = JSON.stringify(pair.toJson(pass), null, 2) + '\n';
 
-  fs.mkdirSync(path.dirname(ksPath), { recursive: true, mode: 0o700 });
-  const env = { ...process.env, FLOP_SECRET: '0x' + seed32.toString('hex'), FLOP_KPASS: pass };
-  const imp = spawnSync(process.execPath, [cliEntry, 'keys', 'import', '--secret-env', 'FLOP_SECRET', '--out', ksPath, '--password-env', 'FLOP_KPASS', '--type', 'ed25519', '--json'], {
-    env, encoding: 'utf8', timeout: 60_000,
-  });
-  if (imp.status !== 0) {
-    console.error('ERROR creating keystore:', (imp.stderr || imp.stdout).slice(-300));
-    process.exit(1);
+    fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(keyPath, pem, { mode: 0o600, flag: 'wx' });
+    wrotePem = true;
+
+    fs.mkdirSync(path.dirname(ksPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(ksPath, ksJson, { mode: 0o600, flag: 'wx' });
+  } catch (err) {
+    if (wrotePem) {
+      try { fs.unlinkSync(keyPath); } catch {}
+    }
+    throw err;
+  } finally {
+    seed32.fill(0);
+    pkcs8Raw.fill(0);
   }
-  fs.chmodSync(ksPath, 0o600);
 
   console.log('\n=================================================');
   console.log('NEW IDENTITY CREATED SUCCESSFULLY!');

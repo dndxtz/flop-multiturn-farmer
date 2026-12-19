@@ -111,6 +111,22 @@ const PROMPTS = [
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const numArg = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
+
+function isSafeEndpoint(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    if (u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return false;
+    if (h === '::1' || h === '0.0.0.0' || /^fe80:/i.test(h) || /^f[cd][0-9a-f]{2}:/i.test(h)) return false;
+    if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return false;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function promptHidden(label) {
   return new Promise((resolve, reject) => {
@@ -162,11 +178,11 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--keystore' && argv[i + 1]) opts.keystore = argv[++i].replace(/^~/, os.homedir());
-    else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, Number(argv[++i]));
-    else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Number(argv[++i])));
-    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Math.min(1024, Number(argv[++i])));
-    else if (a === '--max-duration' && argv[i + 1]) opts.maxDuration = Math.max(180, Number(argv[++i]));
-    else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, Number(argv[++i]));
+    else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, numArg(argv[++i], opts.escrow));
+    else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Math.floor(numArg(argv[++i], opts.turns))));
+    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Math.min(1024, Math.floor(numArg(argv[++i], opts.maxTokens))));
+    else if (a === '--max-duration' && argv[i + 1]) opts.maxDuration = Math.max(180, Math.floor(numArg(argv[++i], opts.maxDuration)));
+    else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, numArg(argv[++i], opts.maxFee));
     else if (a === '--miner' && argv[i + 1]) opts.miner = argv[++i];
     else if (a === '-h' || a === '--help') {
       console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 1024] [--max-fee 45]');
@@ -191,7 +207,7 @@ async function fetchJson(url, timeoutMs = 20_000) {
 async function discoverMiners(maxEscrow = 1.0) {
   const j = await fetchJson(FLOPMESH_MINERS);
   const rows = (j.data || []).filter((m) =>
-    m.miner && m.endpoint && m.ready && !m.gasPaused &&
+    m.miner && isSafeEndpoint(m.endpoint) && m.ready && !m.gasPaused &&
     !m.calibrationBlocked && !m.calibration_blocked &&
     m.capacity_fits !== false &&
     !BLACKLIST.has(String(m.miner).toLowerCase()) &&
@@ -593,8 +609,8 @@ async function main() {
     if (!miners.length) throw new Error('No ready miners found with >= 2 free slots');
 
     let result = null;
-    for (const target of miners.slice(0, 5)) {
-      if (opts.miner && target.miner !== opts.miner) continue;
+    const candidates = opts.miner ? miners.filter((x) => x.miner === opts.miner) : miners.slice(0, 5);
+  for (const target of candidates) {
       // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
       try {
         const pingCtrl = new AbortController();
