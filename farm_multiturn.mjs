@@ -74,6 +74,7 @@ function parseArgs(argv) {
     maxTokens: 512,
     maxFee: 45,
     claimTries: 120,
+    claimEvery: 2,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -83,8 +84,9 @@ function parseArgs(argv) {
     else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Math.min(512, Number(argv[++i])));
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, Number(argv[++i]));
     else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = Math.max(10, Number(argv[++i]));
+    else if (a === '--claim-every' && argv[i + 1]) opts.claimEvery = Math.max(0, Number(argv[++i]));
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 1.0] [--turns 18] [--max-fee 45]');
+      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 1.0] [--turns 18] [--max-fee 45] [--claim-every 2]');
       process.exit(0);
     }
   }
@@ -216,7 +218,19 @@ async function main() {
     if (sRes.status === 0) {
       channelsDone++;
       consecutiveSpendFails = 0;
-      console.log(`Channel #${channelsDone} completed! Pausing 8s before next channel...`);
+      console.log(`Channel #${channelsDone} completed!`);
+      if (opts.claimEvery > 0 && channelsDone % opts.claimEvery === 0 && channelsDone < opts.channels) {
+        console.log(`\n[AUTO-REFILL] ${opts.claimEvery} channels settled -> claiming +10 FLOP refill...`);
+        const cRes = runNodeScript('claim_async.mjs', ['--tries', String(opts.claimTries)], pass);
+        if (cRes.status === 0) {
+          claimsDone++;
+          console.log('-> Refill claimed! Waiting 15s for on-chain finality...');
+          await sleep(15_000);
+        } else {
+          console.log('-> Refill skipped/unavailable for now (continuing with remaining balance).');
+        }
+      }
+      console.log('Pausing 8s before next channel...');
       await sleep(8000);
     } else {
       consecutiveSpendFails++;
