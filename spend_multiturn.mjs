@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// spend_multiturn.mjs — Multi-turn compute channel (1 channel, up to 18 chained long-context turns, 1 FLOP escrow)
-// Built for FLOP Testnet G_n-metered voucher rules: long chained context maximizes verified compute per FLOP.
+// spend_multiturn.mjs — Turbo G_n multi-turn compute channel (1 channel, up to 25 chained long-context turns, 1 FLOP escrow)
+// Built for FLOP Testnet G_n-metered voucher rules: high-cap miners + dense initial context maximize verified compute per FLOP.
 
 //
 // Usage:
-//   node spend_multiturn.mjs                     # 1 channel, 1.0 FLOP escrow, up to 18 chained turns
-//   node spend_multiturn.mjs --escrow 1.0 --turns 18 --max-tokens 512
+//   node spend_multiturn.mjs                     # 1 channel, 1.0 FLOP escrow, up to 25 chained turns
+//   node spend_multiturn.mjs --escrow 1.0 --turns 25 --max-tokens 512
 //   node spend_multiturn.mjs --max-fee 45        # max fee multiplier ceiling (default 45x)
 
 import fs from 'node:fs';
@@ -57,37 +57,55 @@ const BLACKLIST = new Set(['5eeojaplt8ckftq66ebeuuuwtw7mdt9hflszx1kc6ac9tgtp']);
 
 // Chained technical prompts that grow context continuously to maximize verified G_n
 const INITIAL_CONTEXT = [
-  'SYSTEM SPECIFICATION BRIEF — VERIFIABLE DECENTRALIZED COMPUTE NETWORK (v4.2):',
-  'Section 1 (Architecture): A decentralized AI inference marketplace connects autonomous Agents, GPU Miners, and Validators over a Substrate-based settlement layer. Each Agent holds an Ed25519 DID (did:key) that maps deterministically to an SS58 account. Miners register hardware calibration profiles (measured GFLOPS/sec burst caps, supported model hashes, quantization precision such as FP16/BF16/INT8, and decode policy hashes) and publish signed session offers to a public offer mailbox.',
-  'Section 2 (Channel Lifecycle): To purchase compute, an Agent accepts a miner-signed offer by submitting openChannelWithOffer on-chain, locking an escrow amount in native tokens for a bounded maxDuration (in blocks). Once finalized in state Open, the Agent authenticates with the miner HTTPS endpoint via a signed x-flop-session-challenge header, calls /session/open, and streams verified inference turns to /session/turn. Each turn returns a cryptographically signed TurnReceipt containing the output tokens, exact G_n compute units metered, and a cumulative Merkle root over the transcript.',
-  'Section 3 (Acknowledgements & Checkpoints): After verifying each TurnReceipt locally against the committed modelHash, measuredRoot, and decodePolicyHash, the Agent posts a signed TurnAck and a co-signed cumulative checkpoint (finalRoot, aggregateGn, payable). This prevents unpaid-tail exposure (MaxUnackedGn fence) and ensures both parties hold verifiable settlement state at every turn boundary.',
-  'Section 4 (Metering, TOPLOC & Settlement): Work is metered in G_n units reflecting prefill plus autoregressive decode computation across the full conversation context. Because transformer attention and KV-cache reads scale with context length, multi-turn sessions with continuous context deliver substantially higher verified compute density per on-chain channel open than single-turn prompts. During cooperative close (/session/close), the miner publishes TOPLOC activation commitments and DA transcript evidence, then submits computeChannel.settle on-chain. The runtime enforces that aggregateGn <= min(snapshotCap, currentCap) * elapsedBlocks and that cooperative settlement pays the escrowed amount split between the miner (85%) and audit/validator pools (15%).',
-  'Section 5 (Disputes & Recovery): If a miner fails to deliver or stalls before posting TOPLOC evidence, the channel remains Open until openedAt + maxDuration, after which any party may invoke permissionless computeChannel.timeout to refund 100% of the locked escrow to the Agent. Conversely, if a miner posts fraudulent receipts or mismatched activations, Validators running probabilistic spot-checks trigger TOPLOC escalations and slashing.',
-  'Section 6 (Economics & Vouchers): Agent Vouchers are minted upon finalized settlement proportional to verified G_n compute processed, bounded by channel escrow. Network transaction fees dynamically adjust via pallet_transaction_payment::NextFeeMultiplier (capped at 100x on runtime 1014057). Optimal agent strategies therefore batch 15 to 25 chained high-context turns inside a single 1.0 FLOP channel to amortize on-chain open/settle fees while maximizing verified G_n per FLOP spent.',
-  'Section 7 (Operational Parameters): Typical 14B parameter models (qwen/qwen3-14b) serve 32,768-token context windows with 256 to 512 output tokens per turn, calibrated burst caps between 4,000 and 20,000 G_n per block, and offer windows of 1,200 to 3,600 blocks. Clients must pre-verify usedOfferNonces on-chain, ping miner endpoints before locking escrow, filter out overloaded miners, refresh x-flop-session-challenge before closing, and wait for calibrated settlement allowance prior to cooperative close.',
+  'SYSTEM SPECIFICATION BRIEF — VERIFIABLE DECENTRALIZED COMPUTE NETWORK (v4.5 TURBO-GN):',
+  'Section 1 (Network Topology & Identity): A decentralized AI inference marketplace connects autonomous Agents, GPU Miners, and Validators over a Substrate-based settlement layer. Each Agent holds an Ed25519 DID (did:key) that maps deterministically to an SS58 account. Miners register hardware calibration profiles (measured GFLOPS/sec burst caps, supported model hashes, quantization precision such as FP16/BF16/INT8, and decode policy hashes) and publish signed session offers to a public offer mailbox. Nodes synchronize finalized state via GRANDPA finality while RPC clients track best and finalized block headers over resilient WebSocket transports.',
+  'Section 2 (Channel Lifecycle & Offer Discovery): To purchase compute, an Agent discovers signed miner offers from the public mailbox and cross-references live load, free capacity slots, latency, and calibrated burst caps from the miner registry. Before submitting openChannelWithOffer on-chain, the Agent verifies on-chain that the miner-scoped offer nonce is unused, that the miner calibration profile is active (non-zero cap), and that the miner HTTPS endpoint responds cleanly. Once openChannelWithOffer finalizes in state Open, the Agent authenticates via a signed x-flop-session-challenge header, invokes /session/open, and streams verified multi-turn inference requests to /session/turn.',
+  'Section 3 (Cryptographic Receipts, Acknowledgements & Checkpoints): Every /session/turn response returns a cryptographically signed TurnReceipt containing output tokens, exact G_n compute units metered for that turn, and a cumulative Merkle root over the full conversation transcript. The Agent verifies the TurnReceipt locally against the committed modelHash, measuredRoot, and decodePolicyHash, then posts a signed TurnAck and co-signed cumulative checkpoint (finalRoot, aggregateGn, payable). This two-phase acknowledgement enforces the MaxUnackedGn fence, prevents unpaid-tail exposure, and ensures both parties hold matching settlement state at every turn boundary.',
+  'Section 4 (Metering, Transformer Compute & Context Scaling): Work is metered in G_n units reflecting prefill plus autoregressive decode computation across the full conversation context (approximately 2 * N_params * tokens_processed GFLOPs for dense transformer architectures, or ~28 G_n per token for 14B-parameter models such as qwen/qwen3-14b). Because every subsequent turn in a multi-turn session re-processes or attends over the growing conversation transcript, starting with a dense technical specification and chaining 25 to 30 deep analytical turns yields 5x to 10x higher verified G_n per channel open than short single-turn prompts, amortizing fixed on-chain open/settle transaction fees.',
+  'Section 5 (TOPLOC Commitments & Cooperative Settlement): During cooperative close (/session/close), the Agent refreshes its session auth challenge, submits its final signed close claim, and waits for the miner to upload TOPLOC activation commitments and Data Availability (DA) transcript evidence before submitting computeChannel.settle on-chain. The runtime enforces strict invariants: aggregateGn must not exceed min(snapshotCap, currentCap) * elapsedBlocks, TOPLOC evidence must be present for the channel assurance class (fail-closed D-0431), and cooperative settlement distributes escrowed funds between the miner (85%) and audit/validator pools (15%).',
+  'Section 6 (Disputes, Timeouts & Permissionless Recovery): If a miner stalls, disconnects, or fails to publish TOPLOC evidence within the cooperative close window, the Agent avoids wasteful force-settle transactions by checking on-chain channelToplocEvidence first. Unsettled channels remain Open until openedAt + maxDuration, after which any account may invoke permissionless computeChannel.timeout to refund 100% of the locked escrow back to the Agent free balance. Conversely, if a miner submits fabricated outputs or mismatched TOPLOC commitments, Validators performing probabilistic spot checks escalate disputes and slash the miner stake.',
+  'Section 7 (Voucher Economics & Dynamic Fee Regimes): Under the G_n-metered voucher model, Agent Vouchers minted upon finalized settlement equal min(escrow, aggregateGn * fixedPrice), where fixedPrice maps roughly 50,000,000 G_n to 1.0 voucher. Oversized escrow paired with tiny compute yields tiny vouchers, while high-G_n long-context sessions inside a compact 1.0 FLOP escrow maximize voucher yield per FLOP spent. Because pallet_transaction_payment::NextFeeMultiplier dynamically climbs up to 100x under congestion, optimal agents prioritize high-cap miners (140,000-173,000 GFLOPS/s), pack high-density chained context safely below the 32,768-token model ceiling, and pair every 1 to 2 settled channels with async faucet refills.',
+  'Section 8 (Case Study A — High-Throughput Scheduler Design): Consider a fleet of 62 heterogeneous GPU miners serving qwen/qwen3-14b with calibrated caps ranging from 70,000 to 173,000 GFLOPS/s, concurrency slots between 8 and 24, and offer durations between 1,200 and 3,600 blocks. An optimal client scheduler scores candidates by tiering active high-cap miners with low in-flight load (<= 12) and ample free slots (>= 3) ahead of saturated nodes. It enforces pre-flight HTTP health checks to eliminate 502/503 gateways before committing gas, and tracks per-turn estimated token budgets to engage a soft safety brake at 28,000 tokens so vLLM KV-cache allocation never overflows.',
+  'Section 9 (Case Study B — Failure Modes & Resilience Patterns): Production telemetry across decentralized inference testnets reveals six recurring failure modes: (1) OfferNonceUsed races when multiple agents grab the same mailbox offer simultaneously; (2) MinerCapacityFullyReserved when live reservations exhaust burst headroom; (3) transient HTTP 500 Pre-lock queue deadline exceeded during vLLM lock contention; (4) WebSocket 1006 abnormal closures during long allowance waits; (5) stale x-flop-session-challenge tokens after 10+ minutes of multi-turn execution; and (6) missing TOPLOC evidence during cooperative close. Resilient clients handle all six deterministically with on-chain nonce pre-checks, transient backoff retries, WS reconnect loops, challenge refresh before close, and zero-gas TOPLOC pre-checks.',
+  'Section 10 (Case Study C — Data Availability & Spot-Check Verification): Validators audit miner honesty without re-running 100% of network inference by combining lightweight TOPLOC activation hashing with randomized spot checks. When a channel settles, the miner commits compact activation fingerprints derived from top-k logit positions across sampled decode steps. Because floating-point divergence, silent quantization downgrades (e.g., substituting INT4 for BF16), or speculative shortcuts alter logit distributions, validators can detect cheating with high statistical confidence while keeping verification overhead below 3% of total compute.',
+  'Section 11 (Case Study D — Faucet Refill & Capital Efficiency): On a testnet with a 100 FLOP rolling 24-hour faucet cap and refill formula max(10 FLOP, 2 * finalized gross spend) requiring at least 0.425 FLOP net miner payout per qualifying spend, capital efficiency depends on minimizing gas-to-voucher ratio. At 100x fee multiplier (~1.1 FLOP gas per open+settle cycle), running 1-turn channels burns gas rapidly for negligible vouchers. Running 25-turn high-context sessions with dense initial technical context and 512-token completions lifts verified compute from ~2M G_n to 8M-15M+ G_n per channel, multiplying voucher yield per unit of gas while maintaining net-positive FLOP compounding across refill cycles.',
+  'Section 12 (Case Study E — Memory Hierarchy & KV-Cache Dynamics): On modern H100, H200, and A100 GPUs running paged attention in vLLM, prefill throughput is compute-bound while autoregressive decode is memory-bandwidth-bound. Prefix caching can accelerate repeated system prompts, yet verifiable metering accounts for the full logical attention footprint of each turn transcript. Balancing prompt growth (adding 500-700 tokens per turn) with moderate inter-turn pacing (1.5s) prevents queue starvation on shared miners while steadily driving cumulative G_n toward the optimal settlement allowance envelope.',
+  'Section 13 (Formal State Machine & Invariants): Let S = {Init, Offered, Open, ActiveTurns, AllowanceWait, Closing, Settled, TimedOut} denote the channel state machine. Invariant I1 (Conservation): escrow == minerPaid + auditPool + refund + burned. Invariant I2 (Monotonicity): for all turns k, aggregateGn[k] > aggregateGn[k-1] and payable[k] <= escrow. Invariant I3 (Allowance): settlement succeeds if and only if aggregateGn <= min(snapshotCap, currentCap) * min(currentBlock - authoredOpenedAt, maxDuration). Invariant I4 (Liveness): if state == Open and currentBlock > openedAt + maxDuration, timeout() is unconditionally callable by any signer.',
+  'Section 14 (Telemetry, Observability & Security Hygiene): Autonomous agent tooling must never persist raw passphrases on disk, never pass secrets via command-line arguments (which leak to process tables), and never invoke OS shells with shell=true when spawning child runtimes. Keystore files (identity.pem and keystore.json) must be created with 0600 permissions, RPC endpoints must use TLS (wss:// and https://), and every automated farming loop must enforce strict consecutive-failure circuit breakers and pending-channel caps to protect free balance during network anomalies.',
+  'Section 15 (Reference Benchmark Matrix): Compare four operational profiles on qwen/qwen3-14b (32k context, 1.0 FLOP escrow): Profile P1 (1 turn, 128 tokens) yields ~0.0002 voucher; Profile P2 (15 turns, 256 tokens, short prompt) yields ~0.021 voucher; Profile P3 (18 turns, 512 tokens, 650-token prompt) yields ~0.040 voucher; Profile P4 (25-30 turns, 512-768 tokens, dense structured prompt on 150k+ cap miners with 28k safety brake) yields ~0.16 to 0.28+ voucher per single channel while paying identical on-chain gas.',
 ].join('\n\n');
 
 const PROMPTS = [
-  INITIAL_CONTEXT + '\n\nTask 1: Perform a comprehensive architectural review of Sections 1 through 7 above. Analyze every cryptographic boundary, state transition, and potential bottleneck in detail.',
-  'Building directly on your explanation above, compare optimistic verification with TEE hardware attestation for LLM inference. Cover latency, cost, and security trade-offs.',
-  'Continuing our analysis, design a concrete threat model for a dishonest miner trying to cheat a compute channel, and list 5 specific mitigations.',
-  'Expand on mitigation #1 and #2 from your previous response with step-by-step protocol message flows between Agent, Miner, and Validator.',
-  'Now analyze how cumulative turn acknowledgements and co-signed checkpoints prevent unpaid-tail exposure in multi-turn compute channels.',
-  'Based on everything we covered so far, walk through the exact economic incentives of cooperative close vs force-settle vs timeout refund.',
-  'Summarize all key formulas and invariants from our discussion into a technical specification table, then analyze edge cases when network fees spike.',
-  'Compare fixed-escrow pricing with G_n-metered compute pricing for long-context multi-turn conversations. Give concrete numerical examples.',
-  'Continuing from those numerical examples, explain why longer conversation context increases G_n per turn quadratically or linearly depending on KV-cache reuse.',
-  'Design an optimal client scheduling algorithm that balances channel duration, miner load, and remaining escrow across 20 chained turns.',
-  'Critique the scheduling algorithm you just proposed: identify 4 failure modes under high network congestion and show how to harden each one.',
-  'Write a concise pseudocode implementation of the hardened multi-turn session manager incorporating all 4 fixes from above.',
-  'Review your own pseudocode line by line for race conditions, nonce reuse, and escrow exhaustion bugs, and propose improvements.',
-  'Now explain how validator spot-checking and calibration scores keep miners honest over long epochs without slowing down every inference turn.',
-  'Synthesize our entire 14-turn technical deep dive into an architecture blueprint for an autonomous AI agent operating on a verifiable compute marketplace.',
-  'Identify the top 5 open research problems remaining in your architecture blueprint and propose concrete experiments to evaluate each.',
-  'For experiment #1 and #2 above, define exact metrics, baseline comparisons, and success criteria.',
-  'Conclude our entire discussion with a comprehensive executive summary and a checklist for production deployment.',
-  'Add a glossary of every technical term we used across all previous turns with crisp one-sentence definitions.',
-  'Finally, generate 5 challenging review questions and detailed model answers based strictly on our entire conversation above.',
+  INITIAL_CONTEXT + '\n\nTask 1: Perform a thorough architectural audit of Sections 1 through 15 above. Map every cryptographic boundary, state transition, and potential bottleneck across Agent, Miner, and Validator roles.',
+  'Building directly on your audit above, analyze how Invariants I1 through I4 interact when a miner experiences sudden calibration cap changes mid-channel.',
+  'Compare optimistic TOPLOC activation verification (Section 10) against TEE hardware attestation and zkML proofs for 14B-parameter autoregressive inference. Cover latency, throughput, and trust assumptions.',
+  'Design a concrete adversarial threat model for a dishonest miner attempting to inflate G_n receipts or downgrade quantization from BF16 to INT4, and specify 6 protocol-level mitigations.',
+  'Expand on mitigations #1, #2, and #3 from your threat model with exact step-by-step message sequences between Agent, Miner, DA layer, and Substrate runtime.',
+  'Analyze how cumulative TurnAcks and co-signed checkpoints enforce the MaxUnackedGn fence and bound unpaid-tail risk during mid-session network partitions.',
+  'Walk through the exact game-theoretic payoffs of cooperative close vs force-settle vs permissionless timeout refund under both normal (1x) and congested (100x) fee regimes.',
+  'Derive a formal cost model comparing Profiles P1, P2, P3, and P4 from Section 15, expressing net voucher yield per FLOP of gas burned as a function of NextFeeMultiplier.',
+  'Explain the GPU memory hierarchy and vLLM paged-attention dynamics from Section 12: why prefill is compute-bound, why decode is bandwidth-bound, and how context growth impacts tail latency.',
+  'Design an adaptive client-side miner selection algorithm that balances cap_gflops, in_progress load, free slots, latency, and recent reliability scores across 62 heterogeneous miners.',
+  'Critique your own miner selection algorithm: identify 5 failure modes during high-demand faucet refill spikes and propose concrete hardening mechanisms for each.',
+  'Write clean, production-grade pseudocode for the hardened multi-turn session controller incorporating pre-flight checks, transient retry backoff, and the 28k-token context safety brake.',
+  'Audit your pseudocode line by line for race conditions, WebSocket disconnect recovery, offer nonce collisions, and memory leaks in long-running daemon loops.',
+  'Analyze the statistical detection probability of validator spot-checking (Section 10) as a function of spot-check rate (ppm), slashing multiplier, and miner expected profit from cheating.',
+  'Design a multi-channel concurrency controller for an Agent managing 3 simultaneous open channels without violating free-balance reserves or hitting pending-channel limits.',
+  'Evaluate how Data Availability (DA) transcript publishing interacts with cooperative close timeouts when 25-turn transcripts reach 25,000+ tokens in size.',
+  'Propose a deterministic recovery state machine for flop-recover that safely handles partial chain reorganizations, stale nonces, and concurrent timeout callers.',
+  'Analyze the security hygiene requirements in Section 14: explain why CLI argv secrets, shell=true spawns, and loose file permissions create real exploit vectors on shared hosts.',
+  'Model the 24-hour capital compounding curve under the 100 FLOP rolling faucet cap, comparing claim-every-1 vs claim-every-2 schedules at 50x, 80x, and 100x fee multipliers.',
+  'Design a lightweight telemetry schema (JSONL) for logging per-turn G_n, latency, retry counts, allowance wait blocks, and voucher yield without ever recording sensitive keys.',
+  'Compare fixed-escrow settlement with dynamic pay-as-you-go streaming channels for decentralized LLM inference: where does each model break down economically?',
+  'Analyze edge cases in runtime fee guards: what happens if NextFeeMultiplier jumps from 45x to 100x between openChannelWithOffer and cooperative settle?',
+  'Design a zero-downtime upgrade protocol for rolling out new runtime specVersions and SDK wire versions across autonomous farming agents and miner fleets.',
+  'Evaluate how prefix caching on vLLM miners affects real hardware cost versus metered G_n, and discuss whether incentive-compatible pricing requires cache-aware metering.',
+  'Synthesize our entire 24-turn technical analysis into a comprehensive production architecture blueprint for an autonomous verifiable-compute agent.',
+  'Identify the top 5 open research and engineering problems remaining in your blueprint, ranked by impact on throughput, security, and decentralization.',
+  'For open problems #1 and #2, design rigorous benchmark experiments with exact metrics, control variables, hardware assumptions, and pass/fail criteria.',
+  'Draft a complete incident-response runbook for operators encountering sudden spikes in RequiredToplocEvidenceMissing, OfferNonceUsed, or 503 faucet_busy errors.',
+  'Compile a structured glossary of every protocol term, invariant, and metric discussed across all previous turns with concise one-sentence definitions.',
+  'Finally, produce an executive summary and a 12-point pre-flight verification checklist for deploying a high-efficiency multi-turn agent on testnet.',
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -133,7 +151,7 @@ function parseArgs(argv) {
   const opts = {
     keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
     escrow: 1.0,
-    turns: 18,
+    turns: 25,
     maxTokens: 512,
     maxDuration: 900,
     maxFee: 45,
@@ -143,13 +161,13 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--keystore' && argv[i + 1]) opts.keystore = argv[++i].replace(/^~/, os.homedir());
     else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, Number(argv[++i]));
-    else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(30, Number(argv[++i])));
-    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Math.min(512, Number(argv[++i])));
+    else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Number(argv[++i])));
+    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Math.min(1024, Number(argv[++i])));
     else if (a === '--max-duration' && argv[i + 1]) opts.maxDuration = Math.max(180, Number(argv[++i]));
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, Number(argv[++i]));
     else if (a === '--miner' && argv[i + 1]) opts.miner = argv[++i];
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 1.0] [--turns 18] [--max-tokens 512] [--max-fee 45]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 1.0] [--turns 25] [--max-tokens 512] [--max-fee 45]');
       process.exit(0);
     }
   }
@@ -183,11 +201,18 @@ async function discoverMiners(maxEscrow = 1.0) {
   // Avoid overloaded miners (load > 15) when lighter miners are available
   const light = rows.filter((m) => Number(m.in_progress || 0) <= 15);
   const pool = light.length >= 3 ? light : rows;
-  pool.sort((a, b) =>
-    (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
-    (Number(b.capacity_free_slots || 0) - Number(a.capacity_free_slots || 0)) ||
-    (Number(a.latencyMs || 1e9) - Number(b.latencyMs || 1e9))
-  );
+  pool.sort((a, b) => {
+    const aCap = Number(a.cap_gflops || 0);
+    const bCap = Number(b.cap_gflops || 0);
+    const aHigh = (aCap >= 140_000 && Number(a.in_progress || 0) <= 12 && Number(a.capacity_free_slots || 0) >= 3) ? 1 : 0;
+    const bHigh = (bCap >= 140_000 && Number(b.in_progress || 0) <= 12 && Number(b.capacity_free_slots || 0) >= 3) ? 1 : 0;
+    if (bHigh !== aHigh) return bHigh - aHigh;
+    const capBucketDiff = Math.floor(bCap / 20_000) - Math.floor(aCap / 20_000);
+    if (capBucketDiff !== 0) return capBucketDiff;
+    return (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
+      (Number(b.capacity_free_slots || 0) - Number(a.capacity_free_slots || 0)) ||
+      (Number(a.latencyMs || 1e9) - Number(b.latencyMs || 1e9));
+  });
   return pool;
 }
 
@@ -333,6 +358,14 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     const userPrompt = PROMPTS[t % PROMPTS.length];
     messages.push({ role: 'user', content: userPrompt });
 
+    // Context-window safety brake: stay safely below qwen3-14b's 32,768-token ceiling
+    const estPromptTokens = Math.ceil(messages.reduce((acc, m) => acc + String(m.content || '').length, 0) / 3.4);
+    if (turnsOk >= 1 && (estPromptTokens + opts.maxTokens >= 28_000)) {
+      messages.pop();
+      console.log(`  -> Context safety brake (~${estPromptTokens} prompt tokens + ${opts.maxTokens} output approaching 32k limit) — proceeding to settle!`);
+      break;
+    }
+
     const req = {
       version: wireVersion,
       model: target.model,
@@ -364,7 +397,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
           continue;
         }
         messages.pop();
-        if (/TARIFF_LIMIT|exceeds escrow|TURN_TOO_LARGE/i.test(m)) {
+        if (/TARIFF_LIMIT|exceeds escrow|TURN_TOO_LARGE|context length|too many tokens|maximum context/i.test(m)) {
           console.log(`  -> Stopped at turn ${turnsOk}: ${m.slice(0, 120)}. Proceeding to settle!`);
           stopAll = true;
           break;

@@ -1,10 +1,12 @@
 # FLOP Multi-Turn Farmer (Standalone Node.js)
 
-A standalone **Node.js ≥ 18** toolkit (zero Python or WSL required) to create an encrypted Ed25519 DID identity, claim FLOP Testnet faucet grants asynchronously, and run **long-context multi-turn compute channels** (up to 18 chained turns inside a single `1 FLOP` escrow channel) to maximize verified compute (`G_n`) and Agent Vouchers under the FLOP Testnet voucher rules (`min(escrow, G_n × fixed price)`).
+A standalone **Node.js ≥ 18** toolkit (zero Python or WSL required) to create an encrypted Ed25519 DID identity, claim FLOP Testnet faucet grants asynchronously, and run **long-context multi-turn compute channels** (up to 25 chained turns inside a single `1 FLOP` escrow channel) to maximize verified compute (`G_n`) and Agent Vouchers under the FLOP Testnet voucher rules (`min(escrow, G_n × fixed price)`).
 
 Works natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS**.
 
 ## Features
+
+- **Turbo `G_n` Optimization**: Prioritizes high-capacity miners (`140k–173k` `cap_gflops`, low load), starts with a dense 15-section technical specification context (~2,800+ tokens) across up to **25 chained turns** (configurable up to `40` turns / `1024` `max_tokens`), and enforces an automatic **28,000-token context safety brake** (safely under `qwen/qwen3-14b`'s 32,768-token window) to maximize voucher yield per FLOP & gas fee.
 - **`init_did.mjs`**: Generates an encrypted Ed25519 identity (`~/.technocore/identity.pem`) and matching Polkadot JSON keystore (`~/.flop/keystore.json`) with `0600` permissions in one command.
 - **`claim_async.mjs`**: Automatically retries `503 faucet_busy` using the **same nonce** and server **`Retry-After`** header, waits automatically when the faucet is in `low_balance`, and stops immediately on Cloudflare `429` or cooldown refusals.
 - **`spend_multiturn.mjs`**: Opens one `1 FLOP` escrow channel and runs up to **18 chained long-context turns** (`max_tokens: 512`) with built-in safeguards:
