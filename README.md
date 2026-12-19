@@ -17,7 +17,7 @@ A standalone **Node.js ≥ 18** toolkit (zero Python required) to create an encr
 - **`recover.mjs`**: Permissionless `computeChannel.timeout` recovery to refund expired open channels.
 
 ## Requirements
-- **Node.js ≥ 18** (recommended on Linux, WSL Ubuntu, or macOS)
+- **Node.js ≥ 18** (works natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS** — no Python or WSL required!)
 
 ## Installation & Quick Start
 

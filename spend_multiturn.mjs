@@ -11,9 +11,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const __here = path.dirname(new URL(import.meta.url).pathname);
+const __here = path.dirname(fileURLToPath(import.meta.url));
 const FLOP_NM = fs.existsSync(path.join(__here, 'node_modules', '@flop-labs', 'sdk'))
   ? path.join(__here, 'node_modules')
   : path.join(os.homedir(), '.flop', 'node_modules');
