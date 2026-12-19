@@ -127,7 +127,7 @@ function parseArgs(argv) {
     passphraseFile: null,
     maxTries: Number(process.env.FLOP_TRIES || 40),
     defaultWaitSec: Number(process.env.FLOP_WAIT_SEC || 30),
-    minWait: Number(process.env.FLOP_MIN_WAIT || 95),
+    minWait: Number(process.env.FLOP_MIN_WAIT || 25),
     statusOnly: false,
     nonce: null,
   };
