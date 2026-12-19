@@ -449,8 +449,10 @@ async function runMultiTurnChannel(api, pair, target, opts) {
       break;
     }
     const snapCap = opened.snapshotCap ?? 0n;
-    if (snapCap > 0n && totalGn >= snapCap * 450n) {
-      console.log(`  -> total_Gn (${totalGn}) reached optimal cap target (${snapCap}/block) — proceeding to settle!`);
+    const maxSafeBlk = opened.maxDuration ? (BigInt(opened.maxDuration) * 7n) / 10n : 900n;
+    const capBlocks = maxSafeBlk < 900n ? maxSafeBlk : 900n;
+    if (snapCap > 0n && totalGn >= snapCap * capBlocks) {
+      console.log(`  -> total_Gn (${totalGn}) reached optimal cap target (${snapCap}/block x ${capBlocks} blocks) — proceeding to settle!`);
       break;
     }
     await sleep(1500);
