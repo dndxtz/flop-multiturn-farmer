@@ -13,7 +13,7 @@ A standalone **Node.js ≥ 18** toolkit (zero Python required) to create an encr
   - Automatic transient retry (`500` / `404 /session/open` re-open)
   - Full on-chain settlement allowance wait (`cap × elapsed ≥ total_Gn`) + `x-flop-session-challenge` refresh before cooperative close (`600s` window)
   - Free on-chain `channelToplocEvidence` check before falling back to `force-settle`
-- **`farm_multiturn.mjs`**: Full automated loop (**Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Auto-Recover Escrow**).
+- **`farm_multiturn.mjs`**: Full automated loop (**Multi-Turn Spend ↔ Auto-Refill Faucet every 2 settled channels (`--claim-every 2`) ↔ Auto-Recover Escrow**).
 - **`recover.mjs`**: Permissionless `computeChannel.timeout` recovery to refund expired open channels.
 
 ## Requirements
@@ -45,7 +45,8 @@ node claim_async.mjs --tries 120
 node farm_multiturn.mjs --channels 20
 
 # High-traffic mode (when fee multiplier is ~98-100x and balance >= 10 FLOP)
-node farm_multiturn.mjs --channels 10 --escrow 1.0 --max-fee 105
+# Auto-claims +10 FLOP refill every 2 settled channels (--claim-every 2, default) to stay net-positive even at 100x fees
+node farm_multiturn.mjs --channels 20 --escrow 1.0 --max-fee 105 --claim-every 2
 ```
 
 ### 4. Manual Escrow Recovery (if needed)
