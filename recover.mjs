@@ -18,7 +18,12 @@ const RPC = flag('--rpc') || 'wss://testnet.flop.network';
 const READER = 'https://testnet-reader.flop.network';
 const KEYSTORE = (flag('--keystore') || path.join(os.homedir(), '.flop', 'keystore.json')).replace(/^~/, os.homedir());
 const STATUS_ONLY = argv.includes('--status');
+const FORCE = argv.includes('--force');
 const AGENT = flag('--agent');
+if (argv.includes('-h') || argv.includes('--help')) {
+  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--force]');
+  process.exit(0);
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function promptHidden(label) {
@@ -108,10 +113,34 @@ async function main() {
       console.log(`\n${c.channelId.slice(0, 16)}…  escrow ${esc} FLOP | age ${age}/${maxDur}`);
       if (!isOpen) { console.log('  skip: channel is no longer open'); skipped++; continue; }
       if (age <= maxDur) { console.log(`  skip: ${maxDur - age} blocks remaining until maxDuration`); skipped++; continue; }
-      if (STATUS_ONLY) { console.log(`  ELIGIBLE for ${esc} FLOP refund`); continue; }
+      const tx = api.tx.computeChannel.timeout(c.channelId);
+      let estFee = 0n;
+      let feeFlop = 0;
+      try {
+        const info = await tx.paymentInfo(agent);
+        estFee = BigInt(info.partialFee.toString());
+        feeFlop = Number(estFee) / 1e18;
+      } catch {}
+
+      if (!FORCE && estFee > 0n && estFee >= BigInt(ch.escrow)) {
+        console.log(`  skip (anti-loss guard): timeout fee (~${feeFlop.toFixed(4)} FLOP) >= escrow (${esc} FLOP) — wait for lower fees or pass --force`);
+        skipped++;
+        continue;
+      }
+      if (STATUS_ONLY) {
+        const net = estFee > 0n ? ` | est fee ~${feeFlop.toFixed(4)} FLOP (net +${(esc - feeFlop).toFixed(4)} FLOP)` : '';
+        console.log(`  ELIGIBLE for ${esc} FLOP refund${net}`);
+        continue;
+      }
 
       try {
-        const tx = api.tx.computeChannel.timeout(c.channelId);
+        const acct = await api.query.system.account(pair.address);
+        const freeBal = BigInt(acct.data.free.toString());
+        if (estFee > 0n && freeBal <= estFee) {
+          console.log(`  skip: free balance (${(Number(freeBal) / 1e18).toFixed(4)} FLOP) too low for timeout fee (~${feeFlop.toFixed(4)} FLOP)`);
+          skipped++;
+          continue;
+        }
         let done;
         const finished = new Promise((r) => { done = r; });
         await tx.signAndSend(pair, ({ status, dispatchError, txHash }) => {

@@ -73,6 +73,7 @@ flowchart LR
 - **Context-Window Safety Brake**: Dynamically estimates cumulative prompt + completion tokens and cleanly transitions to settlement before approaching `qwen/qwen3-14b`'s `32,768`-token ceiling.
 - **Transient Fault Tolerance**: Automatically retries transient `500`/`502`/`503` queue spikes, re-opens dropped `/session/open` state, and reconnects WebSocket subscriptions during allowance waits.
 - **Fail-Safe Settlement**: Refreshes `x-flop-session-challenge` prior to `/session/close`, allows a full `600s` TOPLOC upload window, and checks on-chain `channelToplocEvidence` (zero gas) before attempting `force-settle`.
+- **Anti-Loss Refund Guard (`recover.mjs`)**: Checks live `paymentInfo` gas fees before calling `computeChannel.timeout` and automatically skips any refund where `timeout fee ≥ escrow` (override with `--force`), preventing net-negative gas spend at 100× fees.
 - **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (`≥ 3`) to protect free balance during network congestion.
 
 ---
