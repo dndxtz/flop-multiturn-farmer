@@ -5,7 +5,7 @@
 //
 // Usage:
 //   node spend_multiturn.mjs                     # 1 channel, 0.55 FLOP escrow, up to 25 chained turns
-//   node spend_multiturn.mjs --escrow 0.55 --turns 25 --max-tokens 512
+//   node spend_multiturn.mjs --escrow 0.55 --turns 25 --max-tokens 1024
 //   node spend_multiturn.mjs --max-fee 45        # max fee multiplier ceiling (default 45x)
 
 import fs from 'node:fs';
@@ -75,37 +75,39 @@ const INITIAL_CONTEXT = [
   'Section 15 (Reference Benchmark Matrix): Compare four operational profiles on qwen/qwen3-14b (32k context, 0.55 FLOP escrow): Profile P1 (1 turn, 128 tokens) yields ~0.0002 voucher; Profile P2 (15 turns, 256 tokens, short prompt) yields ~0.021 voucher; Profile P3 (18 turns, 512 tokens, 650-token prompt) yields ~0.040 voucher; Profile P4 (25-30 turns, 512-768 tokens, dense structured prompt on 150k+ cap miners with 28k safety brake) yields ~0.16 to 0.28+ voucher per single channel while paying identical on-chain gas.',
 ].join('\n\n');
 
+const LONG_OUT = ' Write at least 900 words in deep, exhaustive technical prose with concrete equations, step-by-step protocol flows, and zero filler or abrupt summaries.';
+
 const PROMPTS = [
-  INITIAL_CONTEXT + '\n\nTask 1: Perform a thorough architectural audit of Sections 1 through 15 above. Map every cryptographic boundary, state transition, and potential bottleneck across Agent, Miner, and Validator roles.',
-  'Building directly on your audit above, analyze how Invariants I1 through I4 interact when a miner experiences sudden calibration cap changes mid-channel.',
-  'Compare optimistic TOPLOC activation verification (Section 10) against TEE hardware attestation and zkML proofs for 14B-parameter autoregressive inference. Cover latency, throughput, and trust assumptions.',
-  'Design a concrete adversarial threat model for a dishonest miner attempting to inflate G_n receipts or downgrade quantization from BF16 to INT4, and specify 6 protocol-level mitigations.',
-  'Expand on mitigations #1, #2, and #3 from your threat model with exact step-by-step message sequences between Agent, Miner, DA layer, and Substrate runtime.',
-  'Analyze how cumulative TurnAcks and co-signed checkpoints enforce the MaxUnackedGn fence and bound unpaid-tail risk during mid-session network partitions.',
-  'Walk through the exact game-theoretic payoffs of cooperative close vs force-settle vs permissionless timeout refund under both normal (1x) and congested (100x) fee regimes.',
-  'Derive a formal cost model comparing Profiles P1, P2, P3, and P4 from Section 15, expressing net voucher yield per FLOP of gas burned as a function of NextFeeMultiplier.',
-  'Explain the GPU memory hierarchy and vLLM paged-attention dynamics from Section 12: why prefill is compute-bound, why decode is bandwidth-bound, and how context growth impacts tail latency.',
-  'Design an adaptive client-side miner selection algorithm that balances cap_gflops, in_progress load, free slots, latency, and recent reliability scores across 62 heterogeneous miners.',
-  'Critique your own miner selection algorithm: identify 5 failure modes during high-demand faucet refill spikes and propose concrete hardening mechanisms for each.',
-  'Write clean, production-grade pseudocode for the hardened multi-turn session controller incorporating pre-flight checks, transient retry backoff, and the 28k-token context safety brake.',
-  'Audit your pseudocode line by line for race conditions, WebSocket disconnect recovery, offer nonce collisions, and memory leaks in long-running daemon loops.',
-  'Analyze the statistical detection probability of validator spot-checking (Section 10) as a function of spot-check rate (ppm), slashing multiplier, and miner expected profit from cheating.',
-  'Design a multi-channel concurrency controller for an Agent managing 3 simultaneous open channels without violating free-balance reserves or hitting pending-channel limits.',
-  'Evaluate how Data Availability (DA) transcript publishing interacts with cooperative close timeouts when 25-turn transcripts reach 25,000+ tokens in size.',
-  'Propose a deterministic recovery state machine for flop-recover that safely handles partial chain reorganizations, stale nonces, and concurrent timeout callers.',
-  'Analyze the security hygiene requirements in Section 14: explain why CLI argv secrets, shell=true spawns, and loose file permissions create real exploit vectors on shared hosts.',
-  'Model the 24-hour capital compounding curve under the 100 FLOP rolling faucet cap, comparing claim-every-1 vs claim-every-2 schedules at 50x, 80x, and 100x fee multipliers.',
-  'Design a lightweight telemetry schema (JSONL) for logging per-turn G_n, latency, retry counts, allowance wait blocks, and voucher yield without ever recording sensitive keys.',
-  'Compare fixed-escrow settlement with dynamic pay-as-you-go streaming channels for decentralized LLM inference: where does each model break down economically?',
-  'Analyze edge cases in runtime fee guards: what happens if NextFeeMultiplier jumps from 45x to 100x between openChannelWithOffer and cooperative settle?',
-  'Design a zero-downtime upgrade protocol for rolling out new runtime specVersions and SDK wire versions across autonomous farming agents and miner fleets.',
-  'Evaluate how prefix caching on vLLM miners affects real hardware cost versus metered G_n, and discuss whether incentive-compatible pricing requires cache-aware metering.',
-  'Synthesize our entire 24-turn technical analysis into a comprehensive production architecture blueprint for an autonomous verifiable-compute agent.',
-  'Identify the top 5 open research and engineering problems remaining in your blueprint, ranked by impact on throughput, security, and decentralization.',
-  'For open problems #1 and #2, design rigorous benchmark experiments with exact metrics, control variables, hardware assumptions, and pass/fail criteria.',
-  'Draft a complete incident-response runbook for operators encountering sudden spikes in RequiredToplocEvidenceMissing, OfferNonceUsed, or 503 faucet_busy errors.',
-  'Compile a structured glossary of every protocol term, invariant, and metric discussed across all previous turns with concise one-sentence definitions.',
-  'Finally, produce an executive summary and a 12-point pre-flight verification checklist for deploying a high-efficiency multi-turn agent on testnet.',
+  INITIAL_CONTEXT + '\n\nTask 1: Perform a thorough architectural audit of Sections 1 through 15 above. Map every cryptographic boundary, state transition, and potential bottleneck across Agent, Miner, and Validator roles.' + LONG_OUT,
+  'Continue deeper from your audit above: analyze how Invariants I1 through I4 interact when a miner experiences sudden calibration cap changes mid-channel.' + LONG_OUT,
+  'Continue deeper: compare optimistic TOPLOC activation verification (Section 10) against TEE hardware attestation and zkML proofs for autoregressive LLM inference across latency, throughput, and trust assumptions.' + LONG_OUT,
+  'Continue deeper: design a concrete adversarial threat model for a dishonest miner attempting to inflate G_n receipts or silently downgrade quantization from BF16 to INT4, and specify 6 protocol-level mitigations.' + LONG_OUT,
+  'Continue deeper on mitigations #1, #2, and #3 from your threat model with exact step-by-step message sequences between Agent, Miner, DA layer, and Substrate runtime.' + LONG_OUT,
+  'Continue deeper: analyze how cumulative TurnAcks and co-signed checkpoints enforce the MaxUnackedGn fence and bound unpaid-tail risk during mid-session network partitions.' + LONG_OUT,
+  'Continue deeper: walk through the exact game-theoretic payoffs of cooperative close vs timeout refund under both normal (1x) and congested (100x) fee regimes.' + LONG_OUT,
+  'Continue deeper: derive a formal cost model comparing Profiles P1, P2, P3, and P4 from Section 15, expressing net voucher yield per FLOP of gas burned as a function of NextFeeMultiplier.' + LONG_OUT,
+  'Continue deeper on GPU memory hierarchy and vLLM paged-attention dynamics from Section 12: why prefill is compute-bound, why decode is bandwidth-bound, and how context growth impacts tail latency.' + LONG_OUT,
+  'Continue deeper: design an adaptive client-side miner selection algorithm balancing cap_gflops, maxDuration, in_progress load, free slots, and latency across heterogeneous GPU fleets.' + LONG_OUT,
+  'Continue deeper and critique your own miner selection algorithm: identify 5 failure modes during high-demand faucet refill spikes and specify concrete hardening mechanisms for each.' + LONG_OUT,
+  'Continue deeper: write production-grade pseudocode for the hardened multi-turn session controller incorporating pre-flight checks, transient retry backoff, and the 28k-token context safety brake.' + LONG_OUT,
+  'Continue deeper: audit your pseudocode line by line for race conditions, WebSocket disconnect recovery, offer nonce collisions, and memory leaks in long-running loops.' + LONG_OUT,
+  'Continue deeper: analyze the statistical detection probability of validator spot-checking (Section 10) as a function of spot-check rate (ppm), slashing multiplier, and miner expected profit from cheating.' + LONG_OUT,
+  'Continue deeper: design a multi-channel concurrency controller for an Agent managing simultaneous open channels without violating free-balance reserves or pending-channel caps.' + LONG_OUT,
+  'Continue deeper: evaluate how Data Availability (DA) transcript publishing interacts with cooperative close timeouts when multi-turn transcripts reach 25,000+ tokens in size.' + LONG_OUT,
+  'Continue deeper: propose a deterministic recovery state machine for permissionless timeout refunds that handles partial chain reorganizations, anti-loss gas guards, and concurrent callers.' + LONG_OUT,
+  'Continue deeper on security hygiene (Section 14): explain why CLI argv secrets, shell=true spawns, and loose keystore permissions create real exploit vectors on shared hosts.' + LONG_OUT,
+  'Continue deeper: model the 24-hour capital compounding curve under the 100 FLOP rolling faucet cap, comparing claim-every-1 vs claim-every-2 schedules at 50x, 80x, and 100x fees.' + LONG_OUT,
+  'Continue deeper: design a lightweight JSONL telemetry schema for logging per-turn G_n, latency, retry counts, allowance wait blocks, and voucher yield without recording sensitive keys.' + LONG_OUT,
+  'Continue deeper: compare fixed-escrow settlement with dynamic pay-as-you-go streaming channels for decentralized LLM inference and identify where each model breaks down.' + LONG_OUT,
+  'Continue deeper: analyze edge cases in runtime fee guards when NextFeeMultiplier jumps from 45x to 100x between channel open and cooperative close.' + LONG_OUT,
+  'Continue deeper: design a zero-downtime upgrade protocol for rolling out new runtime specVersions and SDK wire versions across autonomous agents and miner fleets.' + LONG_OUT,
+  'Continue deeper: evaluate how vLLM prefix caching affects real hardware cost versus metered G_n, and discuss incentive-compatible cache-aware metering.' + LONG_OUT,
+  'Continue deeper: synthesize our entire technical analysis into a comprehensive production architecture blueprint for an autonomous verifiable-compute agent.' + LONG_OUT,
+  'Continue deeper: identify the top 5 open research and engineering problems remaining in your blueprint, ranked by impact on throughput, security, and decentralization.' + LONG_OUT,
+  'Continue deeper on open problems #1 and #2: design rigorous benchmark experiments with exact metrics, control variables, hardware assumptions, and pass/fail criteria.' + LONG_OUT,
+  'Continue deeper: draft a complete incident-response runbook for operators encountering spikes in RequiredToplocEvidenceMissing, OfferNonceUsed, or 503 faucet_busy errors.' + LONG_OUT,
+  'Continue deeper: compile a structured glossary of every protocol term, invariant, and metric discussed across all previous turns with detailed technical definitions.' + LONG_OUT,
+  'Conclude with an exhaustive executive summary and a 12-point pre-flight verification checklist for deploying a high-efficiency multi-turn agent on testnet.' + LONG_OUT,
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -152,7 +154,7 @@ function parseArgs(argv) {
     keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
     escrow: 0.55,
     turns: 25,
-    maxTokens: 512,
+    maxTokens: 1024,
     maxDuration: 900,
     maxFee: 45,
     miner: null,
@@ -167,7 +169,7 @@ function parseArgs(argv) {
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, Number(argv[++i]));
     else if (a === '--miner' && argv[i + 1]) opts.miner = argv[++i];
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 512] [--max-fee 45]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 1024] [--max-fee 45]');
       process.exit(0);
     }
   }
@@ -207,6 +209,8 @@ async function discoverMiners(maxEscrow = 1.0) {
     const aHigh = (aCap >= 140_000 && Number(a.in_progress || 0) <= 12 && Number(a.capacity_free_slots || 0) >= 3) ? 1 : 0;
     const bHigh = (bCap >= 140_000 && Number(b.in_progress || 0) <= 12 && Number(b.capacity_free_slots || 0) >= 3) ? 1 : 0;
     if (bHigh !== aHigh) return bHigh - aHigh;
+    const durDiff = Number(b.maxDurationSeconds || 0) - Number(a.maxDurationSeconds || 0);
+    if (Math.abs(durDiff) >= 600) return durDiff;
     const capBucketDiff = Math.floor(bCap / 20_000) - Math.floor(aCap / 20_000);
     if (capBucketDiff !== 0) return capBucketDiff;
     return (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
@@ -511,22 +515,13 @@ async function runMultiTurnChannel(api, pair, target, opts) {
       }
     });
   } catch (coopErr) {
-    console.log(`   Cooperative close failed (${String(coopErr.message).slice(0, 90)}), checking state & force-settle fallback...`);
+    console.log(`   Cooperative close failed (${String(coopErr.message).slice(0, 90)}), checking on-chain channel state...`);
     const snap = await rt.snapshot(channelId).catch(() => null);
     if (snap?.channel && snap.channel.state !== 'Open') {
       console.log(`   Channel is already ${snap.channel.state} on-chain!`);
       settlement = { txHash: '(settled-by-miner)' };
     } else {
-      // Cek dulu apakah miner sudah submit TOPLOC evidence (gratis, nol gas) — kalau belum, force-settle pasti revert RequiredToplocEvidenceMissing
-      let hasEvidence = false;
-      try {
-        const ev = await api.query.computeChannel.channelToplocEvidence?.(channelId);
-        hasEvidence = Boolean(ev && !ev.isEmpty);
-      } catch {}
-      if (!hasEvidence) {
-        throw new Error('Miner did not submit TOPLOC evidence within 600s — skipping force-settle to save gas (will auto-refund via recover.mjs)');
-      }
-      settlement = await session.close();
+      throw new Error('Cooperative close did not finalize within 600s — skipping force-settle (cooperative-only mode to avoid RequiredToplocEvidenceMissing & wasted gas)');
     }
   }
 

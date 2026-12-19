@@ -71,7 +71,7 @@ function parseArgs(argv) {
     channels: 15,
     escrow: 0.55,
     turns: 25,
-    maxTokens: 512,
+    maxTokens: 1024,
     maxFee: 45,
     claimTries: 120,
     claimEvery: 2,
