@@ -1,78 +1,197 @@
-# FLOP Multi-Turn Farmer (Standalone Node.js)
+<div align="center">
 
-A standalone **Node.js ≥ 18** toolkit (zero Python or WSL required) to create an encrypted Ed25519 DID identity, claim FLOP Testnet faucet grants asynchronously, and run **long-context multi-turn compute channels** (up to 25 chained turns inside a single `1 FLOP` escrow channel) to maximize verified compute (`G_n`) and Agent Vouchers under the FLOP Testnet voucher rules (`min(escrow, G_n × fixed price)`).
+# FLOP Multi-Turn Farmer
 
-Works natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS**.
+**Standalone Node.js automation suite for high-efficiency FLOP Testnet compute channels, async faucet compounding, and permissionless escrow recovery.**
 
-## Features
+[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A518-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Zero Python](https://img.shields.io/badge/Dependencies-Pure%20Node.js-blue)](package.json)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#quick-start)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-- **Turbo `G_n` Optimization**: Prioritizes high-capacity miners (`140k–173k` `cap_gflops`, low load), starts with a dense 15-section technical specification context (~2,800+ tokens) across up to **25 chained turns** (configurable up to `40` turns / `1024` `max_tokens`), and enforces an automatic **28,000-token context safety brake** (safely under `qwen/qwen3-14b`'s 32,768-token window) to maximize voucher yield per FLOP & gas fee.
-- **`init_did.mjs`**: Generates an encrypted Ed25519 identity (`~/.technocore/identity.pem`) and matching Polkadot JSON keystore (`~/.flop/keystore.json`) with `0600` permissions in one command.
-- **`claim_async.mjs`**: Automatically retries `503 faucet_busy` using the **same nonce** and server **`Retry-After`** header, waits automatically when the faucet is in `low_balance`, and stops immediately on Cloudflare `429` or cooldown refusals.
-- **`spend_multiturn.mjs`**: Opens one `1 FLOP` escrow channel and runs up to **18 chained long-context turns** (`max_tokens: 512`) with built-in safeguards:
-  - Free on-chain miner calibration check (`rt.minerCalibrated()`, skips `cap=0` / `calibrationBlocked` miners)
-  - Free on-chain `usedOfferNonces` check (avoids wasted gas on already-taken offers)
-  - Pre-flight HTTP reachability ping to the miner endpoint (skips `502/503/504` / unreachable miners)
-  - Low-load miner filtering (`load ≤ 15`, `capacity_free_slots ≥ 2`, `waiting == 0`)
-  - Automatic transient retry (`500` / `404 /session/open` re-open) & WebSocket reconnect handling
-  - Full on-chain settlement allowance wait (`cap × elapsed ≥ total_Gn`) + `x-flop-session-challenge` refresh before cooperative close (`600s` window)
-  - Free on-chain `channelToplocEvidence` check before falling back to `force-settle`
-- **`farm_multiturn.mjs`**: Full automated loop (**Multi-Turn Spend ↔ Auto-Refill Faucet every 2 settled channels (`--claim-every 2`) ↔ Auto-Recover Escrow**).
-- **`recover.mjs`**: Permissionless `computeChannel.timeout` recovery to refund expired open channels.
+</div>
+
+---
+
+## Overview
+
+**FLOP Multi-Turn Farmer** is a zero-Python, cross-platform Node.js toolkit built specifically for the FLOP Testnet `G_n`-metered voucher economy:
+
+```text
+Agent Vouchers = min(escrow, G_n processed × fixed price)
+```
+
+Instead of burning on-chain gas on low-compute single-turn channels, this toolkit batches **up to 25–30 chained long-context inference turns** inside a single `1.0 FLOP` channel on top-calibrated miners, pairing settled work with **async faucet refills** and **permissionless escrow recovery**.
+
+### Why Turbo `G_n` Multi-Turn?
+
+| Strategy (1.0 FLOP Escrow, `qwen/qwen3-14b`) | Turns | Initial Context | Est. Verified `G_n` | Est. Vouchers / Channel | Efficiency vs 1-Turn |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Single-turn baseline | 1 | ~200 tokens | ~10,000 | ~0.0002 | 1× |
+| Standard multi-turn | 15 | ~300 tokens | ~1,040,000 | ~0.021 | ~105× |
+| **Balanced Turbo (default)** | **25** | **~2,700 tokens** | **~6,700,000+** | **~0.13–0.16** | **~700×** |
+| **High-Throughput Turbo** | **30** | **~2,700 tokens** | **~12,000,000+** | **~0.24–0.28** | **~1,200×** |
+
+> All profiles pay the **exact same** on-chain open & settle transaction fees.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Discover Miners] --> B[Pre-Flight Checks<br/>cap_gflops · nonce · HTTP ping]
+    B --> C[Open 1 FLOP Channel]
+    C --> D[25-30 Chained Turns<br/>28k Token Safety Brake]
+    D --> E[Wait On-Chain Allowance<br/>cap × elapsed ≥ total_Gn]
+    E --> F[Refresh Auth &<br/>Cooperative Close]
+    F --> G[Settle & Mint Vouchers]
+    G --> H[Async Faucet Refill<br/>Same-Nonce + Retry-After]
+    H --> A
+    F -. Timeout / Missing TOPLOC .-> I[Zero-Gas Skip →<br/>Auto Timeout Refund]
+    I --> A
+```
+
+---
+
+## Toolkit Components
+
+| Script | Purpose |
+| :--- | :--- |
+| `init_did.mjs` | Generates an encrypted Ed25519 DID (`~/.technocore/identity.pem`) and matching Polkadot keystore (`~/.flop/keystore.json`) with `0600` permissions. |
+| `claim_async.mjs` | Claims starter (`+5 FLOP`) and refill (`max(10 FLOP, 2× spend)`) grants with automatic `503 faucet_busy` same-nonce retries honoring `Retry-After`. |
+| `spend_multiturn.mjs` | Executes a single hardened multi-turn compute channel with high-cap miner ranking, 15-section technical context, and automatic `28k`-token safety brake. |
+| `farm_multiturn.mjs` | End-to-end automated loop orchestrating **Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Permissionless Escrow Recovery**. |
+| `recover.mjs` | Inspects open channels (`--status`) and executes permissionless `computeChannel.timeout` refunds for any channel past `maxDuration`. |
+
+---
+
+## Built-In Safeguards
+
+- **High-Cap Miner Prioritization**: Tiers active miners with `cap_gflops ≥ 140,000`, low in-flight load (`≤ 12`), and ample free slots (`≥ 3`) so settlement allowance fills rapidly.
+- **Zero-Gas Pre-Flight Filtering**: Verifies on-chain `minerCalibrated()`, checks `usedOfferNonces`, and pings the miner HTTPS endpoint before locking escrow.
+- **Context-Window Safety Brake**: Dynamically estimates cumulative prompt + completion tokens and cleanly transitions to settlement before approaching `qwen/qwen3-14b`'s `32,768`-token ceiling.
+- **Transient Fault Tolerance**: Automatically retries transient `500`/`502`/`503` queue spikes, re-opens dropped `/session/open` state, and reconnects WebSocket subscriptions during allowance waits.
+- **Fail-Safe Settlement**: Refreshes `x-flop-session-challenge` prior to `/session/close`, allows a full `600s` TOPLOC upload window, and checks on-chain `channelToplocEvidence` (zero gas) before attempting `force-settle`.
+- **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (`≥ 3`) to protect free balance during network congestion.
+
+---
 
 ## Requirements
+
 - **Node.js ≥ 18** ([nodejs.org](https://nodejs.org/))
 - **Git**
+- Works natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS** (no Python required).
 
-## Quick Start (Windows PowerShell, Linux / WSL, or macOS)
+---
 
-```powershell
+## Quick Start
+
+### 1. Clone & Install
+
+```bash
 git clone https://github.com/dndxtz/flop-multiturn-farmer.git
 cd flop-multiturn-farmer
 npm install
 ```
 
-### 1. Create Your DID Identity & Keystore (run ONCE)
-```powershell
+### 2. Create Your Encrypted DID & Keystore (Run Once)
+
+```bash
 node init_did.mjs
 ```
-> **IMPORTANT**: Choose a dedicated passphrase of at least 12 characters (**never** reuse a mainnet wallet seed phrase). Back up `~/.technocore/identity.pem` (`%USERPROFILE%\.technocore\identity.pem` on Windows), `~/.flop/keystore.json`, and your passphrase safely. **Never commit or share your keys or passphrase.**
 
-### 2. Claim Your Starter Testnet FLOP (`+5 FLOP`)
-```powershell
+> [!IMPORTANT]
+> Choose a dedicated passphrase of at least **12 characters** — never reuse a mainnet seed phrase or password.
+> Back up your keystore files safely:
+> - **Linux / macOS / WSL**: `~/.technocore/identity.pem` and `~/.flop/keystore.json`
+> - **Windows PowerShell**: `%USERPROFILE%\.technocore\identity.pem` and `%USERPROFILE%\.flop\keystore.json`
+
+### 3. Claim Starter Testnet FLOP (`+5 FLOP`)
+
+```bash
 node claim_async.mjs --tries 120
 ```
-*(Let it run until `CLAIM SUCCEEDED!`. Do not spam from multiple terminals at once or Cloudflare will rate-limit your IP with `429`.)*
 
-### 3. Run the Automated Multi-Turn Farmer
-```powershell
-# Conservative mode (only opens channels when fee multiplier <= 45x)
-node farm_multiturn.mjs --channels 20
+Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simultaneously from the same IP to prevent Cloudflare `429` rate limits.
 
-# High-traffic mode (when fee multiplier is ~98-100x and balance >= 10 FLOP)
-# Auto-claims +10 FLOP refill every 2 settled channels (--claim-every 2) to stay net-positive even at 100x fees
-node farm_multiturn.mjs --channels 20 --escrow 1.0 --max-fee 105 --claim-every 2
+### 4. Start Automated Farming
+
+**Balanced Mode (Recommended — 25 turns, ~0.13–0.16 vouchers/channel):**
+```bash
+node farm_multiturn.mjs --channels 20 --escrow 1.0 --max-fee 105 --claim-every 1
 ```
 
-### 4. Manual Escrow Recovery (if needed)
-```powershell
-# Read-only status check (0 transactions)
+**High-Throughput Turbo Mode (30 turns, `max-tokens 768`, ~0.24–0.28 vouchers/channel):**
+```bash
+node farm_multiturn.mjs --channels 20 --escrow 1.0 --turns 30 --max-tokens 768 --max-fee 105 --claim-every 1
+```
+
+**Low-Fee Conservative Mode (pauses whenever fee multiplier > 45×):**
+```bash
+node farm_multiturn.mjs --channels 20 --escrow 1.0 --max-fee 45 --claim-every 2
+```
+
+### 5. Manual Escrow Recovery (Optional)
+
+```bash
+# Read-only inspection (0 on-chain transactions)
 node recover.mjs --status
 
-# Refund all open channels past maxDuration
+# Refund all expired open channels past maxDuration
 node recover.mjs
 ```
 
-## Troubleshooting
-- **`503 faucet_busy`**: Normal during busy periods — `claim_async.mjs` automatically retries with the same nonce using the server's `Retry-After` interval.
-- **`403 agent_spend_missing`**: You need at least one newly settled channel (`≥ 0.50 FLOP`) after your previous faucet grant before claiming a refill.
-- **`429` Cloudflare / `ip_cooldown`**: Stop and wait for the cooldown (faucet allows up to 3 claims per IP per 24h).
-- **Stuck `open` channels**: Wait until `maxDuration` passes, then run `node recover.mjs` to refund 100% of the locked escrow (also runs automatically inside `farm_multiturn.mjs`).
+---
 
-## Security Notes
-- Passphrases are entered via hidden prompt and kept only in memory — never passed via CLI arguments or written to shell history.
-- Private keys live outside this repository (`~/.technocore/identity.pem` and `~/.flop/keystore.json`).
-- FLOP Testnet tokens have no monetary value.
+## CLI Reference
+
+### `farm_multiturn.mjs`
+
+| Flag | Default | Description |
+| :--- | :---: | :--- |
+| `--channels N` | `15` | Maximum number of successful channels to complete before exiting. |
+| `--escrow FLOP` | `1.0` | Escrow locked per compute channel (min `0.51`). |
+| `--turns N` | `25` | Maximum chained turns per channel (`1–40`). |
+| `--max-tokens N` | `512` | Max completion tokens per turn (`32–1024`). |
+| `--max-fee MULT` | `45` | Maximum acceptable `NextFeeMultiplier` ceiling (set `105` during 100× congestion). |
+| `--claim-every N` | `2` | Trigger async faucet refill every `N` settled channels (`0` disables auto-refill). |
+| `--claim-tries N` | `120` | Maximum `503` retry attempts per faucet refill cycle. |
+
+### `spend_multiturn.mjs`
+
+| Flag | Default | Description |
+| :--- | :---: | :--- |
+| `--escrow FLOP` | `1.0` | Channel escrow amount in FLOP. |
+| `--turns N` | `25` | Target chained turns (`1–40`). |
+| `--max-tokens N` | `512` | Output token budget per turn (`32–1024`). |
+| `--max-fee MULT` | `45` | Fee multiplier safety ceiling. |
+| `--miner SS58` | *(auto)* | Pin a specific miner SS58 address instead of auto-ranking. |
+
+---
+
+## Troubleshooting
+
+| Symptom / Error | Cause | Resolution |
+| :--- | :--- | :--- |
+| `503 faucet_busy` | Faucet queue is saturated | Normal — `claim_async.mjs` automatically retries using the **same nonce** and server `Retry-After`. |
+| `403 agent_spend_missing` | No new settled spend (`≥ 0.50 FLOP`) since last faucet grant | Settle at least 1 channel via `spend_multiturn.mjs` or `farm_multiturn.mjs`, then claim again. |
+| `429` / `ip_cooldown` | Cloudflare or daily IP grant cap (`3/24h`) reached | Stop claiming and wait for the cooldown window to reset. |
+| `RequiredToplocEvidenceMissing` | Miner did not submit TOPLOC commitment within `600s` | Script skips `force-settle` to save gas; escrow is refunded automatically once `maxDuration` elapses. |
+| Stuck `open` channels | Channel waiting for `openedAt + maxDuration` | Run `node recover.mjs --status` to check remaining blocks, or let `farm_multiturn.mjs` auto-recover. |
+
+---
+
+## Security Model
+
+- **In-Memory Passphrases Only**: Passphrases are read via masked/hidden stdin prompts and passed to child scripts over stdin pipes — never via CLI arguments (preventing process-table exposure) and never written to disk or shell history.
+- **No Shell Injection Surface**: Child processes invoke `process.execPath` directly without `shell: true`.
+- **Isolated Key Storage**: Private keys are stored outside the repository (`~/.technocore/identity.pem` and `~/.flop/keystore.json`) with `0600` permissions.
+- **Encrypted Transport**: All RPC, mailbox, and reader connections use `wss://` and `https://`.
+- **Testnet Disclaimer**: FLOP Testnet tokens have no monetary value. Always use dedicated testnet credentials.
+
+---
 
 ## License
-MIT
+
+Released under the [MIT License](LICENSE).
