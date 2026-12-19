@@ -21,11 +21,11 @@
 Agent Vouchers = min(escrow, G_n processed × fixed price)
 ```
 
-Instead of burning on-chain gas on low-compute single-turn channels, this toolkit batches **up to 25–30 chained long-context inference turns** inside a single `1.0 FLOP` channel on top-calibrated miners, pairing settled work with **async faucet refills** and **permissionless escrow recovery**.
+Instead of burning on-chain gas on low-compute single-turn channels, this toolkit batches **up to 25–30 chained long-context inference turns** inside a single `0.55 FLOP` channel on top-calibrated miners, pairing settled work with **async faucet refills** and **permissionless escrow recovery**.
 
 ### Why Turbo `G_n` Multi-Turn?
 
-| Strategy (1.0 FLOP Escrow, `qwen/qwen3-14b`) | Turns | Initial Context | Est. Verified `G_n` | Est. Vouchers / Channel | Efficiency vs 1-Turn |
+| Strategy (0.55 FLOP Escrow, `qwen/qwen3-14b`) | Turns | Initial Context | Est. Verified `G_n` | Est. Vouchers / Channel | Efficiency vs 1-Turn |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Single-turn baseline | 1 | ~200 tokens | ~10,000 | ~0.0002 | 1× |
 | Standard multi-turn | 15 | ~300 tokens | ~1,040,000 | ~0.021 | ~105× |
@@ -41,7 +41,7 @@ Instead of burning on-chain gas on low-compute single-turn channels, this toolki
 ```mermaid
 flowchart LR
     A[Discover Miners] --> B[Pre-Flight Checks<br/>cap_gflops · nonce · HTTP ping]
-    B --> C[Open 1 FLOP Channel]
+    B --> C[Open 0.55 FLOP Channel]
     C --> D[25-30 Chained Turns<br/>28k Token Safety Brake]
     D --> E[Wait On-Chain Allowance<br/>cap × elapsed ≥ total_Gn]
     E --> F[Refresh Auth &<br/>Cooperative Close]
@@ -120,17 +120,17 @@ Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simu
 
 **Balanced Mode (Recommended — 25 turns, ~0.13–0.16 vouchers/channel):**
 ```bash
-node farm_multiturn.mjs --channels 20 --escrow 1.0 --max-fee 105 --claim-every 1
+node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1
 ```
 
 **High-Throughput Turbo Mode (30 turns, `max-tokens 768`, ~0.24–0.28 vouchers/channel):**
 ```bash
-node farm_multiturn.mjs --channels 20 --escrow 1.0 --turns 30 --max-tokens 768 --max-fee 105 --claim-every 1
+node farm_multiturn.mjs --channels 20 --escrow 0.55 --turns 30 --max-tokens 768 --max-fee 105 --claim-every 1
 ```
 
 **Low-Fee Conservative Mode (pauses whenever fee multiplier > 45×):**
 ```bash
-node farm_multiturn.mjs --channels 20 --escrow 1.0 --max-fee 45 --claim-every 2
+node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 45 --claim-every 2
 ```
 
 ### 5. Manual Escrow Recovery (Optional)
@@ -152,7 +152,7 @@ node recover.mjs
 | Flag | Default | Description |
 | :--- | :---: | :--- |
 | `--channels N` | `15` | Maximum number of successful channels to complete before exiting. |
-| `--escrow FLOP` | `1.0` | Escrow locked per compute channel (min `0.51`). |
+| `--escrow FLOP` | `0.55` | Escrow locked per compute channel (min `0.51`). |
 | `--turns N` | `25` | Maximum chained turns per channel (`1–40`). |
 | `--max-tokens N` | `512` | Max completion tokens per turn (`32–1024`). |
 | `--max-fee MULT` | `45` | Maximum acceptable `NextFeeMultiplier` ceiling (set `105` during 100× congestion). |
@@ -163,7 +163,7 @@ node recover.mjs
 
 | Flag | Default | Description |
 | :--- | :---: | :--- |
-| `--escrow FLOP` | `1.0` | Channel escrow amount in FLOP. |
+| `--escrow FLOP` | `0.55` | Channel escrow amount in FLOP. |
 | `--turns N` | `25` | Target chained turns (`1–40`). |
 | `--max-tokens N` | `512` | Output token budget per turn (`32–1024`). |
 | `--max-fee MULT` | `45` | Fee multiplier safety ceiling. |

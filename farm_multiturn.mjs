@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // farm_multiturn.mjs — Automated FLOP Testnet multi-turn farming loop:
-//   Multi-Turn Spend (1 channel, 1 FLOP escrow, up to 25 chained turns -> settle)
+//   Multi-Turn Spend (1 channel, 0.55 FLOP escrow, up to 25 chained turns -> settle)
 //   <-> Auto Refill Claim (async same-nonce + Retry-After, +10 FLOP up to 100/24h cap)
 //
 // Passphrase is entered ONCE via hidden prompt and kept in memory only.
@@ -8,7 +8,7 @@
 // Usage:
 //   node farm_multiturn.mjs                  # run automatically (default max 15 channels)
 //   node farm_multiturn.mjs --channels 5     # run 5 multi-turn channels then stop
-//   node farm_multiturn.mjs --escrow 1.0 --turns 25 --max-fee 45
+//   node farm_multiturn.mjs --escrow 0.55 --turns 25 --max-fee 45
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -69,7 +69,7 @@ function parseArgs(argv) {
   const opts = {
     keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
     channels: 15,
-    escrow: 1.0,
+    escrow: 0.55,
     turns: 25,
     maxTokens: 512,
     maxFee: 45,
@@ -86,7 +86,7 @@ function parseArgs(argv) {
     else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = Math.max(10, Number(argv[++i]));
     else if (a === '--claim-every' && argv[i + 1]) opts.claimEvery = Math.max(0, Number(argv[++i]));
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 1.0] [--turns 25] [--max-fee 45] [--claim-every 2]');
+      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 0.55] [--turns 25] [--max-fee 45] [--claim-every 2]');
       process.exit(0);
     }
   }
