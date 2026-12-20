@@ -7,53 +7,43 @@
 //   node spend_multiturn.mjs                     # 1 channel, 0.55 FLOP escrow, up to 25 chained turns
 //   node spend_multiturn.mjs --escrow 0.55 --turns 25 --max-tokens 16
 //   node spend_multiturn.mjs --max-fee 45        # max fee multiplier ceiling (default 45x)
+//   node spend_multiturn.mjs --dry-run           # validate only; no channel/tx
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Keyring } from '@polkadot/keyring';
+import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
+import { u8aToHex } from '@polkadot/util';
+import { connectFlopApi } from '@flop-labs/sdk';
+import {
+  debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
+  getPassphrase, numArg, parseFlopToRaw, splitList, toRawBigInt,
+} from './lib/common.mjs';
+import { loadSdkInternal } from './lib/sdk.mjs';
+import { PROMPTS } from './lib/dossier.mjs';
 
-const __here = path.dirname(fileURLToPath(import.meta.url));
-const FLOP_NM = fs.existsSync(path.join(__here, 'node_modules', '@flop-labs', 'sdk'))
-  ? path.join(__here, 'node_modules')
-  : path.join(os.homedir(), '.flop', 'node_modules');
-const loadMod = (rel) => import(pathToFileURL(path.join(FLOP_NM, rel)).href);
+// Internal compute-channel modules are not public SDK exports; they are
+// loaded through the pinned-version adapter in lib/sdk.mjs.
+const cc = await loadSdkInternal();
+const { sameSessionAccount } = cc.directSession;
+const { SessionKey, ready: cryptoReady } = cc.crypto;
+const { signOfferAcceptance } = cc.offers;
+const { ChannelSession } = cc.session;
+const { STRUCTURED_CHAT_TURN_VERSION, encodeChatTurnEnvelope, u8aEq } = cc.protocol;
+const { decodeTextTurnOutput } = cc.transportHttp;
+const { forceSettlePayable } = cc.transcript;
+const { createDirectSessionRuntime } = cc.directSessionChain;
+const { renderDirectChat } = cc.directChat;
+const { assertFeeMultiplierWithin } = cc.feeGuard;
 
-const sdk = await loadMod('@flop-labs/sdk/dist/index.js');
-const ccDirect = await loadMod('@flop-labs/sdk/dist/compute-channel/direct-session.js');
-const ccCrypto = await loadMod('@flop-labs/sdk/dist/compute-channel/crypto.js');
-const ccOffers = await loadMod('@flop-labs/sdk/dist/compute-channel/offers.js');
-const ccSession = await loadMod('@flop-labs/sdk/dist/compute-channel/session.js');
-const ccProto = await loadMod('@flop-labs/sdk/dist/compute-channel/protocol.js');
-const ccHttp = await loadMod('@flop-labs/sdk/dist/compute-channel/transport-http.js');
-const ccTranscript = await loadMod('@flop-labs/sdk/dist/compute-channel/transcript.js');
-const ccChainRt = await loadMod('@flop-labs/sdk/dist/compute-channel/direct-session-chain.js');
-const ccChat = await loadMod('@flop-labs/sdk/dist/compute-channel/direct-chat.js');
-const ccFee = await loadMod('@flop-labs/sdk/dist/compute-channel/fee-guard.js');
-const keyringMod = await loadMod('@polkadot/keyring/index.js');
-const utilCrypto = await loadMod('@polkadot/util-crypto/index.js');
-const utilMod = await loadMod('@polkadot/util/index.js');
-
-const { connectFlopApi } = sdk;
-const { sameSessionAccount } = ccDirect;
-const { SessionKey, ready: cryptoReady } = ccCrypto;
-const { signOfferAcceptance } = ccOffers;
-const { ChannelSession } = ccSession;
-const { STRUCTURED_CHAT_TURN_VERSION, encodeChatTurnEnvelope, u8aEq } = ccProto;
-const { decodeTextTurnOutput } = ccHttp;
-const { forceSettlePayable } = ccTranscript;
-const { createDirectSessionRuntime } = ccChainRt;
-const { renderDirectChat } = ccChat;
-const { assertFeeMultiplierWithin } = ccFee;
-const Keyring = keyringMod.Keyring || keyringMod.default?.Keyring;
-const { cryptoWaitReady, randomAsU8a, decodeAddress } = utilCrypto;
-const { u8aToHex } = utilMod;
-
-const RPCS = ['wss://testnet.flop.network'];
-const FLOPMESH_MINERS = 'https://flopmesh.com/api/miners';
-const INDEXER_URL = 'https://flopmesh.com';
-const READER = 'https://testnet-reader.flop.network';
-const BLACKLIST = new Set(['5eeojaplt8ckftq66ebeuuuwtw7mdt9hflszx1kc6ac9tgtp']);
+// Endpoint config: env defaults, CLI flags override in parseArgs/main.
+const config = getConfig();
+let RPCS = config.rpcs;
+let FLOPMESH_MINERS = config.flopmeshMiners;
+let INDEXER_URL = config.indexer;
+let READER = config.reader;
+let BLACKLIST = config.blacklist;
 const BAN_CACHE_PATH = path.join(os.homedir(), '.flop', 'miner-bans.json');
 
 function loadBannedMiners() {
@@ -62,7 +52,7 @@ function loadBannedMiners() {
     const j = JSON.parse(fs.readFileSync(BAN_CACHE_PATH, 'utf8'));
     const now = Date.now();
     return new Set(Object.entries(j || {}).filter(([, exp]) => Number(exp) > now).map(([k]) => k.toLowerCase()));
-  } catch { return new Set(); }
+  } catch (e) { debugLog('miner-bans', e); return new Set(); }
 }
 
 function banMiner(addr, minutes = 60) {
@@ -70,130 +60,15 @@ function banMiner(addr, minutes = 60) {
     const dirPath = path.dirname(BAN_CACHE_PATH);
     fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
     let j = {};
-    try { if (fs.existsSync(BAN_CACHE_PATH)) j = JSON.parse(fs.readFileSync(BAN_CACHE_PATH, 'utf8')) || {}; } catch {}
+    try { if (fs.existsSync(BAN_CACHE_PATH)) j = JSON.parse(fs.readFileSync(BAN_CACHE_PATH, 'utf8')) || {}; } catch (e) { debugLog('miner-bans', e); }
     const now = Date.now();
     for (const [k, exp] of Object.entries(j)) { if (Number(exp) <= now) delete j[k]; }
     j[String(addr).toLowerCase()] = now + minutes * 60 * 1000;
     fs.writeFileSync(BAN_CACHE_PATH, JSON.stringify(j, null, 2) + '\n', { mode: 0o600 });
-  } catch {}
+  } catch (e) { debugLog('miner-bans', e); }
 }
-
-// Dense ~24,000-token technical dossier for Long-Input / Short-Output (/no_think) Turbo G_n mode.
-// Prefill is 50-100x faster than decode on GPU while metering the same ~30 G_n/token on qwen/qwen3-14b.
-const BASE_SPEC_SECTIONS = [
-  'Section 1 (Network Topology & Identity): A decentralized verifiable AI inference marketplace connects autonomous Agents, GPU Miners, and Validators over a Substrate-based settlement layer. Each Agent holds an Ed25519 DID (did:key) deterministically mapped to an SS58 account. Miners register calibrated hardware profiles (measured GFLOPS/sec burst caps, model hashes, precision BF16/FP16/FP8, decode policy hashes) and publish signed session offers to a public offer mailbox.',
-  'Section 2 (Channel Lifecycle & Offer Discovery): Agents discover signed miner offers from the mailbox, cross-reference live load, free capacity slots, latency, maxDuration, and calibrated burst caps, verify usedOfferNonces and minerCalibrated on-chain (zero gas), ping HTTPS reachability, and submit openChannelWithOffer. Once Open, the Agent authenticates with a signed x-flop-session-challenge header, calls /session/open, and streams verified turns to /session/turn.',
-  'Section 3 (Receipts, Acknowledgements & Checkpoints): Each /session/turn returns a cryptographically signed TurnReceipt containing output tokens, metered G_n, and a cumulative Merkle root over the transcript. The Agent verifies modelHash, measuredRoot, and decodePolicyHash locally, then posts a signed TurnAck and co-signed checkpoint (finalRoot, aggregateGn, payable) enforcing the MaxUnackedGn fence.',
-  'Section 4 (Transformer Metering & Prefill Efficiency): Work is metered in G_n units reflecting prefill plus autoregressive decode across the full context (~30 G_n/token for 14B models). Because GPU prefill is compute-bound and 50x-100x faster than memory-bandwidth-bound autoregressive decode, pairing a dense ~24,000-token input specification with /no_think and 16-token completions achieves ~720,000 G_n per turn in seconds while staying safely below the 32,768-token model window.',
-  'Section 5 (TOPLOC Commitments & Cooperative Close): Before /session/close, the Agent waits until finalized on-chain allowance (min(snapshotCap, currentCap) * elapsedBlocks) >= aggregateGn, refreshes x-flop-session-challenge, and submits the final close claim. The miner uploads TOPLOC activation commitments and DA transcript evidence, then settles on-chain (85% miner, 15% audit/validator pools). Clients operate in 100% cooperative-close mode and never force-settle.',
-  'Section 6 (Economics, Vouchers & Recovery): Agent Vouchers equal min(escrow, aggregateGn * fixedPrice) (~50M G_n = 1.0 voucher). Compact 0.55 FLOP escrows satisfy the >= 0.425 FLOP net miner payout threshold for +10 FLOP faucet refills while minimizing locked capital. Expired open channels are recovered via permissionless computeChannel.timeout protected by an anti-loss gas guard (skip when timeout fee >= escrow).',
-];
-
-function buildLongContextDossier() {
-  const blocks = ['VERIFIABLE COMPUTE PROTOCOL SPECIFICATION & TELEMETRY ARCHIVE (v5.0 LONG-INPUT /NO_THINK):'];
-  // 28 structured domain appendices (~24,000 tokens total, safely under 32,768 across 25+ turns)
-  for (let i = 1; i <= 36; i++) {
-    const sec = BASE_SPEC_SECTIONS[(i - 1) % BASE_SPEC_SECTIONS.length];
-    blocks.push(
-      `Appendix A-${String(i).padStart(2, '0')} [Epoch ${1600 + i} Audit Record · Node Cluster C-${(i % 7) + 1} · Profile P${(i % 4) + 1}]: ${sec} ` +
-      `Operational telemetry for cluster C-${(i % 7) + 1} recorded burst cap ${140000 + i * 1120} GFLOPS/s, ${1200 + (i % 4) * 600}-block SLA window, ` +
-      `mean prefill latency ${1800 + (i * 73) % 900}ms, decode throughput ${58 + (i % 19)} tok/s, zero TOPLOC spot-check mismatches across ${400 + i * 17} finalized settlements, ` +
-      `and invariant verification hash 0x${(i * 2654435761).toString(16).padStart(8, '0')}${(i * 1597334677).toString(16).padStart(8, '0')}. ` +
-      `State transition trace confirms Conservation (escrow == minerPaid + auditPool + refund), Monotonicity (aggregateGn[k] > aggregateGn[k-1]), ` +
-      `Allowance (aggregateGn <= min(snapshotCap, currentCap) * elapsedBlocks), and Liveness (timeout callable after openedAt + maxDuration).`
-    );
-  }
-  return blocks.join('\n\n');
-}
-
-const INITIAL_CONTEXT = buildLongContextDossier();
-
-const PROMPTS = [
-  INITIAL_CONTEXT + '\n\n/no_think Confirm receipt of Appendices A-01 through A-36 and state the cluster ID of Appendix A-01 in 1 short sentence.',
-  '/no_think State the epoch number and burst cap recorded in Appendix A-02 in 1 short sentence.',
-  '/no_think State the SLA window and invariant verification status of Appendix A-03 in 1 short sentence.',
-  '/no_think State the prefill latency and cluster ID of Appendix A-04 in 1 short sentence.',
-  '/no_think State the decode throughput and settlement count of Appendix A-05 in 1 short sentence.',
-  '/no_think State the epoch number and profile ID of Appendix A-06 in 1 short sentence.',
-  '/no_think Confirm the Conservation invariant from Appendix A-07 in 1 short sentence.',
-  '/no_think Confirm the Monotonicity invariant from Appendix A-08 in 1 short sentence.',
-  '/no_think Confirm the Allowance invariant from Appendix A-09 in 1 short sentence.',
-  '/no_think Confirm the Liveness invariant from Appendix A-10 in 1 short sentence.',
-  '/no_think State the cluster ID and burst cap of Appendix A-11 in 1 short sentence.',
-  '/no_think State the epoch number and SLA window of Appendix A-12 in 1 short sentence.',
-  '/no_think State the decode throughput of Appendix A-13 in 1 short sentence.',
-  '/no_think State the settlement count of Appendix A-14 in 1 short sentence.',
-  '/no_think State the profile ID of Appendix A-15 in 1 short sentence.',
-  '/no_think State the prefill latency of Appendix A-16 in 1 short sentence.',
-  '/no_think State the burst cap of Appendix A-17 in 1 short sentence.',
-  '/no_think State the epoch number of Appendix A-18 in 1 short sentence.',
-  '/no_think State the cluster ID of Appendix A-19 in 1 short sentence.',
-  '/no_think State the SLA window of Appendix A-20 in 1 short sentence.',
-  '/no_think State the decode throughput of Appendix A-21 in 1 short sentence.',
-  '/no_think State the settlement count of Appendix A-22 in 1 short sentence.',
-  '/no_think State the profile ID of Appendix A-23 in 1 short sentence.',
-  '/no_think State the prefill latency of Appendix A-24 in 1 short sentence.',
-  '/no_think State the burst cap of Appendix A-25 in 1 short sentence.',
-  '/no_think State the epoch number of Appendix A-26 in 1 short sentence.',
-  '/no_think State the cluster ID of Appendix A-27 in 1 short sentence.',
-  '/no_think State the final summary status of Appendix A-36 in 1 short sentence.',
-];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const numArg = (v, fallback) => { const s = String(v ?? '').trim(); if (!s) return fallback; const n = Number(s); return Number.isFinite(n) ? n : fallback; };
-
-function isSafeEndpoint(raw) {
-  try {
-    const u = new URL(String(raw || ''));
-    if (u.protocol !== 'https:') return false;
-    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return false;
-    if (h === '::1' || h === '0.0.0.0' || /^fe80:/i.test(h) || /^f[cd][0-9a-f]{2}:/i.test(h)) return false;
-    if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return false;
-    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return false;
-    if (/^::ffff:/i.test(h) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function promptHidden(label) {
-  return new Promise((resolve, reject) => {
-    process.stdout.write(label);
-    const stdin = process.stdin;
-    if (!stdin.isTTY) {
-      let data = '';
-      stdin.setEncoding('utf8');
-      stdin.on('data', (c) => { data += c; });
-      stdin.on('end', () => resolve(data.replace(/\r?\n$/, '')));
-      stdin.on('error', reject);
-      return;
-    }
-    stdin.setRawMode(true);
-    stdin.resume();
-    stdin.setEncoding('utf8');
-    let buf = '';
-    const onData = (ch) => {
-      if (ch === '\r' || ch === '\n' || ch === '\u0004') {
-        stdin.setRawMode(false);
-        stdin.pause();
-        stdin.removeListener('data', onData);
-        process.stdout.write('\n');
-        resolve(buf);
-      } else if (ch === '\u0003') {
-        stdin.setRawMode(false);
-        process.stdout.write('\n');
-        process.exit(130);
-      } else if (ch === '\u007f' || ch === '\b') {
-        buf = buf.slice(0, -1);
-      } else {
-        buf += ch;
-      }
-    };
-    stdin.on('data', onData);
-  });
-}
 
 function parseArgs(argv) {
   const opts = {
@@ -204,18 +79,26 @@ function parseArgs(argv) {
     maxDuration: 900,
     maxFee: 45,
     miner: null,
+    dryRun: false,
+    rpc: null, reader: null, flopmeshMiners: null, indexer: null, blacklist: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--keystore' && argv[i + 1]) opts.keystore = argv[++i].replace(/^~/, os.homedir());
+    if (a === '--keystore' && argv[i + 1]) opts.keystore = expandHome(argv[++i]);
     else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, numArg(argv[++i], opts.escrow));
     else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Math.floor(numArg(argv[++i], opts.turns))));
     else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(8, Math.min(1024, Math.floor(numArg(argv[++i], opts.maxTokens))));
     else if (a === '--max-duration' && argv[i + 1]) opts.maxDuration = Math.max(180, Math.floor(numArg(argv[++i], opts.maxDuration)));
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, numArg(argv[++i], opts.maxFee));
     else if (a === '--miner' && argv[i + 1]) opts.miner = argv[++i];
+    else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
+    else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
+    else if (a === '--flopmesh-miners' && argv[i + 1]) opts.flopmeshMiners = String(argv[++i]);
+    else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
+    else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45] [--miner SS58] [--dry-run]');
       process.exit(0);
     }
   }
@@ -236,36 +119,9 @@ async function fetchJson(url, timeoutMs = 20_000) {
 
 async function discoverMiners(maxEscrow = 0.55) {
   const j = await fetchJson(FLOPMESH_MINERS);
-  const banned = loadBannedMiners();
-  const rows = (j.data || []).filter((m) =>
-    m.miner && isSafeEndpoint(m.endpoint) && m.ready && !m.gasPaused &&
-    !m.calibrationBlocked && !m.calibration_blocked &&
-    m.capacity_fits !== false &&
-    !BLACKLIST.has(String(m.miner).toLowerCase()) &&
-    !banned.has(String(m.miner).toLowerCase()) &&
-    Number(m.capacity_free_slots || 0) >= 2 &&
-    Number(m.waiting || 0) === 0 &&
-    Number(m.minEscrowFlop || 0) >= 0.05 && Number(m.minEscrowFlop || 0) <= maxEscrow
-  );
-  // Prioritaskan miner dengan slot kosong terbanyak & load paling ringan, lalu latency rendah
-  // Avoid overloaded miners (load > 15) when lighter miners are available
-  const light = rows.filter((m) => Number(m.in_progress || 0) <= 15);
-  const pool = light.length >= 3 ? light : rows;
-  pool.sort((a, b) => {
-    const aCap = Number(a.cap_gflops || 0);
-    const bCap = Number(b.cap_gflops || 0);
-    const aHigh = (aCap >= 140_000 && Number(a.in_progress || 0) <= 12 && Number(a.capacity_free_slots || 0) >= 3) ? 1 : 0;
-    const bHigh = (bCap >= 140_000 && Number(b.in_progress || 0) <= 12 && Number(b.capacity_free_slots || 0) >= 3) ? 1 : 0;
-    if (bHigh !== aHigh) return bHigh - aHigh;
-    const durDiff = Number(b.maxDurationSeconds || 0) - Number(a.maxDurationSeconds || 0);
-    if (Math.abs(durDiff) >= 600) return durDiff;
-    const capBucketDiff = Math.floor(bCap / 20_000) - Math.floor(aCap / 20_000);
-    if (capBucketDiff !== 0) return capBucketDiff;
-    return (Number(a.in_progress || 0) - Number(b.in_progress || 0)) ||
-      (Number(b.capacity_free_slots || 0) - Number(a.capacity_free_slots || 0)) ||
-      (Number(a.latencyMs || 1e9) - Number(b.latencyMs || 1e9));
+  return filterAndRankMiners(j.data || [], {
+    maxEscrow, blacklist: BLACKLIST, banned: loadBannedMiners(),
   });
-  return pool;
 }
 
 async function connectWithRetry() {
@@ -284,14 +140,14 @@ async function connectWithRetry() {
   throw new Error('Unable to connect to testnet RPC');
 }
 
-async function getFreeBalance(api, address) {
+async function getFreeBalanceRaw(api, address) {
   const acct = await api.query.system.account(address);
-  return Number(BigInt(acct.data.free.toString())) / 1e18;
+  return toRawBigInt(acct.data.free.toString());
 }
 
 async function runMultiTurnChannel(api, pair, target, opts) {
-  const maxFlop = BigInt(Math.round(opts.escrow * 1e6)) * (10n ** 12n);
-  const maxFeeRaw = BigInt(Math.round(opts.maxFee)) * (10n ** 18n);
+  const maxFlop = parseFlopToRaw(String(opts.escrow));
+  const maxFeeRaw = parseFlopToRaw(String(opts.maxFee));
 
   let liveApi = api;
   const makeRt = (curApi) => createDirectSessionRuntime({
@@ -334,7 +190,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
         const res = await api.query.computeChannel.usedOfferNonces(target.miner, cand.offer.nonce);
         used = Boolean(res && !res.isEmpty && res.toJSON());
       }
-    } catch {}
+    } catch (e) { debugLog('spend-offers', e); }
     if (!used) { signed = cand; break; }
   }
   if (!signed) {
@@ -450,7 +306,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
         receipt = await session.chatTurn(req, (turn) => {
           const nextPayable = forceSettlePayable(rt.basePerTurn, turnsOk + 1, totalGn + turn.gN, opened.pricePerGn);
           if (nextPayable > maxFlop) {
-            throw new Error(`TARIFF_LIMIT: payable ${(Number(nextPayable) / 1e18).toFixed(4)} > escrow ${opts.escrow}`);
+            throw new Error(`TARIFF_LIMIT: payable ${formatFlop(nextPayable)} > escrow ${opts.escrow}`);
           }
           if (rendered) renderDirectChat(turn, req);
         });
@@ -463,8 +319,8 @@ async function runMultiTurnChannel(api, pair, target, opts) {
         if (isTransient && retry < 4) {
           console.log(`  [Turn #${t + 1} retry ${retry}/3] ${isUnknownChan ? 'Re-open /session/open...' : 'Miner momentarily busy'} — waiting 6s before retry...`);
           await sleep(6000);
-          if (isAuthExpired) { try { await rt.info(channelId, key); } catch {} }
-          if (isUnknownChan) { try { await rt.open(channelId, key); } catch {} }
+          if (isAuthExpired) { try { await rt.info(channelId, key); } catch (e) { debugLog('spend-turn', e); } }
+          if (isUnknownChan) { try { await rt.open(channelId, key); } catch (e) { debugLog('spend-turn', e); } }
           continue;
         }
         messages.pop();
@@ -493,7 +349,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     lastTurnTokens = Math.ceil(Number(receipt.gN || 0) / 30);
     const payable = forceSettlePayable(rt.basePerTurn, turnsOk, totalGn, opened.pricePerGn);
     const pct = Number((payable * 100n) / maxFlop);
-    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${opts.turns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${(Number(payable) / 1e18).toFixed(4)}/${opts.escrow} FLOP (${pct}%)`);
+    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${opts.turns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${formatFlop(payable)}/${opts.escrow} FLOP (${pct}%)`);
 
     if (pct >= 75) {
       console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
@@ -635,15 +491,19 @@ async function runMultiTurnChannel(api, pair, target, opts) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.rpc) RPCS = splitList(opts.rpc);
+  if (opts.reader) READER = opts.reader.split(',')[0].trim().replace(/\/$/, '');
+  if (opts.flopmeshMiners) FLOPMESH_MINERS = opts.flopmeshMiners;
+  if (opts.indexer) INDEXER_URL = opts.indexer.replace(/\/$/, '');
+  if (opts.blacklist) {
+    BLACKLIST = new Set([...BLACKLIST, ...splitList(opts.blacklist).map((x) => x.toLowerCase())]);
+  }
   if (!fs.existsSync(opts.keystore)) {
     console.error(`Keystore not found: ${opts.keystore}`);
     process.exit(1);
   }
 
-  let pass = process.env.FLOP_KPASS || '';
-  if (!pass) {
-    pass = await promptHidden(`Keystore password (${opts.keystore}): `);
-  }
+  const pass = await getPassphrase(`Keystore password (${opts.keystore}): `);
 
   await cryptoWaitReady();
   await cryptoReady();
@@ -674,22 +534,23 @@ async function main() {
     if (pend > 0) {
       console.log(`Note: ${pend} older open channel(s) awaiting expiry (will auto-refund after maxDuration). Proceeding...`);
     }
-  } catch { /* lanjut jika reader sibuk */ }
+  } catch (e) { debugLog('spend-pending', e); /* continue if reader is busy */ }
 
   const api = await connectWithRetry();
   try {
     const mult = await api.query.transactionPayment.nextFeeMultiplier();
-    const multNum = Number(BigInt(String(mult))) / 1e18;
-    const balStart = await getFreeBalance(api, address);
-    console.log(`Fee multiplier : ${multNum.toFixed(2)}x (ceiling ${opts.maxFee}x)`);
-    console.log(`Start balance  : ${balStart.toFixed(4)} FLOP`);
+    const multRaw = toRawBigInt(String(mult));
+    const balStart = await getFreeBalanceRaw(api, address);
+    console.log(`Fee multiplier : ${formatFlop(multRaw, 2)}x (ceiling ${opts.maxFee}x)`);
+    console.log(`Start balance  : ${formatFlop(balStart)} FLOP`);
 
-    if (balStart < opts.escrow + 0.15) {
-      console.error(`Balance ${balStart.toFixed(4)} FLOP is insufficient for ${opts.escrow} FLOP escrow + fee buffer.`);
+    const minBalRaw = parseFlopToRaw(String(opts.escrow)) + parseFlopToRaw('0.15');
+    if (balStart < minBalRaw) {
+      console.error(`Balance ${formatFlop(balStart)} FLOP is insufficient for ${opts.escrow} FLOP escrow + fee buffer.`);
       process.exit(1);
     }
-    if (multNum > opts.maxFee) {
-      console.error(`Fee multiplier ${multNum.toFixed(2)}x exceeds ceiling ${opts.maxFee}x. Wait or raise --max-fee.`);
+    if (multRaw > parseFlopToRaw(String(opts.maxFee))) {
+      console.error(`Fee multiplier ${formatFlop(multRaw, 2)}x exceeds ceiling ${opts.maxFee}x. Wait or raise --max-fee.`);
       process.exit(1);
     }
 
@@ -713,6 +574,11 @@ async function main() {
         continue;
       }
       console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${target.in_progress} | free=${target.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
+      if (opts.dryRun) {
+        console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | model=${target.model}`);
+        console.log('[dry-run] OK — no channel opened, no transaction sent.');
+        return;
+      }
       try {
         result = await runMultiTurnChannel(api, pair, target, opts);
         break;
@@ -729,9 +595,9 @@ async function main() {
     if (!result) throw new Error('All candidate miners failed before opening a channel');
 
     await sleep(6000);
-    const balEnd = await getFreeBalance(api, address).catch(() => balStart);
+    const balEnd = await getFreeBalanceRaw(api, address).catch((e) => { debugLog('spend-balance', e); return balStart; });
     let vou = null;
-    try { vou = await fetchJson(`${READER}/api/accounts/${address}/vouchers`); } catch {}
+    try { vou = await fetchJson(`${READER}/api/accounts/${address}/vouchers`); } catch (e) { debugLog('spend-vouchers', e); }
 
     console.log('\n================ MULTI-TURN SUMMARY ================');
     console.log(`SS58 Address   : ${address}`);
@@ -739,15 +605,15 @@ async function main() {
     console.log(`Turns completed: ${result.turnsOk} chained turns`);
     console.log(`Total G_n      : ${result.totalGn}`);
     console.log(`Settle TX      : ${result.settleTx}`);
-    console.log(`Balance        : ${balStart.toFixed(4)} -> ${balEnd.toFixed(4)} FLOP`);
+    console.log(`Balance        : ${formatFlop(balStart)} -> ${formatFlop(balEnd)} FLOP`);
     if (vou) {
-      const units = (vou.streams || []).reduce((a, s) => a + Number(BigInt(s.totalUnits || 0)) / 1e18, 0);
+      const unitsRaw = (vou.streams || []).reduce((a, s) => a + toRawBigInt(s.totalUnits || 0), 0n);
       const mints = (vou.streams || []).reduce((a, s) => a + Number(s.mints || 0), 0);
-      console.log(`Total Vouchers : ${units.toFixed(6)} units (${mints} mints)`);
+      console.log(`Total Vouchers : ${formatFlop(unitsRaw, 6)} units (${mints} mints)`);
     }
     console.log('======================================================');
   } finally {
-    await Promise.race([api.disconnect().catch(() => {}), sleep(3000)]);
+    await Promise.race([api.disconnect().catch((e) => debugLog('spend-rpc', e)), sleep(3000)]);
   }
 }
 

@@ -4,7 +4,7 @@
 
 **Standalone Node.js automation suite for high-efficiency FLOP Testnet compute channels, async faucet compounding, and permissionless escrow recovery.**
 
-[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A518-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Python](https://img.shields.io/badge/Dependencies-Pure%20Node.js-blue)](package.json)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -21,7 +21,7 @@
 Agent Vouchers = min(escrow, G_n processed × fixed price)
 ```
 
-Instead of burning on-chain gas on low-compute single-turn channels, this toolkit batches **up to 25–30 chained long-context inference turns** inside a single `0.55 FLOP` channel on top-calibrated miners, pairing settled work with **async faucet refills** and **permissionless escrow recovery**.
+Instead of burning on-chain gas on low-compute single-turn channels, this toolkit batches **up to 25 chained (configurable to 40) long-context inference turns** inside a single `0.55 FLOP` channel on top-calibrated miners, pairing settled work with **async faucet refills** and **permissionless escrow recovery**.
 
 ### Why Turbo `G_n` Multi-Turn?
 
@@ -29,10 +29,12 @@ Instead of burning on-chain gas on low-compute single-turn channels, this toolki
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Single-turn baseline | 1 | ~200 tokens | ~10,000 | ~0.0002 | 1× |
 | Standard multi-turn | 15 | ~300 tokens | ~1,040,000 | ~0.021 | ~105× |
-| **Balanced Turbo (default)** | **25** | **~12,000 tokens (`/no_think`)** | **~9,000,000** | **~0.18** | **~900×** |
-| **High-Throughput Turbo** | **35–40** | **~12,000 tokens (`/no_think`)** | **~12,500,000–14,500,000** | **~0.25–0.29** | **~1,350×** |
+| **Balanced Turbo (default)** | **25** | **38,889 chars, roughly 10–12k tokens depending on tokenizer (`/no_think`)** | **~9,000,000** | **~0.18** | **~900×** |
+| **High-Throughput Turbo** | **35–40** | **same dossier (`/no_think`)** | **~12,500,000–14,500,000** | **~0.25–0.29** | **~1,350×** |
 
 > All profiles pay the **exact same** on-chain open & settle transaction fees.
+>
+> **These `G_n` and voucher figures are estimates from observed testnet runs, not guarantees.** Metering, voucher, faucet, and fee rules can change; miner behavior and calibration also affect results. This toolkit is not production software and has not been audited.
 
 ---
 
@@ -42,7 +44,7 @@ Instead of burning on-chain gas on low-compute single-turn channels, this toolki
 flowchart LR
     A[Discover Miners] --> B[Pre-Flight Checks<br/>cap_gflops · nonce · HTTP ping]
     B --> C[Open 0.55 FLOP Channel]
-    C --> D[25-30 Chained Turns<br/>28k Token Safety Brake]
+    C --> D[Chained Turns<br/>~31.2k Token Safety Brake]
     D --> E[Wait On-Chain Allowance<br/>cap × elapsed ≥ total_Gn]
     E --> F[Refresh Auth &<br/>Cooperative Close]
     F --> G[Settle & Mint Vouchers]
@@ -60,7 +62,7 @@ flowchart LR
 | :--- | :--- |
 | `init_did.mjs` | Generates an encrypted Ed25519 DID (`~/.technocore/identity.pem`) and matching Polkadot keystore (`~/.flop/keystore.json`) with `0600` permissions. |
 | `claim_async.mjs` | Claims starter (`+5 FLOP`) and refill (`max(10 FLOP, 2× spend)`) grants with automatic `503 faucet_busy` same-nonce retries honoring `Retry-After` with a exact server `Retry-After` pacing (+0.5–2.5s jitter, configurable via `--min-wait`). |
-| `spend_multiturn.mjs` | Executes a single hardened multi-turn compute channel with high-cap miner ranking, 15-section technical context, and automatic `28k`-token safety brake. |
+| `spend_multiturn.mjs` | Executes a single hardened multi-turn compute channel with high-cap miner ranking, a 6-section / 36-appendix technical dossier (38,889 chars, `lib/dossier.mjs`), and an automatic ~31.2k-token safety brake. |
 | `farm_multiturn.mjs` | End-to-end automated loop orchestrating **Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Permissionless Escrow Recovery**. |
 | `recover.mjs` | Inspects open channels (`--status`) and executes permissionless `computeChannel.timeout` refunds for any channel past `maxDuration`. |
 
@@ -68,7 +70,7 @@ flowchart LR
 
 ## Built-In Safeguards
 
-- **High-Cap & Long-Duration Miner Prioritization**: Tiers active miners with `cap_gflops ≥ 140,000`, longer `maxDuration`, low in-flight load (`≤ 12`), and ample free slots (`≥ 3`), paired with ****Long-Input / Short-Output (`/no_think`, ~12k input / 16 output tokens)** + **60-minute dynamic ban** for close-failing miners** to maximize verified `G_n` per turn.
+- **High-Cap & Long-Duration Miner Prioritization**: Tiers active miners with `cap_gflops ≥ 140,000`, longer `maxDuration`, low in-flight load (`≤ 12`), and ample free slots (`≥ 3`), paired with **Long-Input / Short-Output (`/no_think`, ~10–12k input tokens / 16 output tokens)** and a **60-minute dynamic ban** for close-failing miners to maximize verified `G_n` per turn.
 - **Zero-Gas Pre-Flight Filtering**: Verifies on-chain `minerCalibrated()`, checks `usedOfferNonces`, and pings the miner HTTPS endpoint before locking escrow.
 - **Context-Window Safety Brake**: Dynamically estimates cumulative prompt + completion tokens and cleanly transitions to settlement before approaching `qwen/qwen3-14b`'s `32,768`-token ceiling.
 - **Transient Fault Tolerance**: Automatically retries transient `500`/`502`/`503` queue spikes, re-opens dropped `/session/open` state, and reconnects WebSocket subscriptions during allowance waits.
@@ -80,7 +82,7 @@ flowchart LR
 
 ## Requirements
 
-- **Node.js ≥ 18** ([nodejs.org](https://nodejs.org/))
+- **Node.js ≥ 22** (required by the pinned `@flop-labs/cli`) ([nodejs.org](https://nodejs.org/))
 - **Git**
 - Works natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS** (no Python required).
 
@@ -93,7 +95,7 @@ flowchart LR
 ```bash
 git clone https://github.com/dndxtz/flop-multiturn-farmer.git
 cd flop-multiturn-farmer
-npm install
+npm ci   # exact pinned dependencies from the committed package-lock.json
 ```
 
 ### 2. Create Your Encrypted DID & Keystore (Run Once)
@@ -116,14 +118,24 @@ node claim_async.mjs --tries 120
 
 Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simultaneously from the same IP to prevent Cloudflare `429` rate limits.
 
+The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** the first POST and updated after each attempt. If the process is killed during `faucet_busy` retries, rerunning `claim_async.mjs` (or the farm) automatically resumes the **same nonce**; the state file is cleared on success or definitive rejection, and kept on busy/network/`429` outcomes. Use `--state PATH` to relocate it or `--fresh` to ignore a saved nonce. `node claim_async.mjs --status --address <SS58>` is read-only and needs no passphrase.
+
 ### 4. Start Automated Farming
 
-**Balanced Mode (Recommended — 25 turns, ~0.18 vouchers/channel):**
+**Balanced Mode (Recommended — 25 turns, estimated ~0.18 vouchers/channel):**
 ```bash
 node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1
 ```
 
-**High-Throughput Turbo Mode (40 turns, `max-tokens 16`, ~0.25–0.29 vouchers/channel):**
+Farm progress is checkpointed atomically to `~/.flop/farm-state.json` (`0600`) after each settled channel and successful claim. Rerunning with the same address and parameters resumes an incomplete run; a completed run (or `--fresh`) starts over. Use `--state PATH` to relocate the checkpoint.
+
+**Dry run (validate keystore, balance, fee, pending channels, and miner discovery; no claim, channel, or transaction):**
+```bash
+node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1 --dry-run
+node spend_multiturn.mjs --dry-run
+```
+
+**High-Throughput Turbo Mode (40 turns, `max-tokens 16`, estimated ~0.25–0.29 vouchers/channel):**
 ```bash
 node farm_multiturn.mjs --channels 20 --escrow 0.55 --turns 40 --max-tokens 16 --max-fee 105 --claim-every 1
 ```
@@ -158,6 +170,10 @@ node recover.mjs
 | `--max-fee MULT` | `45` | Maximum acceptable `NextFeeMultiplier` ceiling (set `105` during 100× congestion). |
 | `--claim-every N` | `2` | Trigger async faucet refill every `N` settled channels (`0` disables auto-refill). |
 | `--claim-tries N` | `120` | Maximum `503` retry attempts per faucet refill cycle. |
+| `--state PATH` | `~/.flop/farm-state.json` | Checkpoint file for resume. |
+| `--fresh` | off | Ignore any existing checkpoint and start from channel 0. |
+| `--dry-run` | off | Validate only; send no claim, channel, or transaction. |
+| `--keystore` / `--key PATH` | `~/.flop/keystore.json` / `~/.technocore/identity.pem` | Keystore and DID identity paths. |
 
 ### `spend_multiturn.mjs`
 
@@ -168,8 +184,37 @@ node recover.mjs
 | `--max-tokens N` | `16` | Output token budget per turn (`8–1024`). |
 | `--max-fee MULT` | `45` | Fee multiplier safety ceiling. |
 | `--miner SS58` | *(auto)* | Pin a specific miner SS58 address instead of auto-ranking. |
+| `--dry-run` | off | Validate balance/fee/pending/miner reachability; open no channel. |
 
 ---
+
+## Configuration
+
+Endpoints default to the public FLOP testnet services and can be overridden by environment or CLI flags (CLI wins). Comma-separated values are accepted where a list makes sense.
+
+| Env | CLI | Default |
+| :--- | :--- | :--- |
+| `FLOP_RPC_URLS` / `FLOP_RPC_URL` | `--rpc` | `wss://testnet.flop.network` |
+| `FLOP_READER_URLS` / `FLOP_READER_URL` | `--reader` | `https://testnet-reader.flop.network`, `https://testnet.flopscan.io` (claim) |
+| `FLOP_FAUCET_URL` | `--faucet` (claim/farm) | `https://faucet.flop.network` |
+| `FLOP_FLOPMESH_MINERS_URL` | `--flopmesh-miners` | `https://flopmesh.com/api/miners` |
+| `FLOP_INDEXER_URL` | `--indexer` | `https://flopmesh.com` |
+| `FLOP_MINER_BLACKLIST` | `--blacklist` | built-in blacklist plus your additions |
+| `FLOP_DEBUG=1` | — | Log otherwise-swallowed errors to stderr. |
+
+## Dependencies & SDK Limitation
+
+Dependencies are **exact-pinned** in `package.json` with a committed `package-lock.json` (`@flop-labs/cli` 0.12.4, `@flop-labs/sdk` 0.17.2, `@polkadot/keyring`/`util`/`util-crypto` 14.0.3); install with `npm ci`.
+
+The compute-channel session machinery this toolkit needs is **not** part of `@flop-labs/sdk`'s public package exports (only `connectFlopApi` is). Those internal `dist/compute-channel/*` modules are therefore loaded through `lib/sdk.mjs`, which verifies the installed SDK is exactly the pinned/tested version and that every required export exists, failing with a clear compatibility error otherwise. Upgrading the SDK requires re-testing and updating that adapter.
+
+## Tests
+
+```bash
+npm test        # node:test suite: prompt/line-reader, miner ranking, claim/recover
+                # decisions, BigInt amounts, state resume, SDK pin
+npm run check   # node --check on every .mjs file
+```
 
 ## Troubleshooting
 
@@ -185,10 +230,11 @@ node recover.mjs
 
 ## Security Model
 
-- **In-Memory Passphrases Only**: Passphrases are read via masked/hidden stdin prompts and passed to child scripts over stdin pipes — never via CLI arguments (preventing process-table exposure) and never written to disk or shell history.
+- **Passphrase Handling**: The passphrase is entered once via a masked/hidden prompt — or supplied as one stdin line with `FLOP_PASSPHRASE_STDIN=1` (e.g. `FLOP_PASSPHRASE_STDIN=1 node farm_multiturn.mjs ... < ~/.flop/passphrase`) — and kept in memory by the farm. Child scripts receive it over a **stdin pipe** with `FLOP_PASSPHRASE_STDIN=1`; it is never placed in child argv or child environment. Legacy `FLOP_KPASS` / `TECHNOCORE_PASS` environment variables are still accepted when you run a script manually, but the farm never sets them. The scripts themselves never write the passphrase to disk; if you keep a passphrase file, protect it with `0600` and never commit it.
 - **No Shell Injection Surface**: Child processes invoke `process.execPath` directly without `shell: true`.
 - **Isolated Key Storage**: Private keys are stored outside the repository (`~/.technocore/identity.pem` and `~/.flop/keystore.json`) with `0600` permissions.
-- **Encrypted Transport**: All RPC, mailbox, and reader connections use `wss://` and `https://`.
+- **State Files**: `~/.flop/claim-state.json` and `~/.flop/farm-state.json` contain only address, nonce/progress, and parameters (no secrets) and are written atomically with `0600` permissions.
+- **Encrypted Transport**: Default RPC, mailbox, and reader connections use `wss://` and `https://`. If you override endpoints, keep them encrypted and trusted.
 - **Testnet Disclaimer**: FLOP Testnet tokens have no monetary value. Always use dedicated testnet credentials.
 
 ---

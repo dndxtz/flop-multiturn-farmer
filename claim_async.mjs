@@ -1,7 +1,11 @@
 #!/usr/bin/env node
-// claim_async.mjs — Async auto-retry FLOP Testnet faucet claimer (zero extra dependencies, Node >= 18).
+// claim_async.mjs — Async auto-retry FLOP Testnet faucet claimer (Node >= 22).
 // Safety design:
-//   * Passphrase is NEVER passed via CLI args (reads --passphrase-file, TECHNOCORE_PASS env, or hidden prompt).
+//   * Passphrase is NEVER passed via CLI args. Resolution order:
+//     FLOP_PASSPHRASE_STDIN=1 (one stdin line, used by farm), --passphrase-file,
+//     legacy TECHNOCORE_PASS env (manual use only), or hidden prompt.
+//   * Claim nonce is persisted to ~/.flop/claim-state.json before the first
+//     POST and reused on restart, so same-nonce retries survive process death.
 //   * Verifies /chain (network=testnet + genesisHash) before signing.
 //   * Retries 503 faucet_busy with the SAME nonce honoring the server Retry-After header (~30s).
 //   * Stops immediately on Cloudflare 429 / ip_cooldown / agent_spend_missing to avoid throttling.
@@ -11,15 +15,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  claimDecision, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
+  numArg, shouldClearClaimState, splitList, toRawBigInt,
+} from './lib/common.mjs';
+import { clearClaimState, loadClaimState, resolveClaimNonce, saveClaimState } from './lib/state.mjs';
 
-const FAUCET = 'https://faucet.flop.network';
-const RPC = 'https://testnet.flop.network';
-const READERS = ['https://testnet-reader.flop.network', 'https://testnet.flopscan.io'];
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-const ACCOUNT_STORAGE_PREFIX = '0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const numArg = (v, fallback) => { const s = String(v ?? '').trim(); if (!s) return fallback; const n = Number(s); return Number.isFinite(n) ? n : fallback; };
 
 function b58Encode(buf) {
   let n = BigInt('0x' + (buf.length ? buf.toString('hex') : '0'));
@@ -40,11 +44,6 @@ function ss58FromPub32(pub32) {
   return b58Encode(Buffer.concat([payload, checksum]));
 }
 
-function accountStorageKey(pub32) {
-  const digest = blake2b(pub32, 16);
-  return ACCOUNT_STORAGE_PREFIX + digest.toString('hex') + pub32.toString('hex');
-}
-
 async function httpJson(url, body, timeoutMs = 30_000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -59,7 +58,7 @@ async function httpJson(url, body, timeoutMs = 30_000) {
     });
     const text = await res.text();
     let json = {};
-    try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text.slice(0, 240) }; }
+    try { json = text ? JSON.parse(text) : {}; } catch (e) { debugLog('claim', e); json = { raw: text.slice(0, 240) }; }
     return { status: res.status, json, headers: res.headers };
   } catch (e) {
     return { status: 0, json: { error: String(e?.message || e) }, headers: new Headers() };
@@ -68,57 +67,20 @@ async function httpJson(url, body, timeoutMs = 30_000) {
   }
 }
 
-async function rpcBalance(address) {
+async function rpcBalanceRaw(address, readers) {
   try {
-    const r = await readerGet(`/api/accounts/${address}`);
-    if (r && r.balance !== undefined) return Number(BigInt(r.balance)) / 1e18;
-  } catch {}
-  return 0;
+    const r = await readerGet(`/api/accounts/${address}`, readers);
+    if (r && r.balance !== undefined) return toRawBigInt(r.balance);
+  } catch (e) { debugLog('claim', e); }
+  return 0n;
 }
 
-async function readerGet(apiPath) {
-  for (const base of READERS) {
-    const r = await httpJson(base + apiPath, undefined, 15_000);
+async function readerGet(apiPath, readers) {
+  for (const base of readers) {
+    const r = await httpJson(base.replace(/\/$/, '') + apiPath, undefined, 15_000);
     if (r.status === 200 && !r.json.error) return r.json;
   }
   return null;
-}
-
-function promptHidden(label) {
-  return new Promise((resolve, reject) => {
-    process.stdout.write(label);
-    const stdin = process.stdin;
-    if (!stdin.isTTY) {
-      let data = '';
-      stdin.setEncoding('utf8');
-      stdin.on('data', (c) => { data += c; });
-      stdin.on('end', () => resolve(data.replace(/\r?\n$/, '')));
-      stdin.on('error', reject);
-      return;
-    }
-    stdin.setRawMode(true);
-    stdin.resume();
-    stdin.setEncoding('utf8');
-    let buf = '';
-    const onData = (ch) => {
-      if (ch === '\r' || ch === '\n' || ch === '\u0004') {
-        stdin.setRawMode(false);
-        stdin.pause();
-        stdin.removeListener('data', onData);
-        process.stdout.write('\n');
-        resolve(buf);
-      } else if (ch === '\u0003') {
-        stdin.setRawMode(false);
-        process.stdout.write('\n');
-        process.exit(130);
-      } else if (ch === '\u007f' || ch === '\b') {
-        buf = buf.slice(0, -1);
-      } else {
-        buf += ch;
-      }
-    };
-    stdin.on('data', onData);
-  });
 }
 
 function parseArgs(argv) {
@@ -130,17 +92,27 @@ function parseArgs(argv) {
     minWait: Math.max(15, Math.floor(numArg(process.env.FLOP_MIN_WAIT, 15))),
     statusOnly: false,
     nonce: null,
+    state: path.join(os.homedir(), '.flop', 'claim-state.json'),
+    fresh: false,
+    address: null,
+    faucet: null,
+    readers: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--key' && argv[i + 1]) opts.key = argv[++i].replace(/^~/, os.homedir());
-    else if (a === '--passphrase-file' && argv[i + 1]) opts.passphraseFile = argv[++i].replace(/^~/, os.homedir());
+    if (a === '--key' && argv[i + 1]) opts.key = expandHome(argv[++i]);
+    else if (a === '--passphrase-file' && argv[i + 1]) opts.passphraseFile = expandHome(argv[++i]);
     else if (a === '--tries' && argv[i + 1]) opts.maxTries = Math.max(1, Math.floor(numArg(argv[++i], opts.maxTries)));
     else if (a === '--nonce' && argv[i + 1]) opts.nonce = String(argv[++i]);
     else if (a === '--min-wait' && argv[i + 1]) opts.minWait = Math.max(15, Math.floor(numArg(argv[++i], opts.minWait)));
     else if (a === '--status') opts.statusOnly = true;
+    else if (a === '--state' && argv[i + 1]) opts.state = expandHome(argv[++i]);
+    else if (a === '--fresh') opts.fresh = true;
+    else if (a === '--address' && argv[i + 1]) opts.address = String(argv[++i]);
+    else if (a === '--faucet' && argv[i + 1]) opts.faucet = String(argv[++i]).replace(/\/$/, '');
+    else if (a === '--reader' && argv[i + 1]) opts.readers = splitList(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node claim_async.mjs [--key PATH] [--passphrase-file PATH] [--tries N] [--min-wait SEC] [--nonce N] [--status]');
+      console.log('Usage: node claim_async.mjs [--key PATH] [--passphrase-file PATH] [--tries N] [--min-wait SEC] [--nonce N] [--state PATH] [--fresh] [--faucet URL] [--reader URLS] [--status [--address SS58]]');
       process.exit(0);
     }
   }
@@ -149,30 +121,39 @@ function parseArgs(argv) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  if (!fs.existsSync(opts.key)) {
-    console.error(`Identity not found: ${opts.key}\nRun init first: node init_did.mjs`);
-    process.exit(1);
-  }
+  const config = getConfig();
+  const FAUCET = opts.faucet || config.faucet;
+  const READERS = opts.readers || config.readers;
 
-  let pass = process.env.TECHNOCORE_PASS || '';
-  if (!pass && opts.passphraseFile) {
-    pass = fs.readFileSync(opts.passphraseFile, 'utf8').replace(/\r?\n$/, '');
-  }
-  if (!pass) {
-    pass = await promptHidden(`Passphrase for ${opts.key}: `);
-  }
+  // Read-only status for a known address needs no identity or passphrase.
+  let address = opts.statusOnly ? opts.address : null;
+  let priv = null;
+  if (!address) {
+    if (!fs.existsSync(opts.key)) {
+      console.error(`Identity not found: ${opts.key}\nRun init first: node init_did.mjs`);
+      process.exit(1);
+    }
 
-  let priv;
-  try {
-    priv = crypto.createPrivateKey({ key: fs.readFileSync(opts.key), passphrase: pass, format: 'pem' });
-  } catch (e) {
-    console.error(`Failed to decrypt identity (${e.code || e.message}) — check your passphrase.`);
-    process.exit(1);
-  }
+    let pass = '';
+    if (process.env.FLOP_PASSPHRASE_STDIN === '1') {
+      pass = await getPassphrase(`Passphrase for ${opts.key}: `);
+    } else if (opts.passphraseFile) {
+      pass = fs.readFileSync(opts.passphraseFile, 'utf8').replace(/\r?\n$/, '');
+    } else {
+      pass = await getPassphrase(`Passphrase for ${opts.key}: `);
+    }
 
-  const spki = crypto.createPublicKey(priv).export({ type: 'spki', format: 'der' });
-  const pub32 = spki.subarray(spki.length - 32);
-  const address = ss58FromPub32(pub32);
+    try {
+      priv = crypto.createPrivateKey({ key: fs.readFileSync(opts.key), passphrase: pass, format: 'pem' });
+    } catch (e) {
+      console.error(`Failed to decrypt identity (${e.code || e.message}) — check your passphrase.`);
+      process.exit(1);
+    }
+
+    const spki = crypto.createPublicKey(priv).export({ type: 'spki', format: 'der' });
+    const pub32 = spki.subarray(spki.length - 32);
+    address = ss58FromPub32(pub32);
+  }
 
   const fetchChainWithRetry = async () => {
     let last;
@@ -185,10 +166,10 @@ async function main() {
     return last;
   };
   const [balBefore, chainRes, limRes, spend] = await Promise.all([
-    rpcBalance(address),
+    rpcBalanceRaw(address, READERS),
     fetchChainWithRetry(),
     httpJson(`${FAUCET}/limits`),
-    readerGet(`/api/accounts/${address}/inference-spend`),
+    readerGet(`/api/accounts/${address}/inference-spend`, READERS),
   ]);
 
   if (chainRes.status !== 200 || chainRes.json.network !== 'testnet' || !chainRes.json.genesisHash) {
@@ -199,14 +180,17 @@ async function main() {
   const genesis = chainRes.json.genesisHash;
   const f = limRes.json?.faucet || {};
   console.log(`SS58 Address   : ${address}`);
-  console.log(`Balance before : ${balBefore.toFixed(4)} FLOP`);
+  console.log(`Balance before : ${formatFlop(balBefore)} FLOP`);
   console.log(`Faucet         : status=${f.status ?? '?'} · pending=${f.pendingGrants ?? '?'}`);
   if (spend) {
-    const spentFlop = Number(BigInt(spend.totalSpentRaw || 0)) / 1e18;
-    console.log(`Spend settled  : ${spentFlop.toFixed(4)} FLOP (${spend.settledChannels}/${spend.channelCount} channel)`);
+    console.log(`Spend settled  : ${formatFlop(toRawBigInt(spend.totalSpentRaw || 0))} FLOP (${spend.settledChannels}/${spend.channelCount} channel)`);
   }
 
   if (opts.statusOnly) {
+    const saved = loadClaimState(opts.state);
+    if (saved && saved.address === address) {
+      console.log(`Saved claim    : nonce state present (${saved.attempts} attempts so far, updated ${saved.updatedAt || '?'})`);
+    }
     console.log('\n(--status: no claim sent)');
     return;
   }
@@ -224,7 +208,15 @@ async function main() {
   }
   if (waitLow > 0) console.log('Faucet is OPEN! Starting claim now...');
 
-  const nonce = opts.nonce || String(Date.now());
+  const saved = opts.fresh ? null : loadClaimState(opts.state);
+  const resolved = resolveClaimNonce({ explicitNonce: opts.nonce, saved, address });
+  const nonce = resolved.nonce;
+  let totalAttempts = resolved.attempts;
+  if (resolved.reused) {
+    console.log(`Resuming saved claim nonce (${totalAttempts} attempts so far) from ${opts.state}`);
+  }
+  // Persist before the first POST so a killed process resumes the same nonce.
+  saveClaimState(opts.state, { address, nonce, attempts: totalAttempts });
   const msg = Buffer.from(`flop-faucet-agent/v1|${genesis}|${address}|${nonce}`, 'utf8');
   const signature = '0x' + crypto.sign(null, msg, priv).toString('hex');
   const payload = { address, nonce, signature };
@@ -236,29 +228,32 @@ async function main() {
   for (let attempt = 1; attempt <= opts.maxTries; attempt++) {
     const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, payload, 45_000);
     const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
+    const decision = claimDecision(r.status, r.json);
+    totalAttempts++;
+    if (shouldClearClaimState(decision)) clearClaimState(opts.state);
+    else saveClaimState(opts.state, { address, nonce, attempts: totalAttempts });
 
-    if (r.json.success || r.json.txHash || r.json.amount) {
+    if (decision === 'success') {
       const elapsedMin = ((Date.now() - startedAt) / 60000).toFixed(1);
       console.log(`\nCLAIM SUCCEEDED! +${r.json.amount ?? '?'} FLOP  tx=${r.json.txHash ?? '-'}`);
       await sleep(8000);
-      const balAfter = await rpcBalance(address).catch(() => balBefore);
+      const balAfter = await rpcBalanceRaw(address, READERS).catch((e) => { debugLog('claim', e); return balBefore; });
       console.log('------------------------------------------------');
-      console.log(`Balance before : ${balBefore.toFixed(4)} FLOP`);
-      console.log(`Balance now    : ${balAfter.toFixed(4)} FLOP (est. +${r.json.amount ?? '?'} FLOP)`);
+      console.log(`Balance before : ${formatFlop(balBefore)} FLOP`);
+      console.log(`Balance now    : ${formatFlop(balAfter)} FLOP (est. +${r.json.amount ?? '?'} FLOP)`);
       console.log(`Attempts       : ${busyCount}x 503 faucet_busy in ~${elapsedMin} min (total ${attempt} reqs)`);
       console.log(`Nonce          : ${nonce}`);
       console.log('------------------------------------------------');
       return;
     }
 
-    if (r.status === 429) {
+    if (decision === 'rate_limited') {
       const ra = Number(r.headers.get('retry-after') || 0);
       console.error(`STOP [429 Cloudflare]: Retry-After ${ra || '?'}s. Do not retry — wait until cooldown expires.`);
       process.exit(1);
     }
 
-    const isBusy = r.status === 503 || r.status === 502 || r.status === 504;
-    if (isBusy) {
+    if (decision === 'busy') {
       busyCount++;
       const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
       const waitSec = ra > 0 ? ra : opts.defaultWaitSec;
@@ -270,11 +265,11 @@ async function main() {
         await sleep(waitMs);
         continue;
       }
-      console.error(`Reached max ${opts.maxTries} attempts. Resume later with --nonce ${nonce}.`);
+      console.error(`Reached max ${opts.maxTries} attempts. Nonce state saved in ${opts.state}; rerunning resumes it automatically.`);
       process.exit(1);
     }
 
-    if (r.status === 0) {
+    if (decision === 'network') {
       console.log(`[${attempt}/${opts.maxTries}] Network timeout (${reason}) — waiting 15s then re-checking SAME nonce...`);
       if (attempt < opts.maxTries) { await sleep(15_000); continue; }
     }
