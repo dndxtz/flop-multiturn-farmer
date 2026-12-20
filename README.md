@@ -29,8 +29,8 @@ Instead of burning on-chain gas on low-compute single-turn channels, this toolki
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Single-turn baseline | 1 | ~200 tokens | ~10,000 | ~0.0002 | 1× |
 | Standard multi-turn | 15 | ~300 tokens | ~1,040,000 | ~0.021 | ~105× |
-| **Balanced Turbo (default)** | **25** | **~24,000 tokens (`/no_think`)** | **~12,000,000–18,000,000+** | **~0.24–0.36+** | **~700×** |
-| **High-Throughput Turbo** | **30** | **~24,000 tokens (`/no_think`)** | **~18,000,000–22,000,000+** | **~0.36–0.44+** | **~1,200×** |
+| **Balanced Turbo (default)** | **25** | **~12,000 tokens (`/no_think`)** | **~9,000,000** | **~0.18** | **~900×** |
+| **High-Throughput Turbo** | **35–40** | **~12,000 tokens (`/no_think`)** | **~12,500,000–14,500,000** | **~0.25–0.29** | **~1,350×** |
 
 > All profiles pay the **exact same** on-chain open & settle transaction fees.
 
@@ -68,7 +68,7 @@ flowchart LR
 
 ## Built-In Safeguards
 
-- **High-Cap & Long-Duration Miner Prioritization**: Tiers active miners with `cap_gflops ≥ 140,000`, longer `maxDuration`, low in-flight load (`≤ 12`), and ample free slots (`≥ 3`), paired with ****Long-Input / Short-Output (`/no_think`, ~24k input / 16 output tokens)** + **60-minute dynamic ban** for close-failing miners** to maximize verified `G_n` per turn.
+- **High-Cap & Long-Duration Miner Prioritization**: Tiers active miners with `cap_gflops ≥ 140,000`, longer `maxDuration`, low in-flight load (`≤ 12`), and ample free slots (`≥ 3`), paired with ****Long-Input / Short-Output (`/no_think`, ~12k input / 16 output tokens)** + **60-minute dynamic ban** for close-failing miners** to maximize verified `G_n` per turn.
 - **Zero-Gas Pre-Flight Filtering**: Verifies on-chain `minerCalibrated()`, checks `usedOfferNonces`, and pings the miner HTTPS endpoint before locking escrow.
 - **Context-Window Safety Brake**: Dynamically estimates cumulative prompt + completion tokens and cleanly transitions to settlement before approaching `qwen/qwen3-14b`'s `32,768`-token ceiling.
 - **Transient Fault Tolerance**: Automatically retries transient `500`/`502`/`503` queue spikes, re-opens dropped `/session/open` state, and reconnects WebSocket subscriptions during allowance waits.
@@ -118,7 +118,7 @@ Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simu
 
 ### 4. Start Automated Farming
 
-**Balanced Mode (Recommended — 25 turns, ~0.24–0.36+ vouchers/channel):**
+**Balanced Mode (Recommended — 25 turns, ~0.18 vouchers/channel):**
 ```bash
 node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1
 ```
