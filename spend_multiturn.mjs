@@ -456,10 +456,12 @@ async function runMultiTurnChannel(api, pair, target, opts) {
       } catch (turnErr) {
         const m = String(turnErr?.message || turnErr);
         const isUnknownChan = /unknown channel|session\/open/i.test(m);
-        const isTransient = isUnknownChan || /500|502|503|429|Pre-lock|queue|AbortError|timeout|ECONNRESET/i.test(m);
+        const isAuthExpired = /401|unauthorized/i.test(m);
+        const isTransient = isUnknownChan || isAuthExpired || /500|502|503|429|Pre-lock|queue|AbortError|timeout|ECONNRESET/i.test(m);
         if (isTransient && retry < 4) {
           console.log(`  [Turn #${t + 1} retry ${retry}/3] ${isUnknownChan ? 'Re-open /session/open...' : 'Miner momentarily busy'} — waiting 6s before retry...`);
           await sleep(6000);
+          if (isAuthExpired) { try { await rt.info(channelId, key); } catch {} }
           if (isUnknownChan) { try { await rt.open(channelId, key); } catch {} }
           continue;
         }
@@ -515,12 +517,22 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   console.log(`\nWaiting for finalized settlement allowance for ${turnsOk} turns (total_Gn=${totalGn})...`);
   let scanFrom;
   let lastLogAt = 0;
+  let wsFails = 0;
   for (;;) {
     let snap;
     try {
       snap = await rt.snapshot(channelId);
+      wsFails = 0;
     } catch (wsErr) {
-      console.log(`   [allowance] WS reconnect (${String(wsErr?.message || wsErr).slice(0, 60)}) — waiting 6s...`);
+      wsFails++;
+      console.log(`   [allowance] WS reconnect (${wsFails}/10: ${String(wsErr?.message || wsErr).slice(0, 60)}) — waiting 6s...`);
+      if (wsFails === 2 || wsFails === 5) {
+        try { await api._rpcCore?.provider?.connect?.(); } catch {}
+      }
+      if (wsFails >= 10) {
+        console.log('   [allowance] Persistent WS disconnect — proceeding directly to cooperative close over HTTPS...');
+        break;
+      }
       await sleep(6000);
       continue;
     }
