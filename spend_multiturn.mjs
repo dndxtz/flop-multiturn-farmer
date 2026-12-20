@@ -584,9 +584,12 @@ async function main() {
   // Cek pending channel
   try {
     const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${address}`);
-    const pend = Array.isArray(chRes?.data) ? chRes.data.filter((c) => c.status === 'open').length : 0;
-    if (pend >= 3) {
-      console.error(`STOP: ${pend} open pending channels detected (>= 3). Recover them first with recover.mjs.`);
+    const openRows = Array.isArray(chRes?.data) ? chRes.data.filter((c) => c.status === 'open') : [];
+    const sixHoursAgo = Date.now() - 6 * 3600 * 1000;
+    const recentPend = openRows.filter((c) => !c.updatedAt || Number(c.updatedAt) >= sixHoursAgo).length;
+    const pend = openRows.length;
+    if (recentPend >= 3) {
+      console.error(`STOP: ${recentPend} recent (<6h) open pending channels detected (>= 3). Recover them first with recover.mjs.`);
       process.exit(1);
     }
     if (pend > 0) {
