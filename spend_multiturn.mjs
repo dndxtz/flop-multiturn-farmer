@@ -51,7 +51,7 @@ const { u8aToHex } = utilMod;
 
 const RPCS = ['wss://testnet.flop.network'];
 const FLOPMESH_MINERS = 'https://flopmesh.com/api/miners';
-const INDEXER_URL = 'https://mailbox.testnet.flop.network';
+const INDEXER_URL = 'https://flopmesh.com';
 const READER = 'https://testnet-reader.flop.network';
 const BLACKLIST = new Set(['5eeojaplt8ckftq66ebeuuuwtw7mdt9hflszx1kc6ac9tgtp']);
 const BAN_CACHE_PATH = path.join(os.homedir(), '.flop', 'miner-bans.json');
