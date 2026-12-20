@@ -730,8 +730,8 @@ async function main() {
     }
     console.log('======================================================');
   } finally {
-    await api.disconnect().catch(() => {});
+    await Promise.race([api.disconnect().catch(() => {}), sleep(3000)]);
   }
 }
 
-main().catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });
+main().then(() => process.exit(0)).catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });
