@@ -123,9 +123,9 @@ Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simu
 node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1
 ```
 
-**High-Throughput Turbo Mode (30 turns, `max-tokens 768`, ~0.36–0.44+ vouchers/channel):**
+**High-Throughput Turbo Mode (40 turns, `max-tokens 16`, ~0.25–0.29 vouchers/channel):**
 ```bash
-node farm_multiturn.mjs --channels 20 --escrow 0.55 --turns 30 --max-tokens 16 --max-fee 105 --claim-every 1
+node farm_multiturn.mjs --channels 20 --escrow 0.55 --turns 40 --max-tokens 16 --max-fee 105 --claim-every 1
 ```
 
 **Low-Fee Conservative Mode (pauses whenever fee multiplier > 45×):**
