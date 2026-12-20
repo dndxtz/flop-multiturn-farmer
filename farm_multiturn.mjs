@@ -72,7 +72,7 @@ function parseArgs(argv) {
     channels: 15,
     escrow: 0.55,
     turns: 25,
-    maxTokens: 1024,
+    maxTokens: 16,
     maxFee: 45,
     claimTries: 120,
     claimEvery: 2,
@@ -82,7 +82,7 @@ function parseArgs(argv) {
     if (a === '--channels' && argv[i + 1]) opts.channels = Math.max(1, Math.floor(numArg(argv[++i], opts.channels)));
     else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, numArg(argv[++i], opts.escrow));
     else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Math.floor(numArg(argv[++i], opts.turns))));
-    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Math.min(1024, Math.floor(numArg(argv[++i], opts.maxTokens))));
+    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(8, Math.min(1024, Math.floor(numArg(argv[++i], opts.maxTokens))));
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, numArg(argv[++i], opts.maxFee));
     else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = Math.max(10, Math.floor(numArg(argv[++i], opts.claimTries)));
     else if (a === '--claim-every' && argv[i + 1]) opts.claimEvery = Math.max(0, Math.floor(numArg(argv[++i], opts.claimEvery)));

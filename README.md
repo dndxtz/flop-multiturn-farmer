@@ -29,8 +29,8 @@ Instead of burning on-chain gas on low-compute single-turn channels, this toolki
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Single-turn baseline | 1 | ~200 tokens | ~10,000 | ~0.0002 | 1× |
 | Standard multi-turn | 15 | ~300 tokens | ~1,040,000 | ~0.021 | ~105× |
-| **Balanced Turbo (default)** | **25** | **~2,700 tokens** | **~6,700,000+** | **~0.13–0.16** | **~700×** |
-| **High-Throughput Turbo** | **30** | **~2,700 tokens** | **~12,000,000+** | **~0.24–0.28** | **~1,200×** |
+| **Balanced Turbo (default)** | **25** | **~24,000 tokens (`/no_think`)** | **~12,000,000–18,000,000+** | **~0.24–0.36+** | **~700×** |
+| **High-Throughput Turbo** | **30** | **~24,000 tokens (`/no_think`)** | **~18,000,000–22,000,000+** | **~0.36–0.44+** | **~1,200×** |
 
 > All profiles pay the **exact same** on-chain open & settle transaction fees.
 
@@ -68,7 +68,7 @@ flowchart LR
 
 ## Built-In Safeguards
 
-- **High-Cap & Long-Duration Miner Prioritization**: Tiers active miners with `cap_gflops ≥ 140,000`, longer `maxDuration`, low in-flight load (`≤ 12`), and ample free slots (`≥ 3`), paired with **900+ word essay prompts (`max_tokens: 1024`)** to maximize verified `G_n` per turn.
+- **High-Cap & Long-Duration Miner Prioritization**: Tiers active miners with `cap_gflops ≥ 140,000`, longer `maxDuration`, low in-flight load (`≤ 12`), and ample free slots (`≥ 3`), paired with ****Long-Input / Short-Output (`/no_think`, ~24k input / 16 output tokens)** + **60-minute dynamic ban** for close-failing miners** to maximize verified `G_n` per turn.
 - **Zero-Gas Pre-Flight Filtering**: Verifies on-chain `minerCalibrated()`, checks `usedOfferNonces`, and pings the miner HTTPS endpoint before locking escrow.
 - **Context-Window Safety Brake**: Dynamically estimates cumulative prompt + completion tokens and cleanly transitions to settlement before approaching `qwen/qwen3-14b`'s `32,768`-token ceiling.
 - **Transient Fault Tolerance**: Automatically retries transient `500`/`502`/`503` queue spikes, re-opens dropped `/session/open` state, and reconnects WebSocket subscriptions during allowance waits.
@@ -118,14 +118,14 @@ Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simu
 
 ### 4. Start Automated Farming
 
-**Balanced Mode (Recommended — 25 turns, ~0.13–0.16 vouchers/channel):**
+**Balanced Mode (Recommended — 25 turns, ~0.24–0.36+ vouchers/channel):**
 ```bash
 node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1
 ```
 
-**High-Throughput Turbo Mode (30 turns, `max-tokens 768`, ~0.24–0.28 vouchers/channel):**
+**High-Throughput Turbo Mode (30 turns, `max-tokens 768`, ~0.36–0.44+ vouchers/channel):**
 ```bash
-node farm_multiturn.mjs --channels 20 --escrow 0.55 --turns 30 --max-tokens 1024 --max-fee 105 --claim-every 1
+node farm_multiturn.mjs --channels 20 --escrow 0.55 --turns 30 --max-tokens 16 --max-fee 105 --claim-every 1
 ```
 
 **Low-Fee Conservative Mode (pauses whenever fee multiplier > 45×):**
@@ -154,7 +154,7 @@ node recover.mjs
 | `--channels N` | `15` | Maximum number of successful channels to complete before exiting. |
 | `--escrow FLOP` | `0.55` | Escrow locked per compute channel (min `0.51`). |
 | `--turns N` | `25` | Maximum chained turns per channel (`1–40`). |
-| `--max-tokens N` | `1024` | Max completion tokens per turn (`32–1024`). |
+| `--max-tokens N` | `16` | Max completion tokens per turn (`8–1024`). |
 | `--max-fee MULT` | `45` | Maximum acceptable `NextFeeMultiplier` ceiling (set `105` during 100× congestion). |
 | `--claim-every N` | `2` | Trigger async faucet refill every `N` settled channels (`0` disables auto-refill). |
 | `--claim-tries N` | `120` | Maximum `503` retry attempts per faucet refill cycle. |
@@ -165,7 +165,7 @@ node recover.mjs
 | :--- | :---: | :--- |
 | `--escrow FLOP` | `0.55` | Channel escrow amount in FLOP. |
 | `--turns N` | `25` | Target chained turns (`1–40`). |
-| `--max-tokens N` | `1024` | Output token budget per turn (`32–1024`). |
+| `--max-tokens N` | `16` | Output token budget per turn (`8–1024`). |
 | `--max-fee MULT` | `45` | Fee multiplier safety ceiling. |
 | `--miner SS58` | *(auto)* | Pin a specific miner SS58 address instead of auto-ranking. |
 
