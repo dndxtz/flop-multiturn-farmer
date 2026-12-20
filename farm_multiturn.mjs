@@ -169,10 +169,16 @@ async function main() {
     const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${address}`);
     const pend = chRes && Array.isArray(chRes.data) ? chRes.data.filter((c) => c.status === 'open').length : 0;
 
-    if (pend >= 3) {
-      console.log(`\n[PENDING ${pend} channels >= 3] Waiting & auto-recovering via recover.mjs...`);
-      runNodeScript('recover.mjs', ['--rpc', 'wss://testnet.flop.network', '--keystore', opts.keystore], pass);
-      await sleep(60_000);
+    // Only count recent (< 6h) open channels toward the pending-channel brake;
+    // older expired low-escrow channels skipped by anti-loss gas guard must not deadlock farming.
+    const sixHoursAgo = Date.now() - 6 * 3600 * 1000;
+    const recentPend = chRes && Array.isArray(chRes.data)
+      ? chRes.data.filter((c) => c.status === 'open' && (!c.updatedAt || Number(c.updatedAt) >= sixHoursAgo)).length
+      : pend;
+    if (recentPend >= 3) {
+      console.log(`\n[PENDING ${recentPend} recent open channels >= 3] Running auto-recover via recover.mjs...`);
+      runRecover(opts.keystore, pass);
+      await sleep(300_000);
       continue;
     }
     if (pend > 0 && channelsDone > 0 && channelsDone % 2 === 0) {
