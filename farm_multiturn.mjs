@@ -177,7 +177,7 @@ async function main() {
       : pend;
     if (recentPend >= 3) {
       console.log(`\n[PENDING ${recentPend} recent open channels >= 3] Running auto-recover via recover.mjs...`);
-      runRecover(opts.keystore, pass);
+      runNodeScript('recover.mjs', ['--rpc', 'wss://testnet.flop.network', '--keystore', opts.keystore], pass);
       await sleep(300_000);
       continue;
     }

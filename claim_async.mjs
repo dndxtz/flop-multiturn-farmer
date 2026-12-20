@@ -125,9 +125,9 @@ function parseArgs(argv) {
   const opts = {
     key: path.join(os.homedir(), '.technocore', 'identity.pem'),
     passphraseFile: null,
-    maxTries: Number(process.env.FLOP_TRIES || 40),
-    defaultWaitSec: Number(process.env.FLOP_WAIT_SEC || 30),
-    minWait: Number(process.env.FLOP_MIN_WAIT || 15),
+    maxTries: Math.max(1, Math.floor(numArg(process.env.FLOP_TRIES, 40))),
+    defaultWaitSec: Math.max(5, Math.floor(numArg(process.env.FLOP_WAIT_SEC, 30))),
+    minWait: Math.max(15, Math.floor(numArg(process.env.FLOP_MIN_WAIT, 15))),
     statusOnly: false,
     nonce: null,
   };

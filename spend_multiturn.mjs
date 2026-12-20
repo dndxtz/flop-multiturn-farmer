@@ -516,6 +516,8 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   // kalau terlalu cepat blockchain akan menolak settle miner!
   console.log(`\nWaiting for finalized settlement allowance for ${turnsOk} turns (total_Gn=${totalGn})...`);
   let scanFrom;
+  let lastKnownBlock = opened.openedAt;
+  let wsBroken = false;
   let lastLogAt = 0;
   let wsFails = 0;
   for (;;) {
@@ -530,6 +532,8 @@ async function runMultiTurnChannel(api, pair, target, opts) {
         try { await api._rpcCore?.provider?.connect?.(); } catch {}
       }
       if (wsFails >= 10) {
+        scanFrom = lastKnownBlock;
+        wsBroken = true;
         console.log('   [allowance] Persistent WS disconnect — proceeding directly to cooperative close over HTTPS...');
         break;
       }
@@ -537,6 +541,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
       continue;
     }
     const { block, channel } = snap;
+    if (block !== undefined && block !== null) lastKnownBlock = block;
     if (!channel || channel.state !== 'Open') throw new Error('Channel is no longer Open before settlement');
     const cap = channel.snapshotCap === null || channel.currentCap === null
       ? 0n : (channel.snapshotCap < channel.currentCap ? channel.snapshotCap : channel.currentCap);
@@ -599,7 +604,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
       console.log(`   Channel is already ${snap.channel.state} on-chain!`);
       settlement = { txHash: '(settled-by-miner)' };
     } else {
-      banMiner(target.miner, 60);
+      if (!wsBroken) banMiner(target.miner, 60);
       throw new Error('Cooperative close did not finalize within 600s — miner banned 60m, skipping force-settle (cooperative-only mode)');
     }
   }
