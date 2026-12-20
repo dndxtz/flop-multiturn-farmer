@@ -374,16 +374,18 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   const messages = [];
   let turnsOk = 0;
   let totalGn = 0n;
+  let lastTurnTokens = 0;
 
   for (let t = 0; t < opts.turns; t++) {
     const userPrompt = PROMPTS[t % PROMPTS.length];
     messages.push({ role: 'user', content: userPrompt });
 
-    // Context-window safety brake: stay safely below qwen3-14b's 32,768-token ceiling
-    const estPromptTokens = Math.ceil(messages.reduce((acc, m) => acc + String(m.content || '').length, 0) / 3.4);
-    if (turnsOk >= 1 && (estPromptTokens + opts.maxTokens >= 28_000)) {
+    // Exact context-window safety brake: track metered tokens (receipt.gN / 30) safely below 32,768
+    const estPromptTokens = Math.ceil(messages.reduce((acc, m) => acc + String(m.content || '').length, 0) / 4.0);
+    const nextProjTokens = Math.max(estPromptTokens, lastTurnTokens) + opts.maxTokens + 300;
+    if (turnsOk >= 1 && nextProjTokens >= 31_200) {
       messages.pop();
-      console.log(`  -> Context safety brake (~${estPromptTokens} prompt tokens + ${opts.maxTokens} output approaching 32k limit) — proceeding to settle!`);
+      console.log(`  -> Exact context safety brake (~${Math.max(estPromptTokens, lastTurnTokens)} prompt + ${opts.maxTokens} output approaching 32.7k limit) — proceeding to settle!`);
       break;
     }
 
@@ -440,6 +442,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     messages.push({ role: 'assistant', content: replyText });
     turnsOk++;
     totalGn = session.aggregateGn();
+    lastTurnTokens = Math.ceil(Number(receipt.gN || 0) / 30);
     const payable = forceSettlePayable(rt.basePerTurn, turnsOk, totalGn, opened.pricePerGn);
     const pct = Number((payable * 100n) / maxFlop);
     console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${opts.turns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${(Number(payable) / 1e18).toFixed(4)}/${opts.escrow} FLOP (${pct}%)`);
@@ -449,8 +452,8 @@ async function runMultiTurnChannel(api, pair, target, opts) {
       break;
     }
     const snapCap = opened.snapshotCap ?? 0n;
-    const maxSafeBlk = opened.maxDuration ? (BigInt(opened.maxDuration) * 7n) / 10n : 900n;
-    const capBlocks = maxSafeBlk < 900n ? maxSafeBlk : 900n;
+    const maxSafeBlk = opened.maxDuration ? (BigInt(opened.maxDuration) * 3n) / 4n : 1200n;
+    const capBlocks = maxSafeBlk < 1200n ? maxSafeBlk : 1200n;
     if (snapCap > 0n && totalGn >= snapCap * capBlocks) {
       console.log(`  -> total_Gn (${totalGn}) reached optimal cap target (${snapCap}/block x ${capBlocks} blocks) — proceeding to settle!`);
       break;
