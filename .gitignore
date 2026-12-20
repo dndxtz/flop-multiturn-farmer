@@ -15,3 +15,6 @@ passphrase*
 *.log
 .technocore/
 .flop/
+claim-state.json
+farm-state.json
+miner-bans.json
