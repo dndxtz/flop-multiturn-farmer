@@ -92,7 +92,7 @@ const BASE_SPEC_SECTIONS = [
 function buildLongContextDossier() {
   const blocks = ['VERIFIABLE COMPUTE PROTOCOL SPECIFICATION & TELEMETRY ARCHIVE (v5.0 LONG-INPUT /NO_THINK):'];
   // 28 structured domain appendices (~24,000 tokens total, safely under 32,768 across 25+ turns)
-  for (let i = 1; i <= 88; i++) {
+  for (let i = 1; i <= 36; i++) {
     const sec = BASE_SPEC_SECTIONS[(i - 1) % BASE_SPEC_SECTIONS.length];
     blocks.push(
       `Appendix A-${String(i).padStart(2, '0')} [Epoch ${1600 + i} Audit Record · Node Cluster C-${(i % 7) + 1} · Profile P${(i % 4) + 1}]: ${sec} ` +
@@ -109,7 +109,7 @@ function buildLongContextDossier() {
 const INITIAL_CONTEXT = buildLongContextDossier();
 
 const PROMPTS = [
-  INITIAL_CONTEXT + '\n\n/no_think Confirm receipt of Appendices A-01 through A-88 and state the cluster ID of Appendix A-01 in 1 short sentence.',
+  INITIAL_CONTEXT + '\n\n/no_think Confirm receipt of Appendices A-01 through A-36 and state the cluster ID of Appendix A-01 in 1 short sentence.',
   '/no_think State the epoch number and burst cap recorded in Appendix A-02 in 1 short sentence.',
   '/no_think State the SLA window and invariant verification status of Appendix A-03 in 1 short sentence.',
   '/no_think State the prefill latency and cluster ID of Appendix A-04 in 1 short sentence.',
@@ -136,7 +136,7 @@ const PROMPTS = [
   '/no_think State the burst cap of Appendix A-25 in 1 short sentence.',
   '/no_think State the epoch number of Appendix A-26 in 1 short sentence.',
   '/no_think State the cluster ID of Appendix A-27 in 1 short sentence.',
-  '/no_think State the final summary status of Appendix A-88 in 1 short sentence.',
+  '/no_think State the final summary status of Appendix A-36 in 1 short sentence.',
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
