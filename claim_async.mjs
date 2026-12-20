@@ -174,9 +174,19 @@ async function main() {
   const pub32 = spki.subarray(spki.length - 32);
   const address = ss58FromPub32(pub32);
 
+  const fetchChainWithRetry = async () => {
+    let last;
+    for (let i = 1; i <= 3; i++) {
+      last = await httpJson(`${FAUCET}/chain`);
+      if (last.status === 200 || ![0, 502, 503, 504].includes(last.status)) return last;
+      console.log(`   [/chain ${i}/3] HTTP ${last.status} — waiting 10s before retry...`);
+      await sleep(10_000);
+    }
+    return last;
+  };
   const [balBefore, chainRes, limRes, spend] = await Promise.all([
     rpcBalance(address),
-    httpJson(`${FAUCET}/chain`),
+    fetchChainWithRetry(),
     httpJson(`${FAUCET}/limits`),
     readerGet(`/api/accounts/${address}/inference-spend`),
   ]);
@@ -247,14 +257,14 @@ async function main() {
       process.exit(1);
     }
 
-    const isBusy = r.status === 503 && /busy|queue/i.test(reason + JSON.stringify(r.json));
+    const isBusy = r.status === 503 || r.status === 502 || r.status === 504;
     if (isBusy) {
       busyCount++;
       const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
       const waitSec = ra > 0 ? ra : opts.defaultWaitSec;
       const safeSec = Math.max(opts.minWait, waitSec);
       const waitMs = safeSec * 1000 + 500 + Math.random() * 2000;
-      console.log(`[${attempt}/${opts.maxTries}] 503 faucet_busy — waiting ${(waitMs / 1000).toFixed(1)}s` +
+      console.log(`[${attempt}/${opts.maxTries}] ${r.status} ${reason} — waiting ${(waitMs / 1000).toFixed(1)}s` +
         (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' then retrying SAME nonce...');
       if (attempt < opts.maxTries) {
         await sleep(waitMs);

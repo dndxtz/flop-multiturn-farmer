@@ -149,7 +149,8 @@ async function main() {
   }
 
   const address = pair.address;
-  const minRunBal = opts.escrow + 0.55; // keep safe fee buffer
+  const gasReserve = opts.maxFee >= 60 ? 1.35 : 0.65;
+  const minRunBal = opts.escrow + gasReserve; // keep safe fee buffer
   let channelsDone = 0;
   let claimsDone = 0;
   let consecutiveSpendFails = 0;
@@ -166,26 +167,6 @@ async function main() {
       await sleep(20_000);
       continue;
     }
-    const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${address}`);
-    const pend = chRes && Array.isArray(chRes.data) ? chRes.data.filter((c) => c.status === 'open').length : 0;
-
-    // Only count recent (< 6h) open channels toward the pending-channel brake;
-    // older expired low-escrow channels skipped by anti-loss gas guard must not deadlock farming.
-    const sixHoursAgo = Date.now() - 6 * 3600 * 1000;
-    const recentPend = chRes && Array.isArray(chRes.data)
-      ? chRes.data.filter((c) => c.status === 'open' && (!c.updatedAt || Number(c.updatedAt) >= sixHoursAgo)).length
-      : pend;
-    if (recentPend >= 3) {
-      console.log(`\n[PENDING ${recentPend} recent open channels >= 3] Running auto-recover via recover.mjs...`);
-      runNodeScript('recover.mjs', ['--rpc', 'wss://testnet.flop.network', '--keystore', opts.keystore], pass);
-      await sleep(300_000);
-      continue;
-    }
-    if (pend > 0 && channelsDone > 0 && channelsDone % 2 === 0) {
-      console.log('\n[AUTO-RECOVER CHECK] Checking if older open channels passed maxDuration...');
-      runNodeScript('recover.mjs', ['--rpc', 'wss://testnet.flop.network', '--keystore', opts.keystore], pass);
-    }
-
     if (bal < minRunBal) {
       console.log(`\n[BALANCE ${bal.toFixed(4)} FLOP < ${minRunBal.toFixed(2)} FLOP] -> Auto-claiming faucet refill...`);
       const cRes = runNodeScript('claim_async.mjs', ['--tries', String(opts.claimTries)], pass);
@@ -194,7 +175,6 @@ async function main() {
         break;
       }
       claimsDone++;
-      // Tunggu saldo masuk on-chain (maks 90 dtk)
       let postBal = null;
       for (let w = 0; w < 9; w++) {
         await sleep(10_000);
@@ -211,6 +191,25 @@ async function main() {
         break;
       }
       continue;
+    }
+
+    const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${address}`);
+    const openRows = chRes && Array.isArray(chRes.data) ? chRes.data.filter((c) => c.status === 'open') : [];
+    const pend = openRows.length;
+
+    // Only count active (< 2h) open channels toward the pending-channel brake;
+    // older expired low-escrow channels skipped by anti-loss gas guard must not deadlock farming.
+    const twoHoursAgo = Date.now() - 2 * 3600 * 1000;
+    const activePend = openRows.filter((c) => !c.updatedAt || Number(c.updatedAt) >= twoHoursAgo).length;
+    if (activePend >= 3) {
+      console.log(`\n[PENDING ${activePend} active (<2h) open channels >= 3] Running auto-recover via recover.mjs...`);
+      runNodeScript('recover.mjs', ['--rpc', 'wss://testnet.flop.network', '--keystore', opts.keystore], pass);
+      await sleep(180_000);
+      continue;
+    }
+    if (pend > 0 && channelsDone > 0 && channelsDone % 2 === 0) {
+      console.log('\n[AUTO-RECOVER CHECK] Checking if older open channels passed maxDuration...');
+      runNodeScript('recover.mjs', ['--rpc', 'wss://testnet.flop.network', '--keystore', opts.keystore], pass);
     }
 
     // Cek fee multiplier dulu (gratis) — kalau gas tinggi, tunggu 60s tanpa dihitung gagal

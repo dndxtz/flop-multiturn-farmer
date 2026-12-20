@@ -664,11 +664,11 @@ async function main() {
   try {
     const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${address}`);
     const openRows = Array.isArray(chRes?.data) ? chRes.data.filter((c) => c.status === 'open') : [];
-    const sixHoursAgo = Date.now() - 6 * 3600 * 1000;
-    const recentPend = openRows.filter((c) => !c.updatedAt || Number(c.updatedAt) >= sixHoursAgo).length;
+    const twoHoursAgo = Date.now() - 2 * 3600 * 1000;
+    const recentPend = openRows.filter((c) => !c.updatedAt || Number(c.updatedAt) >= twoHoursAgo).length;
     const pend = openRows.length;
     if (recentPend >= 3) {
-      console.error(`STOP: ${recentPend} recent (<6h) open pending channels detected (>= 3). Recover them first with recover.mjs.`);
+      console.error(`STOP: ${recentPend} active (<2h) open pending channels detected (>= 3). Recover them first with recover.mjs.`);
       process.exit(1);
     }
     if (pend > 0) {
