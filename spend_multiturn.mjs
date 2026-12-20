@@ -293,8 +293,9 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   const maxFlop = BigInt(Math.round(opts.escrow * 1e6)) * (10n ** 12n);
   const maxFeeRaw = BigInt(Math.round(opts.maxFee)) * (10n ** 18n);
 
-  const rt = await createDirectSessionRuntime({
-    api,
+  let liveApi = api;
+  const makeRt = (curApi) => createDirectSessionRuntime({
+    api: curApi,
     signer: pair,
     miner: target.miner,
     model: target.model,
@@ -306,6 +307,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     indexerUrl: INDEXER_URL,
     maxFeeMultiplierRaw: maxFeeRaw,
   });
+  let rt = await makeRt(liveApi);
 
   const identity = await rt.resolveIdentity();
   const structuredOnly = await rt.structuredChatOnly(identity);
@@ -457,7 +459,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
         const m = String(turnErr?.message || turnErr);
         const isUnknownChan = /unknown channel|session\/open/i.test(m);
         const isAuthExpired = /401|unauthorized/i.test(m);
-        const isTransient = isUnknownChan || isAuthExpired || /500|502|503|429|Pre-lock|queue|AbortError|timeout|ECONNRESET/i.test(m);
+        const isTransient = isUnknownChan || isAuthExpired || /500|502|503|429|Pre-lock|queue|AbortError|timeout|ECONNRESET|fetch failed|ETIMEDOUT|EAI_AGAIN|socket|network/i.test(m);
         if (isTransient && retry < 4) {
           console.log(`  [Turn #${t + 1} retry ${retry}/3] ${isUnknownChan ? 'Re-open /session/open...' : 'Miner momentarily busy'} — waiting 6s before retry...`);
           await sleep(6000);
@@ -534,8 +536,17 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     } catch (wsErr) {
       wsFails++;
       console.log(`   [allowance] WS reconnect (${wsFails}/10: ${String(wsErr?.message || wsErr).slice(0, 60)}) — waiting 6s...`);
-      if (wsFails === 2 || wsFails === 5) {
-        try { await api._rpcCore?.provider?.connect?.(); } catch {}
+      if (wsFails === 2 || wsFails === 5 || wsFails === 8) {
+        try {
+          console.log("   [allowance] Re-establishing fresh RPC WebSocket & runtime...");
+          await Promise.race([liveApi.disconnect().catch(() => {}), sleep(2000)]);
+          liveApi = await connectWithRetry();
+          rt = await makeRt(liveApi);
+          wsFails = 0;
+          continue;
+        } catch (reErr) {
+          console.log(`   [allowance] Fresh RPC reconnect failed (${String(reErr?.message || reErr).slice(0, 60)})`);
+        }
       }
       if (wsFails >= 10) {
         scanFrom = lastKnownBlock;
