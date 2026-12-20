@@ -58,7 +58,7 @@ function promptHidden(label) {
 async function openChannels(agent) {
   for (let i = 1; i <= 5; i++) {
     try {
-      const r = await fetch(`${READER}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' } });
+      const r = await fetch(`${READER}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' }, signal: AbortSignal.timeout(20_000) });
       const j = await r.json();
       if (!Array.isArray(j.data)) throw new Error('unexpected reader response');
       return j.data.filter((c) => c.status === 'open');
@@ -168,8 +168,8 @@ async function main() {
     }
     console.log(`\nsummary: refunded ${refunded} · skipped ${skipped} · failed ${failed}`);
   } finally {
-    await api.disconnect().catch(() => {});
+    await Promise.race([api.disconnect().catch(() => {}), sleep(3000)]);
   }
 }
 
-main().catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });
+main().then(() => process.exit(0)).catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });

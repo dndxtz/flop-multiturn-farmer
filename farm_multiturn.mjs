@@ -96,7 +96,7 @@ function parseArgs(argv) {
 
 function rpcBalance(address) {
   const r = spawnSync(process.execPath, ['--input-type=module', '-e',
-    `import { connectFlopApi } from "@flop-labs/sdk"; const a = await connectFlopApi("https://testnet.flop.network", undefined, { timeoutMs: 12000 }); const ac = await a.query.system.account(process.argv[1]); console.log(Number(BigInt(ac.data.free.toString())) / 1e18); await a.disconnect();`,
+    `import { connectFlopApi } from "@flop-labs/sdk"; const a = await connectFlopApi("https://testnet.flop.network", undefined, { timeoutMs: 12000 }); const ac = await a.query.system.account(process.argv[1]); console.log(Number(BigInt(ac.data.free.toString())) / 1e18); await a.disconnect().catch(() => {}); process.exit(0);`,
     address
   ], { cwd: path.dirname(FLOP_NM), encoding: 'utf8', timeout: 25_000 });
   if (r.status === 0 && r.stdout) {
@@ -279,4 +279,4 @@ async function main() {
   console.log('================================================');
 }
 
-main().catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });
+main().then(() => process.exit(0)).catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });

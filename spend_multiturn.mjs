@@ -520,7 +520,13 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   let wsBroken = false;
   let lastLogAt = 0;
   let wsFails = 0;
+  const allowanceStart = Date.now();
   for (;;) {
+    if (Date.now() - allowanceStart > 60 * 60 * 1000) {
+      scanFrom = lastKnownBlock;
+      console.log("   [allowance] 60m wait cap reached — proceeding to cooperative close...");
+      break;
+    }
     let snap;
     try {
       snap = await rt.snapshot(channelId);
@@ -712,7 +718,7 @@ async function main() {
     if (!result) throw new Error('All candidate miners failed before opening a channel');
 
     await sleep(6000);
-    const balEnd = await getFreeBalance(api, address);
+    const balEnd = await getFreeBalance(api, address).catch(() => balStart);
     let vou = null;
     try { vou = await fetchJson(`${READER}/api/accounts/${address}/vouchers`); } catch {}
 
