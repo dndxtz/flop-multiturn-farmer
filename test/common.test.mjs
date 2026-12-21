@@ -276,3 +276,9 @@ test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () 
   assert.equal(claimWaitMs({ retryAfterSec: 0, defaultWaitSec: 30, minWaitSec: 15 }), 30000);
   assert.equal(claimWaitMs({ retryAfterSec: 5, defaultWaitSec: 30, minWaitSec: 15 }), 15000);
 });
+
+test('finalized saved claim nonce is not reused', () => {
+  const r = resolveClaimNonce({ saved: { address: 'A', nonce: '123', attempts: 9, finalized: true }, address: 'A', now: 999 });
+  assert.equal(r.nonce, '999');
+  assert.equal(r.reused, false);
+});

@@ -126,7 +126,7 @@ node claim_async.mjs --tries 120
 
 Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simultaneously from the same IP to prevent Cloudflare `429` rate limits.
 
-The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** the first POST and updated after each attempt. If the process is killed during `faucet_busy` retries, rerunning `claim_async.mjs` (or the farm) automatically resumes the saved nonce and, if present, polls the saved async receipt before any new POST; the state file is cleared only on definitive success/rejection, and kept on busy/unknown/`429` outcomes. Use `--state PATH` to relocate it or `--fresh` to ignore a saved nonce. `node claim_async.mjs --status --address <SS58>` is read-only and needs no passphrase.
+The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** the first POST and updated after each attempt. If the process is killed during `faucet_busy` retries, rerunning `claim_async.mjs` (or the farm) automatically resumes the saved nonce and, if present, polls the saved async receipt before any new POST; on definitive success the state is marked `finalized` so the next claim takes a fresh nonce (the SDK nonce is per-claim; same-nonce retry is only for unknown outcomes — a nonce already paid by the faucet must never be reused, including when the grant was finalized outside this script, e.g. a manual curl loop, in which case mark the state finalized from the receipt evidence), cleared on definitive rejection, and kept on busy/unknown/`429` outcomes. Use `--state PATH` to relocate it or `--fresh` to ignore a saved nonce. `node claim_async.mjs --status --address <SS58>` is read-only and needs no passphrase.
 
 ### 4. Start Automated Farming
 

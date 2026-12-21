@@ -294,7 +294,10 @@ async function main() {
     totalAttempts++;
 
     if (decision === 'success') {
-      clearClaimState(opts.state);
+      // Mark finalized instead of deleting: a later run must take a fresh
+      // nonce, never reuse one the faucet already paid (SDK nonce is
+      // per-claim; same-nonce retry is only for unknown outcomes).
+      saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, finalized: true });
       const elapsedMin = ((Date.now() - startedAt) / 60000).toFixed(1);
       console.log(`\nCLAIM SUCCEEDED! +${r.json.amount} FLOP  tx=${r.json.txHash}`);
       await sleep(8000);
