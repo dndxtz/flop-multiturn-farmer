@@ -80,6 +80,8 @@ flowchart LR
 - **Write-Ahead Open Journal (core invariant)**: No second value-moving transaction while the previous outcome is unproven. Opens use the SDK's journaled mortal-era `prepare()`; before broadcast, `~/.flop/open-journal.json` (`0600`) records the SessionKey seed, txHash, accountNonce, and era. Unknown outcomes exit with code **75** and the farm stops total (no retry). The next run reconciles from chain storage / tx scan / accountNonce+era expiry: proven open resumes turns from the journal seed, provably dead (nonce unconsumed past era, or dispatch failed) clears, anything else stays stopped. `--clear-pending` is operator-only after manual verification.
 - **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (`≥ 3`). An unreconciled open stops the whole farm (no 30s retry into a second escrow), and a balance drop beyond `--max-loss` (default `2× escrow + 0.5 FLOP`) with no channel settled in the run also stops it. The checkpoint records `pendingOpen`/`stopReason` so resume cannot repeat the loss blind.
 
+> **Status (2026-12-21):** The journal/preflight/circuit-breaker safeguards above are implemented and covered by unit tests (`npm test` 37/37). The preflight gate has been observed live holding the farm while WSS was disconnecting (`1006`) and faucet health was not ready. The journaled `prepare()` open, chain reconciliation, and turn-resume paths are not yet proven by a completed on-chain channel; their failure mode is fail-closed (`unknown` → stop), not a second escrow.
+
 ---
 
 ## Requirements
