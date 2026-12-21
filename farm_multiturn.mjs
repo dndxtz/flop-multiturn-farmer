@@ -28,7 +28,7 @@ import {
   buildChildEnv, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   numArg, parseFlopToRaw, readJsonSafe, toRawBigInt,
 } from './lib/common.mjs';
-import { circuitBreakerDecision, preflightDecision } from './lib/guard.mjs';
+import { channelAffordable, circuitBreakerDecision, preflightDecision } from './lib/guard.mjs';
 import { EXIT_UNKNOWN } from './lib/journal.mjs';
 import { gatherPreflight } from './lib/reconcile.mjs';
 import { farmResumeGate, farmStateResumable, loadFarmState, saveFarmState } from './lib/state.mjs';
@@ -341,10 +341,10 @@ async function main() {
     // opening a channel may not. Wait and re-check instead of spending.
     for (;;) {
       const pf = await gatherPreflight({ rpcs: opts.rpc ? opts.rpc.split(',') : config.rpcs, readers, faucet, address });
-      const gate = preflightDecision({ ...pf, skip: opts.skipPreflight });
+      const gate = preflightDecision({ ...pf, skip: opts.skipPreflight, balanceSufficient: channelAffordable({ balanceRaw: pf.balanceRaw, escrowRaw: parseFlopToRaw(String(opts.escrow)) }) });
       if (gate.ok) {
         if (gate.skipped) console.log(`[preflight] SKIPPED via --skip-preflight despite: ${gate.failures.join('; ')}`);
-        else console.log(`[preflight] rpc=${gate.rpcVia} reader=${pf.readerOk} faucetReady=${pf.faucetReady} OK.`);
+        else console.log(`[preflight] rpc=${gate.rpcVia} reader=${pf.readerOk} faucetReady=${pf.faucetReady} OK.${gate.warnings?.length ? ` Warnings: ${gate.warnings.join('; ')}` : ''}`);
         break;
       }
       console.log(`\n[PREFLIGHT] ${gate.failures.join('; ')} — not opening a channel, re-checking in 60s...`);

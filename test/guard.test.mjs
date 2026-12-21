@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   preflightDecision, extractTxHash, reconcileDecision, circuitBreakerDecision,
-  stageRetryDecision,
+  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS,
 } from '../lib/guard.mjs';
 import { getConfig, resolveSessionTimeoutMs } from '../lib/common.mjs';
 import { saveFarmState, loadFarmState, farmResumeGate } from '../lib/state.mjs';
@@ -50,6 +50,37 @@ test('preflight resume of proven-open channel is not blocked by faucet or reader
   assert.equal(preflightDecision({
     wssOk: false, httpsOk: false, readerOk: true, faucetReady: true, resume: true,
   }).ok, false);
+});
+
+test('preflight faucet is warning when balance covers escrow + fee buffer', () => {
+  const d = preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: true, faucetReady: false,
+    balanceSufficient: true,
+  });
+  assert.equal(d.ok, true);
+  assert.equal(d.warnings.length, 1);
+  // Insufficient/unknown balance: faucet still blocks (claim lane needed).
+  assert.equal(preflightDecision({
+    wssOk: true, readerOk: true, faucetReady: false, balanceSufficient: false,
+  }).ok, false);
+  // Reader and RPC remain fail-closed even when balance is sufficient.
+  assert.equal(preflightDecision({
+    wssOk: true, readerOk: false, faucetReady: false, balanceSufficient: true,
+  }).ok, false);
+  assert.equal(preflightDecision({
+    wssOk: false, httpsOk: false, readerOk: true, faucetReady: false, balanceSufficient: true,
+  }).ok, false);
+});
+
+test('channelAffordable uses escrow + observed fee buffer', () => {
+  const escrow = 55n * F / 100n;
+  assert.equal(channelAffordable({ balanceRaw: 18645n * F / 10000n, escrowRaw: escrow }), true);
+  assert.equal(channelAffordable({ balanceRaw: F, escrowRaw: escrow }), false);
+  assert.equal(channelAffordable({ balanceRaw: null, escrowRaw: escrow }), false);
+});
+
+test('default channel duration leaves room for session-open stalls', () => {
+  assert.equal(DEFAULT_MAX_DURATION_SECONDS, 1800);
 });
 
 test('default RPC profile falls back WSS then HTTPS; env override wins', () => {

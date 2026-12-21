@@ -20,7 +20,7 @@ import {
   atomicWriteJson, debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
   getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { extractTxHash, preflightDecision, stageRetryDecision } from './lib/guard.mjs';
+import { channelAffordable, DEFAULT_MAX_DURATION_SECONDS, extractTxHash, preflightDecision, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, journalDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -112,7 +112,7 @@ function parseArgs(argv) {
     escrow: 0.55,
     turns: 25,
     maxTokens: 16,
-    maxDuration: 900,
+    maxDuration: DEFAULT_MAX_DURATION_SECONDS,
     maxFee: 45,
     miner: null,
     dryRun: false,
@@ -721,7 +721,7 @@ async function main() {
   // Preflight gate: no new channel on broken infrastructure.
   if (!opts.dryRun) {
     const pf = await gatherPreflight({ rpcs: RPCS, readers: READERS, faucet: FAUCET, address });
-    const gate = preflightDecision({ ...pf, skip: opts.skipPreflight, resume: Boolean(resume) });
+    const gate = preflightDecision({ ...pf, skip: opts.skipPreflight, resume: Boolean(resume), balanceSufficient: channelAffordable({ balanceRaw: pf.balanceRaw, escrowRaw: parseFlopToRaw(String(opts.escrow)) }) });
     if (!gate.ok) {
       console.error(`STOP [preflight]: ${gate.failures.join('; ')}. Refusing to open a channel on broken infrastructure (retry later, or --skip-preflight to override explicitly).`);
       process.exit(2);
