@@ -18,3 +18,5 @@ passphrase*
 claim-state.json
 farm-state.json
 miner-bans.json
+pending-open.json
+open-journal.json

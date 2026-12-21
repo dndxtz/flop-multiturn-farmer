@@ -76,7 +76,9 @@ flowchart LR
 - **Transient Fault Tolerance**: Automatically retries transient `500`/`502`/`503` queue spikes, re-opens dropped `/session/open` state, and reconnects WebSocket subscriptions during allowance waits.
 - **100% Cooperative Close Only**: Refreshes `x-flop-session-challenge` prior to `/session/close`, allows a full `600s` TOPLOC upload window, checks if the miner already settled from checkpoint, and **never invokes `force-settle`** (preventing `RequiredToplocEvidenceMissing` reverts and wasted gas).
 - **Anti-Loss Refund Guard (`recover.mjs`)**: Checks live `paymentInfo` gas fees before calling `computeChannel.timeout` and automatically skips any refund where `timeout fee ≥ escrow` (override with `--force`), preventing net-negative gas spend at 100× fees.
-- **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (`≥ 3`) to protect free balance during network congestion.
+- **Infrastructure Preflight Gate**: Before opening any new channel, WSS RPC must connect and answer a query, at least one reader must return valid compute-channels data, and faucet `/health` must report `ready`. Any leg failing (or unverifiable) means no channel is opened; the farm waits and re-checks every 60s. Refill claims may still run — only escrow is gated. `--skip-preflight` is the explicit emergency override and logs what it skipped.
+- **Write-Ahead Open Journal (core invariant)**: No second value-moving transaction while the previous outcome is unproven. Opens use the SDK's journaled mortal-era `prepare()`; before broadcast, `~/.flop/open-journal.json` (`0600`) records the SessionKey seed, txHash, accountNonce, and era. Unknown outcomes exit with code **75** and the farm stops total (no retry). The next run reconciles from chain storage / tx scan / accountNonce+era expiry: proven open resumes turns from the journal seed, provably dead (nonce unconsumed past era, or dispatch failed) clears, anything else stays stopped. `--clear-pending` is operator-only after manual verification.
+- **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (`≥ 3`). An unreconciled open stops the whole farm (no 30s retry into a second escrow), and a balance drop beyond `--max-loss` (default `2× escrow + 0.5 FLOP`) with no channel settled in the run also stops it. The checkpoint records `pendingOpen`/`stopReason` so resume cannot repeat the loss blind.
 
 ---
 
@@ -173,6 +175,8 @@ node recover.mjs
 | `--state PATH` | `~/.flop/farm-state.json` | Checkpoint file for resume. |
 | `--fresh` | off | Ignore any existing checkpoint and start from channel 0. |
 | `--dry-run` | off | Validate only; send no claim, channel, or transaction. |
+| `--skip-preflight` | off | Emergency override of the infrastructure preflight gate (logged). |
+| `--max-loss FLOP` | `2× escrow + 0.5` | Circuit breaker: stop if balance drops more than this with no channel settled this run. |
 | `--keystore` / `--key PATH` | `~/.flop/keystore.json` / `~/.technocore/identity.pem` | Keystore and DID identity paths. |
 
 ### `spend_multiturn.mjs`
@@ -185,6 +189,8 @@ node recover.mjs
 | `--max-fee MULT` | `45` | Fee multiplier safety ceiling. |
 | `--miner SS58` | *(auto)* | Pin a specific miner SS58 address instead of auto-ranking. |
 | `--dry-run` | off | Validate balance/fee/pending/miner reachability; open no channel. |
+| `--skip-preflight` | off | Emergency override of the infrastructure preflight gate (logged). |
+| `--clear-pending` | off | Clear a saved unreconciled-open marker after manual verification. |
 
 ---
 
@@ -211,7 +217,7 @@ The compute-channel session machinery this toolkit needs is **not** part of `@fl
 ## Tests
 
 ```bash
-npm test        # node:test suite: prompt/line-reader, miner ranking, claim/recover
+npm test        # node:test suite: prompt/line-reader, miner ranking, claim/recover/guard
                 # decisions, BigInt amounts, state resume, SDK pin
 npm run check   # node --check on every .mjs file
 ```
@@ -233,7 +239,7 @@ npm run check   # node --check on every .mjs file
 - **Passphrase Handling**: The passphrase is entered once via a masked/hidden prompt — or supplied as one stdin line with `FLOP_PASSPHRASE_STDIN=1` (e.g. `FLOP_PASSPHRASE_STDIN=1 node farm_multiturn.mjs ... < ~/.flop/passphrase`) — and kept in memory by the farm. Child scripts receive it over a **stdin pipe** with `FLOP_PASSPHRASE_STDIN=1`; it is never placed in child argv or child environment. Legacy `FLOP_KPASS` / `TECHNOCORE_PASS` environment variables are still accepted when you run a script manually, but the farm never sets them. The scripts themselves never write the passphrase to disk; if you keep a passphrase file, protect it with `0600` and never commit it.
 - **No Shell Injection Surface**: Child processes invoke `process.execPath` directly without `shell: true`.
 - **Isolated Key Storage**: Private keys are stored outside the repository (`~/.technocore/identity.pem` and `~/.flop/keystore.json`) with `0600` permissions.
-- **State Files**: `~/.flop/claim-state.json` and `~/.flop/farm-state.json` contain only address, nonce/progress, and parameters (no secrets) and are written atomically with `0600` permissions.
+- **State Files**: `~/.flop/claim-state.json`, `~/.flop/farm-state.json`, and `~/.flop/open-journal.json` (includes the channel SessionKey seed, `0600`) contain only address, nonce/progress, parameters, and pending-open tx context (no secrets) and are written atomically with `0600` permissions.
 - **Encrypted Transport**: Default RPC, mailbox, and reader connections use `wss://` and `https://`. If you override endpoints, keep them encrypted and trusted.
 - **Testnet Disclaimer**: FLOP Testnet tokens have no monetary value. Always use dedicated testnet credentials.
 
