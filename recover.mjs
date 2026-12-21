@@ -3,7 +3,8 @@
 // Usage:
 //   node recover.mjs --status [--agent <SS58>]   # read-only check, 0 transactions
 //   node recover.mjs [--keystore ~/.flop/keystore.json]
-//   FLOP_KPASS=... node recover.mjs              # headless mode
+//   FLOP_PASSPHRASE_STDIN=1 node recover.mjs < passphrase-file  # headless (stdin)
+//   Legacy FLOP_KPASS env is still accepted for manual use; farm never sets it.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,49 +12,24 @@ import path from 'node:path';
 import { connectFlopApi } from '@flop-labs/sdk';
 import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady } from '@polkadot/util-crypto';
+import {
+  debugLog, expandHome, formatFlop, getConfig, getFlagValue, getPassphrase,
+  recoverDecision, toRawBigInt,
+} from './lib/common.mjs';
 
 const argv = process.argv.slice(2);
-const flag = (n) => { const i = argv.indexOf(n); return i >= 0 ? (argv[i + 1] ?? true) : null; };
-const RPC = flag('--rpc') || 'wss://testnet.flop.network';
-const READER = 'https://testnet-reader.flop.network';
-const KEYSTORE = (flag('--keystore') || path.join(os.homedir(), '.flop', 'keystore.json')).replace(/^~/, os.homedir());
+const config = getConfig();
+const RPC = getFlagValue(argv, '--rpc') || config.rpc;
+const READER = (getFlagValue(argv, '--reader') || config.reader).replace(/\/$/, '');
+const KEYSTORE = expandHome(getFlagValue(argv, '--keystore') || path.join(os.homedir(), '.flop', 'keystore.json'));
 const STATUS_ONLY = argv.includes('--status');
 const FORCE = argv.includes('--force');
-const AGENT = flag('--agent');
+const AGENT = getFlagValue(argv, '--agent');
 if (argv.includes('-h') || argv.includes('--help')) {
-  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--force]');
+  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--reader URL] [--force]');
   process.exit(0);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function promptHidden(label) {
-  return new Promise((resolve, reject) => {
-    process.stdout.write(label);
-    const stdin = process.stdin;
-    if (!stdin.isTTY) {
-      let data = '';
-      stdin.setEncoding('utf8');
-      stdin.on('data', (c) => { data += c; });
-      stdin.on('end', () => resolve(data.replace(/\r?\n$/, '')));
-      stdin.on('error', reject);
-      return;
-    }
-    stdin.setRawMode(true);
-    stdin.resume();
-    stdin.setEncoding('utf8');
-    let buf = '';
-    const onData = (ch) => {
-      if (ch === '\r' || ch === '\n' || ch === '\u0004') {
-        stdin.setRawMode(false); stdin.pause(); stdin.removeListener('data', onData);
-        process.stdout.write('\n'); resolve(buf);
-      } else if (ch === '\u0003') {
-        stdin.setRawMode(false); process.stdout.write('\n'); process.exit(130);
-      } else if (ch === '\u007f' || ch === '\b') buf = buf.slice(0, -1);
-      else buf += ch;
-    };
-    stdin.on('data', onData);
-  });
-}
 
 async function openChannels(agent) {
   for (let i = 1; i <= 5; i++) {
@@ -89,8 +65,7 @@ async function main() {
 
   let pair = null;
   if (!STATUS_ONLY) {
-    let pass = process.env.FLOP_KPASS || '';
-    if (!pass) pass = await promptHidden(`Keystore password (${KEYSTORE}): `);
+    const pass = await getPassphrase(`Keystore password (${KEYSTORE}): `);
     await cryptoWaitReady();
     const kr = new Keyring({ type: 'ed25519' });
     pair = kr.addFromJson(JSON.parse(fs.readFileSync(KEYSTORE, 'utf8')));
@@ -101,43 +76,51 @@ async function main() {
   try {
     const blockNow = (await api.query.system.number()).toNumber();
     console.log(`block now    : ${blockNow}`);
-    let refunded = 0, skipped = 0, failed = 0;
+    let refunded = 0, skipped = 0, failed = 0, failClosed = 0;
 
     for (const c of chans) {
       const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
       if (!ch) { skipped++; continue; }
-      const esc = Number(BigInt(ch.escrow)) / 1e18;
+      const escrowRaw = toRawBigInt(ch.escrow);
       const age = blockNow - ch.openedAt;
-      const maxDur = ch.sla?.maxDuration ?? 0;
-      const isOpen = ch.state && Object.prototype.hasOwnProperty.call(ch.state, 'open');
-      console.log(`\n${c.channelId.slice(0, 16)}…  escrow ${esc} FLOP | age ${age}/${maxDur}`);
-      if (!isOpen) { console.log('  skip: channel is no longer open'); skipped++; continue; }
-      if (age <= maxDur) { console.log(`  skip: ${maxDur - age} blocks remaining until maxDuration`); skipped++; continue; }
+      const maxDur = ch.sla?.maxDuration; // missing stays undefined: fail-closed
+      const isOpen = Boolean(ch.state && Object.prototype.hasOwnProperty.call(ch.state, 'open'));
+      console.log(`\n${c.channelId.slice(0, 16)}…  escrow ${formatFlop(escrowRaw)} FLOP | age ${age}/${maxDur}`);
       const tx = api.tx.computeChannel.timeout(c.channelId);
       let estFee = 0n;
-      let feeFlop = 0;
+      let paymentInfoOk = true;
       try {
         const info = await tx.paymentInfo(agent);
-        estFee = BigInt(info.partialFee.toString());
-        feeFlop = Number(estFee) / 1e18;
-      } catch {}
+        estFee = toRawBigInt(info.partialFee.toString());
+      } catch (e) {
+        paymentInfoOk = false;
+        console.log(`  paymentInfo failed (${String(e?.message || e).slice(0, 100)}) — fail-closed, no refund for this channel`);
+      }
 
-      if (!FORCE && estFee > 0n && estFee >= BigInt(ch.escrow)) {
-        console.log(`  skip (anti-loss guard): timeout fee (~${feeFlop.toFixed(4)} FLOP) >= escrow (${esc} FLOP) — wait for lower fees or pass --force`);
+      const decision = recoverDecision({
+        isOpen, age, maxDur, escrowRaw, feeRaw: estFee, force: FORCE,
+        statusOnly: STATUS_ONLY, paymentInfoOk,
+      });
+      if (decision.failClosed) failClosed++;
+      if (decision.action === 'skip') {
+        console.log(`  skip: ${decision.reason}` +
+          (decision.reason.includes('anti-loss')
+            ? ` (fee ~${formatFlop(estFee)} FLOP >= escrow ${formatFlop(escrowRaw)} FLOP) — wait for lower fees or pass --force`
+            : ''));
         skipped++;
         continue;
       }
-      if (STATUS_ONLY) {
-        const net = estFee > 0n ? ` | est fee ~${feeFlop.toFixed(4)} FLOP (net +${(esc - feeFlop).toFixed(4)} FLOP)` : '';
-        console.log(`  ELIGIBLE for ${esc} FLOP refund${net}`);
+      if (decision.action === 'eligible') {
+        const net = estFee > 0n ? ` | est fee ~${formatFlop(estFee)} FLOP (net +${formatFlop(escrowRaw - estFee)} FLOP)` : '';
+        console.log(`  ELIGIBLE for ${formatFlop(escrowRaw)} FLOP refund${net}`);
         continue;
       }
 
       try {
         const acct = await api.query.system.account(pair.address);
-        const freeBal = BigInt(acct.data.free.toString());
+        const freeBal = toRawBigInt(acct.data.free.toString());
         if (estFee > 0n && freeBal <= estFee) {
-          console.log(`  skip: free balance (${(Number(freeBal) / 1e18).toFixed(4)} FLOP) too low for timeout fee (~${feeFlop.toFixed(4)} FLOP)`);
+          console.log(`  skip: free balance (${formatFlop(freeBal)} FLOP) too low for timeout fee (~${formatFlop(estFee)} FLOP)`);
           skipped++;
           continue;
         }
@@ -145,7 +128,7 @@ async function main() {
         let settled = false;
         let unsub;
         const finished = new Promise((r) => { done = r; });
-        const finish = () => { if (!settled) { settled = true; try { unsub?.(); } catch {} done(); } };
+        const finish = () => { if (!settled) { settled = true; try { unsub?.(); } catch (e) { debugLog('recover', e); } done(); } };
         unsub = await tx.signAndSend(pair, ({ status, dispatchError, txHash }) => {
           if (settled) return;
           if (dispatchError) {
@@ -160,15 +143,19 @@ async function main() {
           }
         });
         await Promise.race([finished, sleep(90_000)]);
-        if (!settled) { try { unsub?.(); } catch {} }
+        if (!settled) { try { unsub?.(); } catch (e) { debugLog('recover', e); } }
       } catch (e) {
         console.log(`  ERROR: ${String(e.message).slice(0, 140)}`);
         failed++;
       }
     }
-    console.log(`\nsummary: refunded ${refunded} · skipped ${skipped} · failed ${failed}`);
+    console.log(`\nsummary: refunded ${refunded} · skipped ${skipped} · failed ${failed} · fail-closed ${failClosed}`);
+    if (failClosed > 0) {
+      console.error(`FAIL-CLOSED: ${failClosed} channel(s) not refunded because fee/maxDuration could not be verified. Investigate before retrying.`);
+      process.exitCode = 1;
+    }
   } finally {
-    await Promise.race([api.disconnect().catch(() => {}), sleep(3000)]);
+    await Promise.race([api.disconnect().catch((e) => debugLog('recover', e)), sleep(3000)]);
   }
 }
 

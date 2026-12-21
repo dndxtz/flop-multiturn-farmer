@@ -6,12 +6,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const FLOP_NM = fs.existsSync(path.join(__dirname, 'node_modules', '@polkadot', 'keyring'))
-  ? path.join(__dirname, 'node_modules')
-  : path.join(os.homedir(), '.flop', 'node_modules');
+import { Keyring } from '@polkadot/keyring';
+import { cryptoWaitReady } from '@polkadot/util-crypto';
+import { debugLog, promptHidden } from './lib/common.mjs';
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 function b58Encode(buf) {
@@ -33,38 +30,9 @@ function didFromPub32(pub32) {
   return 'did:key:z' + b58Encode(Buffer.concat([Buffer.from([0xed, 0x01]), pub32]));
 }
 
-function promptHidden(label) {
-  return new Promise((resolve, reject) => {
-    process.stdout.write(label);
-    const stdin = process.stdin;
-    if (!stdin.isTTY) {
-      let data = '';
-      stdin.setEncoding('utf8');
-      stdin.on('data', (c) => { data += c; });
-      stdin.on('end', () => resolve(data.replace(/\r?\n$/, '')));
-      stdin.on('error', reject);
-      return;
-    }
-    stdin.setRawMode(true);
-    stdin.resume();
-    stdin.setEncoding('utf8');
-    let buf = '';
-    const onData = (ch) => {
-      if (ch === '\r' || ch === '\n' || ch === '\u0004') {
-        stdin.setRawMode(false); stdin.pause(); stdin.removeListener('data', onData);
-        process.stdout.write('\n'); resolve(buf);
-      } else if (ch === '\u0003') {
-        stdin.setRawMode(false); process.stdout.write('\n'); process.exit(130);
-      } else if (ch === '\u007f' || ch === '\b') buf = buf.slice(0, -1);
-      else buf += ch;
-    };
-    stdin.on('data', onData);
-  });
-}
-
 async function main() {
   if (process.argv.includes('-h') || process.argv.includes('--help')) {
-    console.log('Usage: node init_did.mjs');
+    console.log('Usage: node init_did.mjs  # prompts twice; a pipe may supply two lines');
     process.exit(0);
   }
 
@@ -73,17 +41,6 @@ async function main() {
 
   if (fs.existsSync(keyPath) || fs.existsSync(ksPath)) {
     console.error(`STOP: Identity or keystore already exists (${keyPath} / ${ksPath}). Refusing to overwrite!`);
-    process.exit(1);
-  }
-
-  let Keyring, cryptoWaitReady;
-  try {
-    const keyringMod = await import(pathToFileURL(path.join(FLOP_NM, '@polkadot', 'keyring', 'index.js')).href);
-    const utilCrypto = await import(pathToFileURL(path.join(FLOP_NM, '@polkadot', 'util-crypto', 'index.js')).href);
-    Keyring = keyringMod.Keyring || keyringMod.default?.Keyring;
-    cryptoWaitReady = utilCrypto.cryptoWaitReady || utilCrypto.default?.cryptoWaitReady;
-  } catch {
-    console.error('ERROR: @polkadot/keyring not installed. Run `npm install` first.');
     process.exit(1);
   }
 
@@ -123,7 +80,7 @@ async function main() {
     fs.writeFileSync(ksPath, ksJson, { mode: 0o600, flag: 'wx' });
   } catch (err) {
     if (wrotePem) {
-      try { fs.unlinkSync(keyPath); } catch {}
+      try { fs.unlinkSync(keyPath); } catch (e) { debugLog('init', e); }
     }
     throw err;
   } finally {
