@@ -26,9 +26,12 @@ import { cryptoWaitReady } from '@polkadot/util-crypto';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
   buildChildEnv, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
-  numArg, parseFlopToRaw, toRawBigInt,
+  numArg, parseFlopToRaw, readJsonSafe, toRawBigInt,
 } from './lib/common.mjs';
-import { farmStateResumable, loadFarmState, saveFarmState } from './lib/state.mjs';
+import { circuitBreakerDecision, preflightDecision } from './lib/guard.mjs';
+import { EXIT_UNKNOWN } from './lib/journal.mjs';
+import { gatherPreflight } from './lib/reconcile.mjs';
+import { farmResumeGate, farmStateResumable, loadFarmState, saveFarmState } from './lib/state.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -47,6 +50,8 @@ function parseArgs(argv) {
     state: path.join(os.homedir(), '.flop', 'farm-state.json'),
     fresh: false,
     dryRun: false,
+    skipPreflight: false,
+    maxLoss: null,
     rpc: null, reader: null, faucet: null,
     flopmeshMiners: null, indexer: null, blacklist: null,
   };
@@ -64,6 +69,8 @@ function parseArgs(argv) {
     else if (a === '--state' && argv[i + 1]) opts.state = expandHome(argv[++i]);
     else if (a === '--fresh') opts.fresh = true;
     else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--skip-preflight') opts.skipPreflight = true;
+    else if (a === '--max-loss' && argv[i + 1]) opts.maxLoss = Math.max(0, numArg(argv[++i], 0));
     else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
     else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
     else if (a === '--faucet' && argv[i + 1]) opts.faucet = String(argv[++i]);
@@ -71,7 +78,7 @@ function parseArgs(argv) {
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 0.55] [--turns 25] [--max-fee 45] [--claim-every 2] [--state PATH] [--fresh] [--dry-run]');
+      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 0.55] [--turns 25] [--max-fee 45] [--claim-every 2] [--state PATH] [--fresh] [--dry-run] [--skip-preflight] [--max-loss FLOP]');
       process.exit(0);
     }
   }
@@ -132,7 +139,9 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const config = getConfig();
   const rpc = (opts.rpc ? opts.rpc.split(',')[0].trim() : config.rpc);
-  const reader = (opts.reader ? opts.reader.split(',')[0].trim() : config.reader).replace(/\/$/, '');
+  const readers = opts.reader ? opts.reader.split(',').map((x) => x.trim()).filter(Boolean) : config.readers;
+  const reader = readers[0].replace(/\/$/, '');
+  const faucet = (opts.faucet || config.faucet).replace(/\/$/, '');
   if (!fs.existsSync(opts.keystore)) {
     console.error(`Keystore not found: ${opts.keystore}`);
     process.exit(1);
@@ -169,6 +178,7 @@ async function main() {
     '--max-fee', String(opts.maxFee),
     ...(opts.rpc ? ['--rpc', opts.rpc] : []),
     ...(opts.reader ? ['--reader', opts.reader] : []),
+    ...(opts.skipPreflight ? ['--skip-preflight'] : []),
     ...(opts.flopmeshMiners ? ['--flopmesh-miners', opts.flopmeshMiners] : []),
     ...(opts.indexer ? ['--indexer', opts.indexer] : []),
     ...(opts.blacklist ? ['--blacklist', opts.blacklist] : []),
@@ -193,10 +203,13 @@ async function main() {
   } else if (saved && !opts.fresh) {
     console.log('Existing checkpoint is completed or for different address/params; starting fresh.');
   }
+  let pendingOpen = saved?.pendingOpen || null;
+  let stopReason = null;
   const checkpoint = (status) => {
     if (opts.dryRun) return;
     saveFarmState(opts.state, {
       address, params: opts, channelsDone, claimsDone, status, startedAt,
+      pendingOpen, stopReason,
     });
   };
 
@@ -217,6 +230,7 @@ async function main() {
     console.log(`[dry-run] Balance ${formatFlop(bal)} FLOP · min run balance ${formatFlop(minRunBalRaw)} FLOP`);
     console.log(`[dry-run] Fee multiplier ${feeRaw === null ? '?' : formatFlop(feeRaw, 2)}x (ceiling ${opts.maxFee}x) · open channels ${openRows.length}`);
     console.log(`[dry-run] Checkpoint ${channelsDone}/${opts.channels} channels done`);
+    if (runStartBalanceRaw === null) runStartBalanceRaw = bal;
     if (bal < minRunBalRaw) {
       console.log('[dry-run] Balance below minimum: a real run would claim from the faucet first. No claim sent.');
       return;
@@ -231,8 +245,17 @@ async function main() {
     return;
   }
 
+  // A pending unreconciled open (farm state or spend's marker file) must be
+  // reconciled by spend's gate before any new channel; never retry blind.
+  const pendingFile = readJsonSafe(path.join(os.homedir(), '.flop', 'pending-open.json'));
+  if (!pendingOpen && pendingFile?.txHash && pendingFile.address === address) pendingOpen = pendingFile;
+  if (farmResumeGate({ pendingOpen }).action === 'reconcile_first') {
+    console.log(`Pending unreconciled open (tx ${pendingOpen.txHash}) — spend will reconcile before opening anything.`);
+  }
   checkpoint('running');
   let consecutiveSpendFails = 0;
+  let runStartBalanceRaw = null;
+  let settledThisRun = 0;
 
   while (channelsDone < opts.channels) {
     const bal = await rpcBalanceRaw(rpc, address);
@@ -241,6 +264,7 @@ async function main() {
       await sleep(20_000);
       continue;
     }
+    if (runStartBalanceRaw === null) runStartBalanceRaw = bal;
     if (bal < minRunBalRaw) {
       console.log(`\n[BALANCE ${formatFlop(bal)} FLOP < ${formatFlop(minRunBalRaw, 2)} FLOP] -> Auto-claiming faucet refill...`);
       const cRes = runNodeScript('claim_async.mjs', claimArgs(), pass);
@@ -289,11 +313,29 @@ async function main() {
 
     // Fee check first (free) — if gas is high, wait 60s without counting a failure.
     const feeRaw = await rpcFeeMultiplierRaw(rpc);
-    if (feeRaw !== null && feeRaw > maxFeeRaw) {
+    if (feeRaw === null) {
+      console.log('[FEE] multiplier unreadable — fail-closed, waiting 60s...');
+      await sleep(60_000);
+      continue;
+    }
+    if (feeRaw > maxFeeRaw) {
       const nowStr = new Date().toLocaleTimeString('id-ID', { hour12: false });
       console.log(`[${nowStr}] Testnet fee ${formatFlop(feeRaw, 2)}x > ceiling ${opts.maxFee}x — waiting 60s for lower fees...`);
       await sleep(60_000);
       continue;
+    }
+
+    // Preflight gate: refill claims above may run on degraded infra, but
+    // opening a channel may not. Wait and re-check instead of spending.
+    for (;;) {
+      const pf = await gatherPreflight({ rpcs: opts.rpc ? opts.rpc.split(',') : config.rpcs, readers, faucet, address });
+      const gate = preflightDecision({ ...pf, skip: opts.skipPreflight });
+      if (gate.ok) {
+        if (gate.skipped) console.log(`[preflight] SKIPPED via --skip-preflight despite: ${gate.failures.join('; ')}`);
+        break;
+      }
+      console.log(`\n[PREFLIGHT] ${gate.failures.join('; ')} — not opening a channel, re-checking in 60s...`);
+      await sleep(60_000);
     }
 
     console.log(`\n>>> CHANNEL #${channelsDone + 1}/${opts.channels} | Balance: ${formatFlop(bal)} FLOP <<<`);
@@ -301,6 +343,7 @@ async function main() {
 
     if (sRes.status === 0) {
       channelsDone++;
+      settledThisRun++;
       consecutiveSpendFails = 0;
       console.log(`Channel #${channelsDone} completed!`);
       checkpoint(channelsDone >= opts.channels ? 'completed' : 'running');
@@ -318,9 +361,37 @@ async function main() {
       }
       console.log('Pausing 8s before next channel...');
       await sleep(8000);
+    } else if (sRes.status === EXIT_UNKNOWN) {
+      // Unreconciled/open channel: circuit breaker. No 30s retry into a
+      // second escrow — that retry doubled the 2026-12-21 loss.
+      const pf2 = readJsonSafe(path.join(os.homedir(), '.flop', 'pending-open.json'));
+      if (pf2?.txHash) pendingOpen = pf2;
+      stopReason = 'unreconciled open submission; farm stopped by circuit breaker';
+      console.log(`STOP [circuit breaker]: ${stopReason}. Pending: ${JSON.stringify(pendingOpen)}`);
+      checkpoint('stopped');
+      break;
+    } else if (sRes.status === 2) {
+      console.log('[PREFLIGHT] spend refused on infrastructure gate — waiting 60s...');
+      await sleep(60_000);
+      continue;
     } else {
       consecutiveSpendFails++;
       console.log(`Spend failed (${consecutiveSpendFails}/3).`);
+      const balAfter = await rpcBalanceRaw(rpc, address);
+      const cb = circuitBreakerDecision({
+        unreconciledOpen: false,
+        startBalanceRaw: runStartBalanceRaw ?? bal,
+        currentBalanceRaw: balAfter ?? bal,
+        settledThisRun,
+        escrowRaw: parseFlopToRaw(String(opts.escrow)),
+        maxLossRaw: opts.maxLoss !== null ? parseFlopToRaw(String(opts.maxLoss)) : null,
+      });
+      if (cb.trip) {
+        stopReason = cb.reason;
+        console.log(`STOP [circuit breaker]: ${cb.reason}`);
+        checkpoint('stopped');
+        break;
+      }
       if (consecutiveSpendFails >= 3) {
         console.log('-> Failed 3 times in a row, stopping safely.');
         break;

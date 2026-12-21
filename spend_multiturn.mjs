@@ -14,12 +14,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
-import { u8aToHex } from '@polkadot/util';
+import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
-  getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, splitList, toRawBigInt,
+  atomicWriteJson, debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
+  getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, splitList, toRawBigInt,
 } from './lib/common.mjs';
+import { extractTxHash, preflightDecision } from './lib/guard.mjs';
+import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
+import { EXIT_UNKNOWN, journalDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS } from './lib/dossier.mjs';
 
@@ -36,6 +39,8 @@ const { forceSettlePayable } = cc.transcript;
 const { createDirectSessionRuntime } = cc.directSessionChain;
 const { renderDirectChat } = cc.directChat;
 const { assertFeeMultiplierWithin } = cc.feeGuard;
+const { offerOpenCall } = cc.chain;
+const { FlopChainSubmitter } = cc.flopSubmitter;
 
 // Endpoint config: env defaults, CLI flags override in parseArgs/main.
 const config = getConfig();
@@ -43,6 +48,10 @@ let RPCS = config.rpcs;
 let FLOPMESH_MINERS = config.flopmeshMiners;
 let INDEXER_URL = config.indexer;
 let READER = config.reader;
+let READERS = config.readers;
+let FAUCET = config.faucet;
+const PENDING_OPEN_PATH = path.join(os.homedir(), '.flop', 'pending-open.json');
+const JOURNAL_PATH = path.join(os.homedir(), '.flop', 'open-journal.json');
 let BLACKLIST = config.blacklist;
 const BAN_CACHE_PATH = path.join(os.homedir(), '.flop', 'miner-bans.json');
 
@@ -80,6 +89,8 @@ function parseArgs(argv) {
     maxFee: 45,
     miner: null,
     dryRun: false,
+    skipPreflight: false,
+    clearPending: false,
     rpc: null, reader: null, flopmeshMiners: null, indexer: null, blacklist: null,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -92,13 +103,15 @@ function parseArgs(argv) {
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, numArg(argv[++i], opts.maxFee));
     else if (a === '--miner' && argv[i + 1]) opts.miner = argv[++i];
     else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--skip-preflight') opts.skipPreflight = true;
+    else if (a === '--clear-pending') opts.clearPending = true;
     else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
     else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
     else if (a === '--flopmesh-miners' && argv[i + 1]) opts.flopmeshMiners = String(argv[++i]);
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45] [--miner SS58] [--dry-run]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending]');
       process.exit(0);
     }
   }
@@ -145,7 +158,7 @@ async function getFreeBalanceRaw(api, address) {
   return toRawBigInt(acct.data.free.toString());
 }
 
-async function runMultiTurnChannel(api, pair, target, opts) {
+async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const maxFlop = parseFlopToRaw(String(opts.escrow));
   const maxFeeRaw = parseFlopToRaw(String(opts.maxFee));
 
@@ -170,8 +183,12 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   const wireVersion = structuredOnly ? STRUCTURED_CHAT_TURN_VERSION : 'flop.chat-turn.v1';
   const rendered = wireVersion === STRUCTURED_CHAT_TURN_VERSION;
 
-  const seed = randomAsU8a(32);
+  const seed = resume?.seed ? hexToU8a(resume.seed) : randomAsU8a(32);
   const key = SessionKey.fromSeed(seed);
+  if (resume?.channelId) {
+    console.log(`Resuming journaled channel ${resume.channelId} with persisted session seed...`);
+    return continueChannel(api, pair, target, opts, rt, identity, key, hexToU8a(resume.channelId), makeRt, liveApi, wireVersion, rendered);
+  }
   const offers = (await rt.offers(identity)).filter(({ offer }) =>
     !offer.forward &&
     sameSessionAccount(offer.miner, target.miner) &&
@@ -229,32 +246,82 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   let preOpenIds = null;
   try { preOpenIds = await openChannelIds(); } catch (e) { debugLog('spend-open-reconcile', e); }
 
-  console.log('Opening 1 compute channel on-chain...');
+  console.log('Opening 1 compute channel on-chain (journaled mortal-era prepare)...');
   let openedTx;
   try {
-    openedTx = await rt.chain.openChannelWithOffer(openParams);
+    const submitter = new FlopChainSubmitter(api, pair, true);
+    const [method, args] = offerOpenCall(openParams);
+    const prepared = await submitter.prepare('computeChannel', method, args);
+    // Write-ahead journal BEFORE broadcast: seed + tx identity + era.
+    atomicWriteJson(JOURNAL_PATH, {
+      state: 'prepared', address: rt.agentAddress, miner: target.miner,
+      model: target.model, endpoint: target.endpoint,
+      escrow: String(opts.escrow), offerNonce: String(signed.offer.nonce),
+      seed: u8aToHex(seed), agentKey: u8aToHex(key.publicKey),
+      txHash: prepared.txHash, accountNonce: String(prepared.accountNonce),
+      eraBirth: String(prepared.eraBirth), eraPeriod: String(prepared.eraPeriod),
+      channelId: null, at: new Date().toISOString(),
+    });
+    const result = await prepared.send();
+    const ev = (result.events || []).find((e) => e.section === 'computeChannel' && e.method === 'ChannelOpened');
+    if (!ev) throw new Error(`ChannelOpened event missing for tx ${prepared.txHash}`);
+    const cid = ev.data.channelId;
+    openedTx = { channelId: typeof cid === 'string' ? hexToU8a(cid) : cid, txHash: result.txHash };
+    const j = readJsonSafe(JOURNAL_PATH) || {};
+    atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed', channelId: u8aToHex(openedTx.channelId) });
   } catch (openErr) {
-    let reconciled = null; // true: new channel exists; false: proven none
-    for (let i = 0; i < 6 && reconciled === null; i++) {
-      await sleep(5000);
-      try {
-        const nowIds = await openChannelIds();
-        if (preOpenIds && [...nowIds].some((id) => !preOpenIds.has(id))) reconciled = true;
-        else if (preOpenIds && i >= 2) reconciled = false;
-      } catch (e) { debugLog('spend-open-reconcile', e); }
-    }
-    if (reconciled !== false) {
-      const err = new Error(
-        `openChannelWithOffer failed (${String(openErr?.message || openErr).slice(0, 120)}) and ` +
-        (reconciled ? 'a new open channel appeared on-chain' : 'channel state could not be proven via reader') +
-        ' — stopping to avoid a second escrow');
-      err.channelOpened = true;
+    // Never abandon an unconfirmed open: poll tx inclusion over HTTPS,
+    // reader, and chain storage until the outcome is proven. Only a
+    // proven not-opened outcome may try another miner.
+    const journal = readJsonSafe(JOURNAL_PATH);
+    const txHash = journal?.txHash || extractTxHash(openErr?.message || openErr);
+    if (journal?.txHash) {
+      const ev = await gatherJournalEvidence(journal, rt.agentAddress, READERS);
+      const jd = journalDecision({ journal, ...ev });
+      console.log(`   [journal] outcome=${jd.outcome}${jd.reason ? ` (${jd.reason})` : ''}`);
+      if (jd.outcome === 'dead') {
+        atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'dead' });
+        throw openErr;
+      }
+      if (jd.outcome === 'resume') {
+        atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'confirmed', channelId: jd.channelId });
+        return continueChannel(api, pair, target, opts, rt, identity, key, hexToU8a(jd.channelId), makeRt, liveApi, wireVersion, rendered);
+      }
+      const err = new Error(`open outcome UNKNOWN (tx ${txHash}); journal preserved at ${JOURNAL_PATH} — stopping total, no second value-moving tx`);
+      err.channelOpened = true; err.unreconciledOpen = true;
       throw err;
     }
-    throw openErr;
+    console.log(`   Open outcome unconfirmed${txHash ? ` (tx ${txHash})` : ''} — reconciling before any further escrow...`);
+    const rec = await reconcileOpen({
+      txHash, beforeIds: preOpenIds ? [...preOpenIds] : null,
+      address: rt.agentAddress, readers: READERS,
+      log: (m) => console.log(m),
+    });
+    if (rec.outcome === 'not_opened') throw openErr;
+    const pending = {
+      address: rt.agentAddress, txHash, miner: target.miner,
+      channelId: rec.channelId || null, outcome: rec.outcome,
+      at: new Date().toISOString(),
+    };
+    atomicWriteJson(PENDING_OPEN_PATH, pending);
+    const err = new Error(
+      `openChannelWithOffer unconfirmed (${String(openErr?.message || openErr).slice(0, 120)}); ` +
+      (rec.outcome === 'opened'
+        ? `channel ${rec.channelId} IS open on-chain (via ${rec.via}) — escrow locked, recover after maxDuration`
+        : `outcome could not be proven after polling — pending state saved to ${PENDING_OPEN_PATH}`) +
+      ' — stopping; no second escrow');
+    err.channelOpened = true;
+    err.unreconciledOpen = true;
+    err.pendingOpen = pending;
+    throw err;
   }
   const channelId = openedTx.channelId;
   console.log(`Channel opened : ${u8aToHex(channelId)}`);
+  return continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi, wireVersion, rendered);
+}
+
+async function continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi = api, wireVersion = 'flop.chat-turn.v1', rendered = false) {
+  const maxFlop = parseFlopToRaw(String(opts.escrow));
   try {
 
   let opened;
@@ -540,7 +607,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.rpc) RPCS = splitList(opts.rpc);
-  if (opts.reader) READER = opts.reader.split(',')[0].trim().replace(/\/$/, '');
+  if (opts.reader) { READERS = splitList(opts.reader); READER = READERS[0].replace(/\/$/, ''); }
   if (opts.flopmeshMiners) FLOPMESH_MINERS = opts.flopmeshMiners;
   if (opts.indexer) INDEXER_URL = opts.indexer.replace(/\/$/, '');
   if (opts.blacklist) {
@@ -567,6 +634,63 @@ async function main() {
   const address = pair.address;
   console.log(`SS58 Address   : ${address}`);
   console.log(`Target         : 1 channel · escrow ${opts.escrow} FLOP · max ${opts.turns} chained turns · max_tokens ${opts.maxTokens}`);
+
+  // Journal gate: a non-final journal means a previous value-moving tx
+  // outcome is unproven. Reconcile from chain; resume turns if open,
+  // clear only if provably dead, otherwise stop total (EXIT_UNKNOWN).
+  const journal = readJsonSafe(JOURNAL_PATH);
+  let resume = null;
+  if (journal?.txHash && journal.address === address && journal.state !== 'dead' && journal.state !== 'settled' && !opts.clearPending) {
+    console.log(`Open journal found (state=${journal.state}, tx ${journal.txHash}) — reconciling from chain...`);
+    const ev = await gatherJournalEvidence(journal, address, READERS);
+    const jd = journalDecision({ journal, ...ev });
+    console.log(`[journal] outcome=${jd.outcome}${jd.reason ? ` (${jd.reason})` : ''}`);
+    if (jd.outcome === 'dead') {
+      atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'dead' });
+      console.log('Journaled tx provably dead — cleared, proceeding.');
+    } else if (jd.outcome === 'resume') {
+      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, model: journal.model, endpoint: journal.endpoint };
+      console.log(`Channel ${jd.channelId} proven open — will resume turns from journal seed.`);
+    } else {
+      console.error(`STOP [unknown]: previous open outcome unproven. Journal preserved at ${JOURNAL_PATH}; no new channel.`);
+      process.exit(EXIT_UNKNOWN);
+    }
+  } else if (opts.clearPending && journal?.txHash) {
+    atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'dead', clearedByOperator: true });
+    console.log('Open journal cleared by explicit --clear-pending.');
+  }
+
+  // Pending unreconciled open from a previous run: reconcile first.
+  const savedPending = readJsonSafe(PENDING_OPEN_PATH);
+  if (savedPending?.txHash && savedPending.address === address && !opts.clearPending) {
+    console.log(`Pending unreconciled open found (tx ${savedPending.txHash}, miner ${savedPending.miner}) — reconciling...`);
+    const rec = await reconcileOpen({
+      txHash: savedPending.txHash, beforeIds: null, address, readers: READERS,
+      attempts: 4, log: (m) => console.log(m),
+    });
+    if (rec.outcome === 'not_opened') {
+      atomicWriteJson(PENDING_OPEN_PATH, { cleared: true, txHash: savedPending.txHash, at: new Date().toISOString() });
+      console.log('Pending open proven not opened — cleared, proceeding.');
+    } else {
+      console.error(`STOP: previous open still ${rec.outcome}${rec.channelId ? ` (channel ${rec.channelId})` : ''}. Recover/verify escrow first; --clear-pending only after manual verification.`);
+      process.exit(EXIT_UNKNOWN);
+    }
+  } else if (opts.clearPending && savedPending?.txHash) {
+    atomicWriteJson(PENDING_OPEN_PATH, { cleared: true, txHash: savedPending.txHash, at: new Date().toISOString() });
+    console.log('Pending open cleared by explicit --clear-pending.');
+  }
+
+  // Preflight gate: no new channel on broken infrastructure.
+  if (!opts.dryRun) {
+    const pf = await gatherPreflight({ rpcs: RPCS, readers: READERS, faucet: FAUCET, address });
+    const gate = preflightDecision({ ...pf, skip: opts.skipPreflight });
+    if (!gate.ok) {
+      console.error(`STOP [preflight]: ${gate.failures.join('; ')}. Refusing to open a channel on broken infrastructure (retry later, or --skip-preflight to override explicitly).`);
+      process.exit(2);
+    }
+    if (gate.skipped) console.log(`[preflight] SKIPPED via --skip-preflight despite: ${gate.failures.join('; ')}`);
+    else console.log('[preflight] WSS + reader + faucet health OK.');
+  }
 
   // Cek pending channel
   try {
@@ -602,11 +726,15 @@ async function main() {
       process.exit(1);
     }
 
-    const miners = await discoverMiners(opts.escrow);
-    if (!miners.length) throw new Error('No ready miners found with >= 2 free slots');
-
     let result = null;
-    const candidates = opts.miner ? miners.filter((x) => x.miner === opts.miner) : miners.slice(0, 5);
+    if (resume) {
+      const target = { miner: resume.miner, model: resume.model, endpoint: resume.endpoint };
+      result = await runMultiTurnChannel(api, pair, target, opts, resume);
+    }
+    const miners = result ? [] : await discoverMiners(opts.escrow);
+    if (!result && !miners.length) throw new Error('No ready miners found with >= 2 free slots');
+
+    const candidates = result ? [] : (opts.miner ? miners.filter((x) => x.miner === opts.miner) : miners.slice(0, 5));
   for (const target of candidates) {
       // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
       try {
@@ -635,12 +763,14 @@ async function main() {
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
         if (e?.channelOpened || /Channel dibuka|not ready|tidak kunjung/i.test(msg)) {
           console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
-          process.exit(1);
+          process.exit(e?.unreconciledOpen ? EXIT_UNKNOWN : 1);
         }
       }
     }
 
     if (!result) throw new Error('All candidate miners failed before opening a channel');
+    const jDone = readJsonSafe(JOURNAL_PATH);
+    if (jDone?.txHash) atomicWriteJson(JOURNAL_PATH, { ...jDone, state: 'settled', channelId: result.channelId });
 
     await sleep(6000);
     const balEnd = await getFreeBalanceRaw(api, address).catch((e) => { debugLog('spend-balance', e); return balStart; });
