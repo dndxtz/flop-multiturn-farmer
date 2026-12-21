@@ -220,3 +220,63 @@ test('farm state persists pendingOpen + stopReason; resume must reconcile first'
   assert.equal(farmResumeGate({ status: 'running' }).action, 'run');
   assert.equal(farmResumeGate(null).action, 'run');
 });
+
+import {
+  ALLOWANCE_SAFE_BLOCKS, allowanceCapTargetGn, allowanceDecision,
+  effectiveTurnTarget, formatChannelWindow, preTurnCapDecision,
+} from '../lib/guard.mjs';
+
+test('allowance-safe turn target fits cap x 650 blocks (observed channels)', () => {
+  assert.equal(ALLOWANCE_SAFE_BLOCKS, 650n);
+  assert.equal(allowanceCapTargetGn(8390n), 5_453_500n);
+  assert.equal(allowanceCapTargetGn(7419n), 4_822_350n);
+  // Observed averages: 9,134,131/25 and 8,771,883/24.
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 8390n, avgGnPerTurn: 365_365n }), 14);
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 7419n, avgGnPerTurn: 365_495n }), 13);
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 0n, avgGnPerTurn: 365_365n }), 25);
+});
+
+test('pre-turn brake stops before exceeding cap x 650, not cap x 1200', () => {
+  const stop = preTurnCapDecision({ turnsOk: 14, totalGn: 5_100_000n, snapshotCap: 8390n, currentCap: 9000n });
+  assert.equal(stop.stop, true);
+  assert.equal(stop.capGnPerBlock, 8390n);
+  assert.equal(stop.targetGn, 5_453_500n);
+  const go = preTurnCapDecision({ turnsOk: 13, totalGn: 4_700_000n, snapshotCap: 8390n, currentCap: 8390n });
+  assert.equal(go.stop, false);
+  assert.equal(preTurnCapDecision({ turnsOk: 0, totalGn: 0n, snapshotCap: 8390n }).stop, false);
+  assert.equal(preTurnCapDecision({ turnsOk: 3, totalGn: 9_000_000n, snapshotCap: null, currentCap: null }).stop, false);
+});
+
+test('allowance decision is pure chain arithmetic with remaining blocks', () => {
+  const channel = {
+    state: 'Open', openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 1800n,
+    snapshotCap: 8390n, currentCap: 9000n,
+  };
+  const wait = allowanceDecision({ block: 1469n, channel, totalGn: 5_453_500n });
+  assert.equal(wait.status, 'waiting');
+  assert.equal(wait.allowanceGn, 8390n * 469n);
+  assert.equal(wait.remainingBlocks, 181n);
+  const done = allowanceDecision({ block: 1650n, channel, totalGn: 5_453_500n });
+  assert.equal(done.status, 'satisfied');
+  const impossible = allowanceDecision({ block: 1200n, channel, totalGn: 8390n * 1801n });
+  assert.equal(impossible.status, 'impossible');
+  assert.equal(allowanceDecision({ block: 1200n, channel: { ...channel, state: 'Closed' }, totalGn: 1n }).status, 'closed');
+});
+
+test('channel window log carries retirement evidence fields', () => {
+  const line = formatChannelWindow({
+    phase: 'open', block: 1234n, at: '2026-12-21T12:07:11.000Z',
+    channel: {
+      openedAt: 1200n, authoredOpenedAt: 1201n, maxDuration: 1800n,
+      snapshotCap: 8390n, currentCap: 9000n,
+    },
+  });
+  assert.match(line, /phase=open/);
+  assert.match(line, /block=1234/);
+  assert.match(line, /openedAt=1200/);
+  assert.match(line, /authoredOpenedAt=1201/);
+  assert.match(line, /maxDuration=1800/);
+  assert.match(line, /snapshotCap=8390/);
+  assert.match(line, /currentCap=9000/);
+  assert.match(line, /2026-12-21T12:07:11/);
+});

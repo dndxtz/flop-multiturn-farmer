@@ -253,3 +253,18 @@ test('dossier size is measured and stable', () => {
   assert.equal(PROMPTS.length, 28);
   assert.ok(PROMPTS[0].startsWith(INITIAL_CONTEXT));
 });
+
+test('miner ranking prefers allowance cap over cap_gflops/load', () => {
+  const rows = [
+    miner({
+      miner: '5BigGflopsLowAllowance', endpoint: 'https://big.example.com',
+      cap_gflops: 200000, allowanceCapGnPerBlock: 7000, in_progress: 1,
+    }),
+    miner({
+      miner: '5HighAllowance', endpoint: 'https://allow.example.com',
+      cap_gflops: 150000, allowanceCapGnPerBlock: 12000, in_progress: 8,
+    }),
+  ];
+  const ranked = filterAndRankMiners(rows, { maxEscrow: 0.55 });
+  assert.equal(ranked[0].miner, '5HighAllowance');
+});

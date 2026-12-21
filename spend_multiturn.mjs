@@ -20,9 +20,9 @@ import {
   atomicWriteJson, debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
   getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { channelAffordable, DEFAULT_MAX_DURATION_SECONDS, extractTxHash, preflightDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
-import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
-import { EXIT_UNKNOWN, journalDecision } from './lib/journal.mjs';
+import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
+import { EXIT_UNKNOWN, journalDecision, resumeCheckpointDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS } from './lib/dossier.mjs';
 
@@ -35,7 +35,7 @@ const { signOfferAcceptance } = cc.offers;
 const { ChannelSession } = cc.session;
 const { STRUCTURED_CHAT_TURN_VERSION, encodeChatTurnEnvelope, u8aEq } = cc.protocol;
 const { decodeTextTurnOutput } = cc.transportHttp;
-const { forceSettlePayable } = cc.transcript;
+const { forceSettlePayable, receiptMessage } = cc.transcript;
 const { createDirectSessionRuntime } = cc.directSessionChain;
 const { renderDirectChat } = cc.directChat;
 const { assertFeeMultiplierWithin } = cc.feeGuard;
@@ -217,7 +217,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const key = SessionKey.fromSeed(seed);
   if (resume?.channelId) {
     console.log(`Resuming journaled channel ${resume.channelId} with persisted session seed...`);
-    return continueChannel(api, pair, target, opts, rt, identity, key, hexToU8a(resume.channelId), makeRt, liveApi, wireVersion, rendered);
+    return continueChannel(api, pair, target, opts, rt, identity, key, hexToU8a(resume.channelId), makeRt, liveApi, wireVersion, rendered, resume.checkpoint || null);
   }
   const offers = (await rt.offers(identity)).filter(({ offer }) =>
     !offer.forward &&
@@ -350,31 +350,59 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   return continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi, wireVersion, rendered);
 }
 
-async function continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi = api, wireVersion = 'flop.chat-turn.v1', rendered = false) {
+async function continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi = api, wireVersion = 'flop.chat-turn.v1', rendered = false, resumeCheckpoint = null) {
   const stage = makeStage(opts.sessionTimeoutMs);
   const maxFlop = parseFlopToRaw(String(opts.escrow));
   try {
 
   let opened;
+  let openedBlock;
   let remainingBlocks;
   for (let w = 0; w < 40; w++) {
     const { block, channel } = await stage('channel-snapshot', () => rt.snapshot(channelId));
     if (channel && channel.state === 'Open') {
       opened = channel;
+      openedBlock = block;
       remainingBlocks = opened.openedAt + opened.maxDuration - block;
       break;
     }
     await rt.pause();
   }
   if (!opened) throw new Error('Channel did not reach Open state at finalized head');
+  console.log(formatChannelWindow({ phase: resumeCheckpoint ? 'resume-open' : 'open', block: openedBlock, channel: opened }));
+  const allowanceCap = effectiveAllowanceCap(opened);
+  if (allowanceCap > 0n) {
+    console.log(`[allowance-budget] cap=${allowanceCap} Gn/block x 650 safe blocks = ${allowanceCap * 650n} Gn target (turns brake here, not cap x 1200)`);
+  }
 
+  let turnsOk = 0;
+  let totalGn = 0n;
+  let checkpointClaim = null;
+  let session = null;
+  if (resumeCheckpoint) {
+    // Verified turns already checkpointed in the journal: go straight
+    // to allowance/cooperative close. Session-open here is what hit
+    // 409 retirement on 2026-12-21; never repeat it.
+    turnsOk = resumeCheckpoint.turnsOk;
+    totalGn = resumeCheckpoint.totalGn;
+    checkpointClaim = {
+      channelId,
+      finalRoot: hexToU8a(resumeCheckpoint.finalRoot),
+      aggregateGn: totalGn,
+      payable: maxFlop,
+      agentReceiptSig: key.sign(receiptMessage(channelId, hexToU8a(resumeCheckpoint.finalRoot), totalGn, maxFlop)),
+      claimedMeasuredRoot: hexToU8a(resumeCheckpoint.claimedMeasuredRoot),
+      transcriptRef: null,
+    };
+    console.log(`[checkpoint] resume allowance/close: ${turnsOk} verified turns, total_Gn=${totalGn} (no session-open)`);
+  } else {
   const info = await stage('session-info', () => rt.info(channelId, key));
   if (!info.isReady || !info.modelIdentity) {
     throw new Error('Miner /session/info not ready after channel open');
   }
 
   const transport = rt.transport(channelId, key, remainingBlocks);
-  const session = ChannelSession.fromOpenChannel({
+  session = ChannelSession.fromOpenChannel({
     chain: rt.chain,
     transport,
     enclaveKey: opened.enclaveKey,
@@ -393,25 +421,20 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   await stage('session-open', () => rt.open(channelId, key));
 
   const messages = [];
-  let turnsOk = 0;
-  let totalGn = 0n;
   let lastTurnTokens = 0;
 
   for (let t = 0; t < opts.turns; t++) {
     const userPrompt = PROMPTS[t % PROMPTS.length];
     messages.push({ role: 'user', content: userPrompt });
 
-    // Pre-turn cap allowance brake: ensure next turn will not exceed 75% of miner maxDuration (capped at 1200 blocks)
-    const snapCapPre = opened.snapshotCap ?? 0n;
-    if (turnsOk >= 1 && snapCapPre > 0n) {
-      const maxSafeBlk = opened.maxDuration ? (BigInt(opened.maxDuration) * 3n) / 4n : 1200n;
-      const capBlocks = maxSafeBlk < 1200n ? maxSafeBlk : 1200n;
-      const avgGnPerTurn = totalGn / BigInt(turnsOk);
-      if (totalGn + avgGnPerTurn > snapCapPre * capBlocks) {
-        messages.pop();
-        console.log(`  -> Pre-turn cap target reached (next ~${avgGnPerTurn} G_n would exceed ${snapCapPre}/blk x ${capBlocks} blk) — proceeding to settle!`);
-        break;
-      }
+    // Pre-turn allowance brake (machine profile): total Gn must fit
+    // cap x 650 safe blocks, or allowance outlives the channel window
+    // (24-25 turns at cap 7,419-8,390 retired before settle).
+    const brake = preTurnCapDecision({ turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap });
+    if (brake.stop) {
+      messages.pop();
+      console.log(`  -> Pre-turn cap target reached (next ~${brake.avgGnPerTurn} G_n would exceed ${brake.capGnPerBlock}/blk x 650 blk = ${brake.targetGn}) — proceeding to settle!`);
+      break;
     }
 
     // Exact context-window safety brake: track metered tokens (receipt.gN / 30) safely below 32,768
@@ -443,6 +466,21 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
             throw new Error(`TARIFF_LIMIT: payable ${formatFlop(nextPayable)} > escrow ${opts.escrow}`);
           }
           if (rendered) renderDirectChat(turn, req);
+        }, (receipt, checkpoint) => {
+          // Durable verified-prefix checkpoint before ack: a crash or
+          // WSS death after this turn resumes at allowance/close.
+          const claim = checkpoint();
+          const j = readJsonSafe(JOURNAL_PATH) || {};
+          atomicWriteJson(JOURNAL_PATH, {
+            ...j, state: 'confirmed', channelId: u8aToHex(channelId),
+            checkpoint: {
+              stage: 'allowance_close', channelId: u8aToHex(channelId),
+              turnsOk: session.turnsVerified(), totalGn: String(claim.aggregateGn),
+              finalRoot: u8aToHex(claim.finalRoot),
+              claimedMeasuredRoot: u8aToHex(claim.claimedMeasuredRoot),
+              at: new Date().toISOString(),
+            },
+          });
         });
         break;
       } catch (turnErr) {
@@ -507,29 +545,59 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
       break;
     }
-    const snapCap = opened.snapshotCap ?? 0n;
-    const maxSafeBlk = opened.maxDuration ? (BigInt(opened.maxDuration) * 3n) / 4n : 1200n;
-    const capBlocks = maxSafeBlk < 1200n ? maxSafeBlk : 1200n;
-    if (snapCap > 0n && totalGn >= snapCap * capBlocks) {
-      console.log(`  -> total_Gn (${totalGn}) reached optimal cap target (${snapCap}/block x ${capBlocks} blocks) — proceeding to settle!`);
+    const postBrake = preTurnCapDecision({ turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap });
+    if (postBrake.capGnPerBlock > 0n && totalGn >= postBrake.targetGn) {
+      console.log(`  -> total_Gn (${totalGn}) reached allowance-safe cap target (${postBrake.capGnPerBlock}/block x 650 blocks) — proceeding to settle!`);
       break;
+    }
+    if (turnsOk === 1 && allowanceCap > 0n) {
+      console.log(`[allowance-budget] effective turn target ~${effectiveTurnTarget({ requestedTurns: opts.turns, capGnPerBlock: allowanceCap, avgGnPerTurn: totalGn })} of ${opts.turns} requested at cap=${allowanceCap}`);
     }
     await sleep(1500);
   }
 
+  } // end session/turns (skipped on checkpoint resume)
+
   if (turnsOk === 0) {
     throw new Error('No turns succeeded before settlement');
   }
+  if (!checkpointClaim && session) {
+    const claim = session.forceSettlement();
+    const j = readJsonSafe(JOURNAL_PATH) || {};
+    atomicWriteJson(JOURNAL_PATH, {
+      ...j, state: 'confirmed', channelId: u8aToHex(channelId),
+      checkpoint: {
+        stage: 'allowance_close', channelId: u8aToHex(channelId),
+        turnsOk, totalGn: String(totalGn),
+        finalRoot: u8aToHex(claim.finalRoot),
+        claimedMeasuredRoot: u8aToHex(claim.claimedMeasuredRoot),
+        at: new Date().toISOString(),
+      },
+    });
+    console.log(`[checkpoint] ${turnsOk} verified turns checkpointed for allowance/close resume`);
+  }
+  console.log(formatChannelWindow({ phase: 'turns-done', block: openedBlock, channel: opened }));
 
   // Tunggu sampai allowance kalibrasi on-chain (cap * dur) BENAR-BENAR >= totalGn!
   // PENTING: Jangan pernah panggil closeCooperative sebelum totalGn <= cap * dur,
   // kalau terlalu cepat blockchain akan menolak settle miner!
   console.log(`\nWaiting for finalized settlement allowance for ${turnsOk} turns (total_Gn=${totalGn})...`);
+  // Allowance polling over HTTPS RPC only: WSS from this machine
+  // disconnects 1006 and killed the allowance wait mid-flight
+  // (2026-12-21). HTTPS snapshot failures retry with backoff and
+  // reconnect; they never kill the process or re-run turns.
+  let httpsApi = null;
+  let httpsRt = null;
+  const connectHttpsRt = async () => {
+    if (httpsApi) await Promise.race([httpsApi.disconnect().catch(() => {}), sleep(2000)]);
+    httpsApi = await connectFlopApi(HTTPS_RPC, undefined, { timeoutMs: 20_000 });
+    httpsRt = await makeRt(httpsApi);
+    return httpsRt;
+  };
   let scanFrom;
   let lastKnownBlock = opened.openedAt;
-  let wsBroken = false;
   let lastLogAt = 0;
-  let wsFails = 0;
+  let httpsFails = 0;
   const allowanceStart = Date.now();
   for (;;) {
     if (Date.now() - allowanceStart > 60 * 60 * 1000) {
@@ -539,57 +607,37 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
     let snap;
     try {
-      snap = await rt.snapshot(channelId);
-      wsFails = 0;
-    } catch (wsErr) {
-      wsFails++;
-      console.log(`   [allowance] WS reconnect (${wsFails}/10: ${String(wsErr?.message || wsErr).slice(0, 60)}) — waiting 6s...`);
-      if (wsFails === 2 || wsFails === 5 || wsFails === 8) {
-        try {
-          console.log("   [allowance] Re-establishing fresh RPC WebSocket & runtime...");
-          await Promise.race([liveApi.disconnect().catch(() => {}), sleep(2000)]);
-          liveApi = await connectWithRetry();
-          rt = await makeRt(liveApi);
-          wsFails = 0;
-          continue;
-        } catch (reErr) {
-          console.log(`   [allowance] Fresh RPC reconnect failed (${String(reErr?.message || reErr).slice(0, 60)})`);
-        }
-      }
-      if (wsFails >= 10) {
-        scanFrom = lastKnownBlock;
-        wsBroken = true;
-        console.log('   [allowance] Persistent WS disconnect — proceeding directly to cooperative close over HTTPS...');
-        break;
-      }
+      if (!httpsRt) await connectHttpsRt();
+      snap = await httpsRt.snapshot(channelId);
+      httpsFails = 0;
+    } catch (httpsErr) {
+      httpsFails++;
+      console.log(`   [allowance] HTTPS snapshot retry (${httpsFails}: ${String(httpsErr?.message || httpsErr).slice(0, 60)}) — waiting 6s...`);
+      httpsRt = null;
       await sleep(6000);
       continue;
     }
     const { block, channel } = snap;
     if (block !== undefined && block !== null) lastKnownBlock = block;
-    if (!channel || channel.state !== 'Open') throw new Error('Channel is no longer Open before settlement');
-    const cap = channel.snapshotCap === null || channel.currentCap === null
-      ? 0n : (channel.snapshotCap < channel.currentCap ? channel.snapshotCap : channel.currentCap);
-    if (block > channel.openedAt + channel.maxDuration || (totalGn > 0n && (cap <= 0n || totalGn > cap * channel.maxDuration))) {
-      throw new Error(`Miner calibration allowance (cap=${cap} * maxDur=${channel.maxDuration}) cannot cover total_Gn=${totalGn}`);
+    const decision = allowanceDecision({ block, channel, totalGn });
+    if (decision.status === 'closed') throw new Error('Channel is no longer Open before settlement');
+    if (decision.status === 'impossible') {
+      throw new Error(`Miner calibration allowance (cap=${decision.capGnPerBlock} * maxDur=${channel.maxDuration}) cannot cover total_Gn=${totalGn}`);
     }
-    const elapsed = block > channel.authoredOpenedAt ? block - channel.authoredOpenedAt : 1n;
-    const dur = elapsed < channel.maxDuration ? elapsed : channel.maxDuration;
-    const allowance = cap * dur;
-    if (totalGn <= allowance) {
-      console.log(`   Allowance satisfied! (${allowance} >= ${totalGn} G_n at block ${block})`);
+    if (decision.status === 'satisfied') {
+      console.log(`   Allowance satisfied! (${decision.allowanceGn} >= ${totalGn} G_n at block ${block})`);
+      console.log(formatChannelWindow({ phase: 'allowance-satisfied', block, channel }));
       scanFrom = block;
       break;
     }
     const now = Date.now();
     if (now - lastLogAt >= 15_000) {
-      const needBlocks = cap > 0n ? (totalGn - allowance + cap - 1n) / cap : 0n;
-      console.log(`   [allowance] ${allowance} / ${totalGn} G_n (cap=${cap}, ~${needBlocks} blocks remaining)...`);
+      console.log(`   [allowance] ${decision.allowanceGn} / ${totalGn} G_n (cap=${decision.capGnPerBlock}, ~${decision.remainingBlocks} blocks remaining)...`);
+      console.log(formatChannelWindow({ phase: 'allowance', block, channel }));
       lastLogAt = now;
     }
     await sleep(6000);
   }
-
   // Refresh session auth challenge before /session/close (important after long multi-turn runs)
   try {
     await rt.info(channelId, key);
@@ -599,8 +647,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
   console.log('Closing & settling channel (cooperative close)...');
   let settlement;
-  try {
-    settlement = await session.closeCooperative(async (claim) => {
+  const submitClose = async (claim) => {
       // Kirim /session/close dan tampilkan status aslinya (tidak ditelan diam-diam!)
       let timer;
       try {
@@ -621,19 +668,24 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       } finally {
         if (timer) clearTimeout(timer);
       }
-    });
+  };
+  try {
+    settlement = checkpointClaim
+      ? await submitClose(checkpointClaim)
+      : await session.closeCooperative(submitClose);
   } catch (coopErr) {
     console.log(`   Cooperative close failed (${String(coopErr.message).slice(0, 90)}), checking on-chain channel state...`);
-    const snap = await rt.snapshot(channelId).catch(() => null);
+    const snap = await (httpsRt || rt).snapshot(channelId).catch(() => null);
     if (snap?.channel && snap.channel.state !== 'Open') {
       console.log(`   Channel is already ${snap.channel.state} on-chain!`);
       settlement = { txHash: '(settled-by-miner)' };
     } else {
-      if (!wsBroken) banMiner(target.miner, 60);
+      banMiner(target.miner, 60);
       throw new Error('Cooperative close did not finalize within 600s — miner banned 60m, skipping force-settle (cooperative-only mode)');
     }
   }
 
+  if (httpsApi) await Promise.race([httpsApi.disconnect().catch(() => {}), sleep(2000)]);
   return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: settlement.txHash };
   } catch (afterOpenErr) {
     afterOpenErr.channelOpened = true;
@@ -687,8 +739,9 @@ async function main() {
       atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'dead' });
       console.log('Journaled tx provably dead — cleared, proceeding.');
     } else if (jd.outcome === 'resume') {
-      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, model: journal.model, endpoint: journal.endpoint };
-      console.log(`Channel ${jd.channelId} proven open — will resume turns from journal seed.`);
+      const cp = resumeCheckpointDecision(journal, jd.channelId);
+      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, model: journal.model, endpoint: journal.endpoint, checkpoint: cp.mode === 'allowance_close' ? cp : null };
+      console.log(`Channel ${jd.channelId} proven open — will resume ${resume.checkpoint ? 'allowance/close from checkpoint (no session-open)' : 'turns from journal seed'}.`);
     } else {
       console.error(`STOP [unknown]: previous open outcome unproven. Journal preserved at ${JOURNAL_PATH}; no new channel.`);
       process.exit(EXIT_UNKNOWN);
@@ -788,7 +841,7 @@ async function main() {
       }
       console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${target.in_progress} | free=${target.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
       if (opts.dryRun) {
-        console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | model=${target.model}`);
+        console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | allowanceCapEst=${target.allowanceCapGnPerBlock || Math.floor(Number(target.cap_gflops || 0) / 20)} Gn/block | model=${target.model}`);
         console.log('[dry-run] OK — no channel opened, no transaction sent.');
         return;
       }
