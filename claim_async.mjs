@@ -44,15 +44,15 @@ function ss58FromPub32(pub32) {
   return b58Encode(Buffer.concat([payload, checksum]));
 }
 
-async function httpJson(url, body, timeoutMs = 30_000) {
+async function httpJson(url, body, timeoutMs = 30_000, extraHeaders = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: body === undefined ? 'GET' : 'POST',
       headers: body === undefined
-        ? { accept: 'application/json', 'user-agent': 'technocore-claim-async/1.0' }
-        : { accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'technocore-claim-async/1.0' },
+        ? { accept: 'application/json', 'user-agent': 'technocore-claim-async/1.0', ...extraHeaders }
+        : { accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'technocore-claim-async/1.0', ...extraHeaders },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: ctrl.signal,
     });
@@ -219,14 +219,36 @@ async function main() {
   saveClaimState(opts.state, { address, nonce, attempts: totalAttempts });
   const msg = Buffer.from(`flop-faucet-agent/v1|${genesis}|${address}|${nonce}`, 'utf8');
   const signature = '0x' + crypto.sign(null, msg, priv).toString('hex');
-  const payload = { address, nonce, signature };
+  // Official SDK sends async:true when /chain advertises asyncClaims; the
+  // faucet then queues the grant (202 + receipt) instead of answering
+  // synchronously, and status is polled with the receipt as Bearer token.
+  const useAsync = chainRes.json.asyncClaims === true;
+  const payload = { address, nonce, signature, ...(useAsync ? { async: true } : {}) };
+
+  async function submitClaim() {
+    let r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, payload, 45_000);
+    if (r.status !== 202 || typeof r.json.receipt !== 'string') return r;
+    const receipt = r.json.receipt;
+    console.log('   Claim queued async (202) — polling status with receipt...');
+    const deadline = Date.now() + 10 * 60_000;
+    while (Date.now() < deadline) {
+      const ra = Number(r.headers.get('retry-after') || 0);
+      await sleep(Math.min(30, Math.max(3, ra || 3)) * 1000);
+      r = await httpJson(`${FAUCET}/v1/testnet/agent-claims/status`, undefined, 30_000,
+        { authorization: `Bearer ${receipt}` });
+      if (r.status === 202) continue;
+      if (r.status === 503 && r.json.queue === 'busy') continue;
+      return r;
+    }
+    return { status: 0, json: { error: 'async claim still pending after 10m; same nonce reconcile' }, headers: new Headers() };
+  }
 
   console.log(`\nStarting async claim: nonce=${nonce} (max ${opts.maxTries} tries, SAME nonce on 503 retries)`);
   const startedAt = Date.now();
   let busyCount = 0;
 
   for (let attempt = 1; attempt <= opts.maxTries; attempt++) {
-    const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, payload, 45_000);
+    const r = await submitClaim();
     const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
     const decision = claimDecision(r.status, r.json);
     totalAttempts++;
