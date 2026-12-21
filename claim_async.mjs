@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  claimDecision, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
+  claimDecision, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
   splitList, toRawBigInt,
 } from './lib/common.mjs';
@@ -342,9 +342,8 @@ async function main() {
     }
     persist();
     const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
-    const waitSec = ra > 0 ? ra : opts.defaultWaitSec;
-    const safeSec = Math.max(opts.minWait, waitSec);
-    const waitMs = safeSec * 1000 + 500 + Math.random() * 2000;
+    // Exactly Retry-After, no added jitter/backoff (see claimWaitMs).
+    const waitMs = claimWaitMs({ retryAfterSec: ra, defaultWaitSec: opts.defaultWaitSec, minWaitSec: opts.minWait });
     console.log(`[${attempt}/${opts.maxTries}] ${r.status} ${reason} (${decision}) — waiting ${(waitMs / 1000).toFixed(1)}s` +
       (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' then retrying...');
     if (attempt < opts.maxTries) {

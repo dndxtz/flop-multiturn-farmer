@@ -268,3 +268,11 @@ test('miner ranking prefers allowance cap over cap_gflops/load', () => {
   const ranked = filterAndRankMiners(rows, { maxEscrow: 0.55 });
   assert.equal(ranked[0].miner, '5HighAllowance');
 });
+
+test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () => {
+  const { claimWaitMs } = await import('../lib/common.mjs');
+  assert.equal(claimWaitMs({ retryAfterSec: 27, defaultWaitSec: 30, minWaitSec: 15 }), 27000);
+  assert.equal(claimWaitMs({ retryAfterSec: 22, defaultWaitSec: 30, minWaitSec: 15 }), 22000);
+  assert.equal(claimWaitMs({ retryAfterSec: 0, defaultWaitSec: 30, minWaitSec: 15 }), 30000);
+  assert.equal(claimWaitMs({ retryAfterSec: 5, defaultWaitSec: 30, minWaitSec: 15 }), 15000);
+});

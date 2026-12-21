@@ -84,7 +84,7 @@ flowchart LR
 - **Verified-Turn Checkpoint Resume**: Every verified turn durably checkpoints `{turnsOk, totalGn, finalRoot, claimedMeasuredRoot, stage: allowance_close}` into the open journal before its ack. Resume of such a journal goes straight to allowance/cooperative close for the same channel (claim re-signed from the journal seed) and never calls `/session/open` again. Logs print `[channel-window]` evidence (`openedAt`, `authoredOpenedAt`, `maxDuration`, `snapshotCap`, `currentCap`, finalized block, wall-clock) at open, turns-done, and during allowance so the retirement window is proven from data.
 - **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (`≥ 3`). An unreconciled open stops the whole farm (no 30s retry into a second escrow), and a balance drop beyond `--max-loss` (default `2× escrow + 0.5 FLOP`) with no channel settled in the run also stops it. The checkpoint records `pendingOpen`/`stopReason` so resume cannot repeat the loss blind.
 
-> **Status (2026-12-21):** The journal/preflight/circuit-breaker safeguards above are implemented and covered by unit tests (`npm test` 53/53). The preflight gate has been observed live holding the farm while WSS was disconnecting (`1006`) and faucet health was not ready. The journaled `prepare()` open, chain reconciliation, and turn-resume paths are not yet proven by a completed on-chain channel; their failure mode is fail-closed (`unknown` → stop), not a second escrow.
+> **Status (2026-12-21):** The journal/preflight/circuit-breaker safeguards above are implemented and covered by unit tests (`npm test` 54/54). The preflight gate has been observed live holding the farm while WSS was disconnecting (`1006`) and faucet health was not ready. The journaled `prepare()` open, chain reconciliation, and turn-resume paths are not yet proven by a completed on-chain channel; their failure mode is fail-closed (`unknown` → stop), not a second escrow.
 
 ---
 
@@ -235,7 +235,7 @@ npm run check   # node --check on every .mjs file
 
 | Symptom / Error | Cause | Resolution |
 | :--- | :--- | :--- |
-| `503 faucet_busy` | Claim capacity full | Normal — with `queue:"busy"` the attempt was not forwarded and `claim_async.mjs` retries the **same nonce**; without it the nonce advances by 1 (it may be recorded as failed). Both honor `Retry-After` + jitter. Ambiguous 5xx/network outcomes stop as `unknown` with state preserved — reconcile, never blindly re-claim. |
+| `503 faucet_busy` | Claim capacity full | Normal — with `queue:"busy"` the attempt was not forwarded and `claim_async.mjs` retries the **same nonce**; without it the nonce advances by 1 (it may be recorded as failed). Both wait exactly `Retry-After` with no added jitter/backoff (extra wait after retry loses the queue slot; min-wait floor still applies). Ambiguous 5xx/network outcomes stop as `unknown` with state preserved — reconcile, never blindly re-claim. |
 | `403 agent_spend_missing` | No new settled spend (`≥ 0.50 FLOP`) since last faucet grant | Settle at least 1 channel via `spend_multiturn.mjs` or `farm_multiturn.mjs`, then claim again. |
 | `429` / `ip_cooldown` | Cloudflare or daily IP grant cap (`3/24h`) reached | Stop claiming and wait for the cooldown window to reset. |
 | `RequiredToplocEvidenceMissing` | Miner did not submit TOPLOC commitment within `600s` | Script skips `force-settle` to save gas; escrow is refunded automatically once `maxDuration` elapses. |
