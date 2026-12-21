@@ -727,7 +727,7 @@ async function main() {
       process.exit(2);
     }
     if (gate.skipped) console.log(`[preflight] SKIPPED via --skip-preflight despite: ${gate.failures.join('; ')}`);
-    else console.log(`[preflight] rpc=${gate.rpcVia} reader=${pf.readerOk} faucetReady=${pf.faucetReady}${resume ? ' (resume: no new escrow)' : ''} OK.${gate.warnings?.length ? ` Warnings: ${gate.warnings.join('; ')}` : ''}`);
+    else console.log(`[preflight] rpc=${gate.rpcVia} reader=${pf.readerOk} chain=${pf.chainOk} faucetReady=${pf.faucetReady}${resume ? ' (resume: no new escrow)' : ''} OK.${gate.warnings?.length ? ` Warnings: ${gate.warnings.join('; ')}` : ''}`);
   }
 
   // Cek pending channel

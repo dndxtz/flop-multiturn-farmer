@@ -72,6 +72,24 @@ test('preflight faucet is warning when balance covers escrow + fee buffer', () =
   }).ok, false);
 });
 
+test('preflight reader down is warning when chain storage proves open channels', () => {
+  const d = preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: false, chainOk: true,
+    faucetReady: false, balanceSufficient: true,
+  });
+  assert.equal(d.ok, true);
+  assert.ok(d.warnings.some((w) => /reader/i.test(w)));
+  // Both reader and chain storage down: fail-closed, no escrow blind.
+  assert.equal(preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: false, chainOk: false,
+    faucetReady: true, balanceSufficient: true,
+  }).ok, false);
+  assert.equal(preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: false, chainOk: null,
+    faucetReady: true, balanceSufficient: true,
+  }).ok, false);
+});
+
 test('channelAffordable uses escrow + observed fee buffer', () => {
   const escrow = 55n * F / 100n;
   assert.equal(channelAffordable({ balanceRaw: 18645n * F / 10000n, escrowRaw: escrow }), true);
