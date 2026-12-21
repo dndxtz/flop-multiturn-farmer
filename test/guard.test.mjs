@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   preflightDecision, extractTxHash, reconcileDecision, circuitBreakerDecision,
-  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS,
+  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate,
 } from '../lib/guard.mjs';
 import { getConfig, resolveSessionTimeoutMs } from '../lib/common.mjs';
 import { saveFarmState, loadFarmState, farmResumeGate } from '../lib/state.mjs';
@@ -77,6 +77,13 @@ test('channelAffordable uses escrow + observed fee buffer', () => {
   assert.equal(channelAffordable({ balanceRaw: 18645n * F / 10000n, escrowRaw: escrow }), true);
   assert.equal(channelAffordable({ balanceRaw: F, escrowRaw: escrow }), false);
   assert.equal(channelAffordable({ balanceRaw: null, escrowRaw: escrow }), false);
+});
+
+test('spend balance gate does not block journal resume (escrow already locked)', () => {
+  const escrow = 55n * F / 100n;
+  assert.equal(spendBalanceGate({ balanceRaw: 15n * F / 100n, escrowRaw: escrow, resume: true }).ok, true);
+  assert.equal(spendBalanceGate({ balanceRaw: 15n * F / 100n, escrowRaw: escrow, resume: false }).ok, false);
+  assert.equal(spendBalanceGate({ balanceRaw: 2n * F, escrowRaw: escrow, resume: false }).ok, true);
 });
 
 test('default channel duration leaves room for session-open stalls', () => {

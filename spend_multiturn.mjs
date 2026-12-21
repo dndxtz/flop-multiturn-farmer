@@ -20,7 +20,7 @@ import {
   atomicWriteJson, debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
   getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { channelAffordable, DEFAULT_MAX_DURATION_SECONDS, extractTxHash, preflightDecision, stageRetryDecision } from './lib/guard.mjs';
+import { channelAffordable, DEFAULT_MAX_DURATION_SECONDS, extractTxHash, preflightDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, journalDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -754,8 +754,7 @@ async function main() {
     console.log(`Fee multiplier : ${formatFlop(multRaw, 2)}x (ceiling ${opts.maxFee}x)`);
     console.log(`Start balance  : ${formatFlop(balStart)} FLOP`);
 
-    const minBalRaw = parseFlopToRaw(String(opts.escrow)) + parseFlopToRaw('0.15');
-    if (balStart < minBalRaw) {
+    if (!spendBalanceGate({ balanceRaw: balStart, escrowRaw: parseFlopToRaw(String(opts.escrow)), resume: Boolean(resume) }).ok) {
       console.error(`Balance ${formatFlop(balStart)} FLOP is insufficient for ${opts.escrow} FLOP escrow + fee buffer.`);
       process.exit(1);
     }
