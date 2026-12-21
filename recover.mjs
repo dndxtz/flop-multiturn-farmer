@@ -76,26 +76,32 @@ async function main() {
   try {
     const blockNow = (await api.query.system.number()).toNumber();
     console.log(`block now    : ${blockNow}`);
-    let refunded = 0, skipped = 0, failed = 0;
+    let refunded = 0, skipped = 0, failed = 0, failClosed = 0;
 
     for (const c of chans) {
       const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
       if (!ch) { skipped++; continue; }
       const escrowRaw = toRawBigInt(ch.escrow);
       const age = blockNow - ch.openedAt;
-      const maxDur = ch.sla?.maxDuration ?? 0;
+      const maxDur = ch.sla?.maxDuration; // missing stays undefined: fail-closed
       const isOpen = Boolean(ch.state && Object.prototype.hasOwnProperty.call(ch.state, 'open'));
       console.log(`\n${c.channelId.slice(0, 16)}…  escrow ${formatFlop(escrowRaw)} FLOP | age ${age}/${maxDur}`);
       const tx = api.tx.computeChannel.timeout(c.channelId);
       let estFee = 0n;
+      let paymentInfoOk = true;
       try {
         const info = await tx.paymentInfo(agent);
         estFee = toRawBigInt(info.partialFee.toString());
-      } catch (e) { debugLog('recover', e); }
+      } catch (e) {
+        paymentInfoOk = false;
+        console.log(`  paymentInfo failed (${String(e?.message || e).slice(0, 100)}) — fail-closed, no refund for this channel`);
+      }
 
       const decision = recoverDecision({
-        isOpen, age, maxDur, escrowRaw, feeRaw: estFee, force: FORCE, statusOnly: STATUS_ONLY,
+        isOpen, age, maxDur, escrowRaw, feeRaw: estFee, force: FORCE,
+        statusOnly: STATUS_ONLY, paymentInfoOk,
       });
+      if (decision.failClosed) failClosed++;
       if (decision.action === 'skip') {
         console.log(`  skip: ${decision.reason}` +
           (decision.reason.includes('anti-loss')
@@ -143,7 +149,11 @@ async function main() {
         failed++;
       }
     }
-    console.log(`\nsummary: refunded ${refunded} · skipped ${skipped} · failed ${failed}`);
+    console.log(`\nsummary: refunded ${refunded} · skipped ${skipped} · failed ${failed} · fail-closed ${failClosed}`);
+    if (failClosed > 0) {
+      console.error(`FAIL-CLOSED: ${failClosed} channel(s) not refunded because fee/maxDuration could not be verified. Investigate before retrying.`);
+      process.exitCode = 1;
+    }
   } finally {
     await Promise.race([api.disconnect().catch((e) => debugLog('recover', e)), sleep(3000)]);
   }

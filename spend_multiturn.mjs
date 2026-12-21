@@ -18,7 +18,7 @@ import { u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
   debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
-  getPassphrase, numArg, parseFlopToRaw, splitList, toRawBigInt,
+  getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS } from './lib/dossier.mjs';
@@ -178,7 +178,8 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     u8aEq(offer.modelHash, identity.modelHash) &&
     offer.precision === identity.precision &&
     offer.minEscrow <= maxFlop &&
-    offer.maxDuration >= rt.maxDuration
+    offer.maxDuration >= rt.maxDuration &&
+    offerSupportsTurns(offer, opts.turns)
   );
   // Prefer newest offers (highest expiry) and check usedOfferNonces on-chain (free, 0 gas)
   offers.sort((a, b) => (b.offer.expiry > a.offer.expiry ? 1 : b.offer.expiry < a.offer.expiry ? -1 : 0));
@@ -194,7 +195,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
     if (!used) { signed = cand; break; }
   }
   if (!signed) {
-    throw new Error('Miner has no matching live signed offer for this escrow/duration');
+    throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.turns} turns`);
   }
 
   const accepted = {
@@ -217,8 +218,41 @@ async function runMultiTurnChannel(api, pair, target, opts) {
   }
   assertFeeMultiplierWithin(await rt.nextFeeMultiplier?.(), maxFeeRaw, 'multi-turn open');
 
+  // C3: snapshot existing open channels before submitting, so an error
+  // during submit can be reconciled: if a new channel appeared (or the
+  // reader cannot prove none did), never try another miner / escrow.
+  const openChannelIds = async () => {
+    const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${rt.agentAddress}`);
+    if (!Array.isArray(chRes?.data)) throw new Error('unexpected reader response');
+    return new Set(chRes.data.filter((c) => c.status === 'open').map((c) => String(c.channelId)));
+  };
+  let preOpenIds = null;
+  try { preOpenIds = await openChannelIds(); } catch (e) { debugLog('spend-open-reconcile', e); }
+
   console.log('Opening 1 compute channel on-chain...');
-  const openedTx = await rt.chain.openChannelWithOffer(openParams);
+  let openedTx;
+  try {
+    openedTx = await rt.chain.openChannelWithOffer(openParams);
+  } catch (openErr) {
+    let reconciled = null; // true: new channel exists; false: proven none
+    for (let i = 0; i < 6 && reconciled === null; i++) {
+      await sleep(5000);
+      try {
+        const nowIds = await openChannelIds();
+        if (preOpenIds && [...nowIds].some((id) => !preOpenIds.has(id))) reconciled = true;
+        else if (preOpenIds && i >= 2) reconciled = false;
+      } catch (e) { debugLog('spend-open-reconcile', e); }
+    }
+    if (reconciled !== false) {
+      const err = new Error(
+        `openChannelWithOffer failed (${String(openErr?.message || openErr).slice(0, 120)}) and ` +
+        (reconciled ? 'a new open channel appeared on-chain' : 'channel state could not be proven via reader') +
+        ' — stopping to avoid a second escrow');
+      err.channelOpened = true;
+      throw err;
+    }
+    throw openErr;
+  }
   const channelId = openedTx.channelId;
   console.log(`Channel opened : ${u8aToHex(channelId)}`);
   try {
@@ -312,6 +346,20 @@ async function runMultiTurnChannel(api, pair, target, opts) {
         });
         break;
       } catch (turnErr) {
+        // C5: the turn may have verified on the session even though the
+        // ack/transport failed. Sync local state from the session first;
+        // never re-send a verified turn.
+        const verifiedNow = session.turnsVerified();
+        if (verifiedNow > turnsOk) {
+          turnsOk = verifiedNow;
+          totalGn = session.aggregateGn();
+          messages.pop();
+          console.log(`  -> Turn verified (${turnsOk}) but ack failed (${String(turnErr?.message || turnErr).slice(0, 100)}) — proceeding to settle, not re-sending.`);
+          stopAll = true;
+          break;
+        }
+        turnsOk = verifiedNow;
+        totalGn = session.aggregateGn();
         const m = String(turnErr?.message || turnErr);
         const isUnknownChan = /unknown channel|session\/open/i.test(m);
         const isAuthExpired = /401|unauthorized/i.test(m);
@@ -344,7 +392,7 @@ async function runMultiTurnChannel(api, pair, target, opts) {
       : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
 
     messages.push({ role: 'assistant', content: replyText });
-    turnsOk++;
+    turnsOk = session.turnsVerified();
     totalGn = session.aggregateGn();
     lastTurnTokens = Math.ceil(Number(receipt.gN || 0) / 30);
     const payable = forceSettlePayable(rt.basePerTurn, turnsOk, totalGn, opened.pricePerGn);

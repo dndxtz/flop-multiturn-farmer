@@ -6,8 +6,12 @@
 //     legacy TECHNOCORE_PASS env (manual use only), or hidden prompt.
 //   * Claim nonce is persisted to ~/.flop/claim-state.json before the first
 //     POST and reused on restart, so same-nonce retries survive process death.
-//   * Verifies /chain (network=testnet + genesisHash) before signing.
-//   * Retries 503 faucet_busy with the SAME nonce honoring the server Retry-After header (~30s).
+//   * Verifies /chain (network=testnet + pinned genesis) before signing.
+//   * Outcome model mirrors the official SDK: only queue:"busy" faucet_busy
+//     retries the same nonce; other faucet_busy advances nonce+1; definitive
+//     unpaid failures take a fresh nonce; ambiguous outcomes are `unknown`
+//     (state + receipt preserved, no blind re-POST).
+//   * Async receipt is persisted (0600) and polling resumes after restart.
 //   * Stops immediately on Cloudflare 429 / ip_cooldown / agent_spend_missing to avoid throttling.
 //   * Displays before/after balance and retry summary.
 
@@ -17,7 +21,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   claimDecision, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
-  numArg, shouldClearClaimState, splitList, toRawBigInt,
+  isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
+  splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { clearClaimState, loadClaimState, resolveClaimNonce, saveClaimState } from './lib/state.mjs';
 
@@ -49,6 +54,7 @@ async function httpJson(url, body, timeoutMs = 30_000, extraHeaders = {}) {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
+      redirect: 'error', // never follow redirects with claim/receipt traffic
       method: body === undefined ? 'GET' : 'POST',
       headers: body === undefined
         ? { accept: 'application/json', 'user-agent': 'technocore-claim-async/1.0', ...extraHeaders }
@@ -172,8 +178,9 @@ async function main() {
     readerGet(`/api/accounts/${address}/inference-spend`, READERS),
   ]);
 
-  if (chainRes.status !== 200 || chainRes.json.network !== 'testnet' || !chainRes.json.genesisHash) {
-    console.error(`Failed to verify testnet /chain (HTTP ${chainRes.status}, network=${chainRes.json?.network}). Aborting for safety.`);
+  if (chainRes.status !== 200 || chainRes.json.network !== 'testnet' ||
+      !isPinnedTestnetGenesis(chainRes.json.genesisHash)) {
+    console.error(`Failed to verify pinned testnet /chain (HTTP ${chainRes.status}, network=${chainRes.json?.network}, genesis=${chainRes.json?.genesisHash ?? '?'}). Aborting for safety.`);
     process.exit(1);
   }
 
@@ -210,97 +217,144 @@ async function main() {
 
   const saved = opts.fresh ? null : loadClaimState(opts.state);
   const resolved = resolveClaimNonce({ explicitNonce: opts.nonce, saved, address });
-  const nonce = resolved.nonce;
+  let nonce = resolved.nonce;
   let totalAttempts = resolved.attempts;
+  // A saved receipt belongs to the saved nonce only; resume polling it
+  // before any new POST so a queued grant is never submitted twice.
+  let receipt = (!opts.fresh && saved && saved.address === address &&
+    saved.nonce === nonce && isValidClaimReceipt(saved.receipt))
+    ? saved.receipt : null;
   if (resolved.reused) {
-    console.log(`Resuming saved claim nonce (${totalAttempts} attempts so far) from ${opts.state}`);
+    console.log(`Resuming saved claim nonce (${totalAttempts} attempts so far) from ${opts.state}` +
+      (receipt ? ' with saved async receipt (polling first, no new POST)' : ''));
   }
+  const persist = () => saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, receipt });
   // Persist before the first POST so a killed process resumes the same nonce.
-  saveClaimState(opts.state, { address, nonce, attempts: totalAttempts });
-  const msg = Buffer.from(`flop-faucet-agent/v1|${genesis}|${address}|${nonce}`, 'utf8');
-  const signature = '0x' + crypto.sign(null, msg, priv).toString('hex');
-  // Official SDK sends async:true when /chain advertises asyncClaims; the
-  // faucet then queues the grant (202 + receipt) instead of answering
-  // synchronously, and status is polled with the receipt as Bearer token.
+  persist();
+
   const useAsync = chainRes.json.asyncClaims === true;
-  const payload = { address, nonce, signature, ...(useAsync ? { async: true } : {}) };
+  const buildPayload = () => {
+    const msg = Buffer.from(`flop-faucet-agent/v1|${genesis}|${address}|${nonce}`, 'utf8');
+    const signature = '0x' + crypto.sign(null, msg, priv).toString('hex');
+    return { address, nonce, signature, ...(useAsync ? { async: true } : {}) };
+  };
+
+  async function pollReceipt() {
+    const deadline = Date.now() + 10 * 60_000;
+    let waitSec = 3;
+    while (Date.now() < deadline) {
+      await sleep(Math.min(30, Math.max(3, waitSec || 3)) * 1000);
+      const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims/status`, undefined, 30_000,
+        { authorization: `Bearer ${receipt}` });
+      if (r.status === 202) {
+        if (r.json.receipt !== undefined && r.json.receipt !== receipt) {
+          return { r: { status: 0, json: { error: 'claim status receipt mismatch' }, headers: r.headers }, hadReceipt: true };
+        }
+        waitSec = Number(r.headers.get('retry-after') || 3);
+        continue;
+      }
+      if (r.status === 503 && r.json.queue === 'busy') {
+        waitSec = Number(r.headers.get('retry-after') || 3);
+        continue;
+      }
+      return { r, hadReceipt: true };
+    }
+    return {
+      r: { status: 0, json: { error: 'async claim still pending after 10m' }, headers: new Headers() },
+      hadReceipt: true,
+    };
+  }
 
   async function submitClaim() {
-    let r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, payload, 45_000);
-    if (r.status !== 202 || typeof r.json.receipt !== 'string') return r;
-    const receipt = r.json.receipt;
-    console.log('   Claim queued async (202) — polling status with receipt...');
-    const deadline = Date.now() + 10 * 60_000;
-    while (Date.now() < deadline) {
-      const ra = Number(r.headers.get('retry-after') || 0);
-      await sleep(Math.min(30, Math.max(3, ra || 3)) * 1000);
-      r = await httpJson(`${FAUCET}/v1/testnet/agent-claims/status`, undefined, 30_000,
-        { authorization: `Bearer ${receipt}` });
-      if (r.status === 202) continue;
-      if (r.status === 503 && r.json.queue === 'busy') continue;
-      return r;
+    if (receipt) return pollReceipt();
+    const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, buildPayload(), 45_000);
+    if (r.status !== 202) return { r, hadReceipt: false };
+    if (r.json.status !== 'pending' || r.json.success !== false ||
+        !isValidClaimReceipt(r.json.receipt)) {
+      // Invalid 202: outcome ambiguous, keep state, do not POST again.
+      return {
+        r: { status: 202, json: { error: 'invalid async claim receipt' }, headers: r.headers },
+        hadReceipt: false,
+      };
     }
-    return { status: 0, json: { error: 'async claim still pending after 10m; same nonce reconcile' }, headers: new Headers() };
+    receipt = r.json.receipt;
+    persist(); // receipt durable before polling starts
+    console.log('   Claim queued async (202) — receipt saved, polling status...');
+    return pollReceipt();
   }
 
-  console.log(`\nStarting async claim: nonce=${nonce} (max ${opts.maxTries} tries, SAME nonce on 503 retries)`);
+  console.log(`\nStarting async claim: nonce=${nonce} (max ${opts.maxTries} tries)`);
   const startedAt = Date.now();
   let busyCount = 0;
 
   for (let attempt = 1; attempt <= opts.maxTries; attempt++) {
-    const r = await submitClaim();
+    const { r, hadReceipt } = await submitClaim();
     const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
-    const decision = claimDecision(r.status, r.json);
+    const decision = claimDecision(r.status, r.json, { hadReceipt });
     totalAttempts++;
-    if (shouldClearClaimState(decision)) clearClaimState(opts.state);
-    else saveClaimState(opts.state, { address, nonce, attempts: totalAttempts });
 
     if (decision === 'success') {
+      clearClaimState(opts.state);
       const elapsedMin = ((Date.now() - startedAt) / 60000).toFixed(1);
-      console.log(`\nCLAIM SUCCEEDED! +${r.json.amount ?? '?'} FLOP  tx=${r.json.txHash ?? '-'}`);
+      console.log(`\nCLAIM SUCCEEDED! +${r.json.amount} FLOP  tx=${r.json.txHash}`);
       await sleep(8000);
       const balAfter = await rpcBalanceRaw(address, READERS).catch((e) => { debugLog('claim', e); return balBefore; });
       console.log('------------------------------------------------');
       console.log(`Balance before : ${formatFlop(balBefore)} FLOP`);
-      console.log(`Balance now    : ${formatFlop(balAfter)} FLOP (est. +${r.json.amount ?? '?'} FLOP)`);
-      console.log(`Attempts       : ${busyCount}x 503 faucet_busy in ~${elapsedMin} min (total ${attempt} reqs)`);
+      console.log(`Balance now    : ${formatFlop(balAfter)} FLOP (est. +${r.json.amount} FLOP)`);
+      console.log(`Attempts       : ${busyCount}x busy in ~${elapsedMin} min (total ${attempt} reqs)`);
       console.log(`Nonce          : ${nonce}`);
       console.log('------------------------------------------------');
       return;
     }
 
+    if (decision === 'reject') {
+      clearClaimState(opts.state);
+      console.error(`REJECTED (HTTP ${r.status}): ${reason}`);
+      if (/cooldown/i.test(reason)) console.error('-> Wait 24h (or use another IP). Do not retry.');
+      else if (/spend/i.test(reason)) console.error('-> Settle at least 0.50 FLOP of inference first (node spend_multiturn.mjs), then claim again.');
+      process.exit(1);
+    }
+
+    if (decision === 'unknown') {
+      persist(); // nonce + receipt preserved for reconciliation
+      console.error(`UNKNOWN outcome (HTTP ${r.status}): ${reason}. Claim may still pay; ` +
+        `state preserved in ${opts.state}. Re-run to reconcile the same nonce` +
+        (receipt ? '/receipt' : '') + ' — do not sign a fresh claim.');
+      process.exit(1);
+    }
+
     if (decision === 'rate_limited') {
+      persist();
       const ra = Number(r.headers.get('retry-after') || 0);
-      console.error(`STOP [429 Cloudflare]: Retry-After ${ra || '?'}s. Do not retry — wait until cooldown expires.`);
+      console.error(`STOP [429]: Retry-After ${ra || '?'}s. Do not retry — wait until cooldown expires.`);
       process.exit(1);
     }
 
-    if (decision === 'busy') {
-      busyCount++;
-      const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
-      const waitSec = ra > 0 ? ra : opts.defaultWaitSec;
-      const safeSec = Math.max(opts.minWait, waitSec);
-      const waitMs = safeSec * 1000 + 500 + Math.random() * 2000;
-      console.log(`[${attempt}/${opts.maxTries}] ${r.status} ${reason} — waiting ${(waitMs / 1000).toFixed(1)}s` +
-        (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' then retrying SAME nonce...');
-      if (attempt < opts.maxTries) {
-        await sleep(waitMs);
-        continue;
-      }
-      console.error(`Reached max ${opts.maxTries} attempts. Nonce state saved in ${opts.state}; rerunning resumes it automatically.`);
-      process.exit(1);
+    // busy_queue / busy_same retry the same nonce; busy_nonce advances +1;
+    // fresh_nonce takes a fresh nonce. All persist before waiting.
+    busyCount++;
+    const oldNonce = nonce;
+    nonce = nextClaimNonce(nonce, decision);
+    if (nonce !== oldNonce) {
+      receipt = null;
+      console.log(`   ${reason}: nonce ${oldNonce} -> ${nonce} (${decision})`);
     }
-
-    if (decision === 'network') {
-      console.log(`[${attempt}/${opts.maxTries}] Network timeout (${reason}) — waiting 15s then re-checking SAME nonce...`);
-      if (attempt < opts.maxTries) { await sleep(15_000); continue; }
+    persist();
+    const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+    const waitSec = ra > 0 ? ra : opts.defaultWaitSec;
+    const safeSec = Math.max(opts.minWait, waitSec);
+    const waitMs = safeSec * 1000 + 500 + Math.random() * 2000;
+    console.log(`[${attempt}/${opts.maxTries}] ${r.status} ${reason} (${decision}) — waiting ${(waitMs / 1000).toFixed(1)}s` +
+      (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' then retrying...');
+    if (attempt < opts.maxTries) {
+      await sleep(waitMs);
+      continue;
     }
-
-    console.error(`REJECTED (HTTP ${r.status}): ${reason}`);
-    if (/cooldown/i.test(reason)) console.error('-> Wait 24h (or use another IP). Do not retry.');
-    else if (/spend/i.test(reason)) console.error('-> Settle at least 0.50 FLOP of inference first (node spend_multiturn.mjs), then claim again.');
+    console.error(`Reached max ${opts.maxTries} attempts. Claim state saved in ${opts.state}; rerunning resumes it automatically.`);
     process.exit(1);
   }
+
 }
 
 main().then(() => process.exit(0)).catch((e) => { console.error('FATAL:', e?.message || e); process.exit(1); });

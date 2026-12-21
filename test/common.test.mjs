@@ -7,7 +7,8 @@ import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, claimDecision,
   createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
-  numArg, parseFlopToRaw, readJsonSafe, recoverDecision, shouldClearClaimState,
+  isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg, offerSupportsTurns,
+  parseFlopToRaw, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -115,19 +116,68 @@ test('miner filter and ranking preserve intent', () => {
   assert.deepEqual(ranked.map((m) => m.miner), ['5HighCap', '5LowCap']);
 });
 
-test('claim decision and state clearing policy', () => {
-  assert.equal(claimDecision(200, { success: true }), 'success');
-  assert.equal(claimDecision(503, { reason: 'faucet_busy' }), 'busy');
-  assert.equal(claimDecision(502, {}), 'busy');
-  assert.equal(claimDecision(504, {}), 'busy');
+test('claim decision mirrors SDK outcome model', () => {
+  const txHash = '0x' + 'a'.repeat(64);
+  assert.equal(claimDecision(200, { success: true, amount: 5, txHash }), 'success');
+  // Incomplete "success" payloads are ambiguous, never success.
+  assert.equal(claimDecision(200, { success: true }), 'unknown');
+  assert.equal(claimDecision(200, { success: true, amount: 0, txHash }), 'unknown');
+  assert.equal(claimDecision(200, { success: true, amount: 5, txHash: '0x1234' }), 'unknown');
+  assert.equal(claimDecision(200, { txHash, amount: 5 }), 'unknown');
+  // faucet_busy: only queue:"busy" retries the same nonce.
+  assert.equal(claimDecision(503, { reason: 'faucet_busy', queue: 'busy' }), 'busy_queue');
+  assert.equal(claimDecision(503, { reason: 'faucet_busy' }), 'busy_nonce');
+  // Definitive unpaid failures need a fresh nonce.
+  assert.equal(claimDecision(502, { reason: 'transfer_failed' }), 'fresh_nonce');
+  assert.equal(claimDecision(503, { reason: 'transfer_preparation_failed' }), 'fresh_nonce');
+  assert.equal(claimDecision(409, { reason: 'nonce_reused' }), 'fresh_nonce');
+  assert.equal(claimDecision(503, { reason: 'signing_held' }), 'busy_same');
+  // Every other 5xx/408/network outcome may still pay: unknown.
+  assert.equal(claimDecision(502, {}), 'unknown');
+  assert.equal(claimDecision(503, { reason: 'something_else' }), 'unknown');
+  assert.equal(claimDecision(504, {}), 'unknown');
+  assert.equal(claimDecision(408, {}), 'unknown');
+  assert.equal(claimDecision(0, { error: 'timeout' }), 'unknown');
+  // 202 without a valid receipt is unknown; with one it is still pending.
+  assert.equal(claimDecision(202, { status: 'pending', success: false }), 'unknown');
+  assert.equal(claimDecision(202, { status: 'pending', success: false, receipt: '0x' + 'b'.repeat(32) }), 'unknown');
   assert.equal(claimDecision(429, {}), 'rate_limited');
-  assert.equal(claimDecision(0, {}), 'network');
   assert.equal(claimDecision(403, { reason: 'agent_spend_missing' }), 'reject');
+  // After a receipt, polling errors are unknown except 502 transfer_failed.
+  assert.equal(claimDecision(503, { reason: 'faucet_busy', queue: 'busy' }, { hadReceipt: true }), 'unknown');
+  assert.equal(claimDecision(500, {}, { hadReceipt: true }), 'unknown');
+  assert.equal(claimDecision(403, { reason: 'x' }, { hadReceipt: true }), 'unknown');
+  assert.equal(claimDecision(502, { reason: 'transfer_failed' }, { hadReceipt: true }), 'fresh_nonce');
+  assert.equal(claimDecision(200, { success: true, amount: 5, txHash, status: 'finalized' }, { hadReceipt: true }), 'success');
+  assert.equal(claimDecision(200, { success: true, amount: 5, txHash }, { hadReceipt: true }), 'unknown');
+  // State is cleared only on definitive success/rejection.
   assert.equal(shouldClearClaimState('success'), true);
   assert.equal(shouldClearClaimState('reject'), true);
-  assert.equal(shouldClearClaimState('busy'), false);
-  assert.equal(shouldClearClaimState('rate_limited'), false);
-  assert.equal(shouldClearClaimState('network'), false);
+  for (const d of ['busy_queue', 'busy_nonce', 'busy_same', 'fresh_nonce', 'rate_limited', 'unknown']) {
+    assert.equal(shouldClearClaimState(d), false, d);
+  }
+});
+
+test('claim nonce advancement and receipt/genesis validation', () => {
+  assert.equal(nextClaimNonce('100', 'busy_nonce', 50), '101');
+  assert.equal(nextClaimNonce('100', 'fresh_nonce', 5000), '5000');
+  assert.equal(nextClaimNonce('100', 'fresh_nonce', 50), '101');
+  assert.equal(nextClaimNonce('100', 'busy_queue', 5000), '100');
+  assert.equal(isValidClaimReceipt('0x' + 'c'.repeat(32)), true);
+  assert.equal(isValidClaimReceipt('0x' + 'c'.repeat(64)), false);
+  assert.equal(isValidClaimReceipt('nope'), false);
+  assert.equal(isPinnedTestnetGenesis(TESTNET_GENESIS_HASH), true);
+  assert.equal(isPinnedTestnetGenesis(TESTNET_GENESIS_HASH.toUpperCase().replace('0X', '0x')), true);
+  assert.equal(isPinnedTestnetGenesis('0x' + '0'.repeat(64)), false);
+  assert.equal(isPinnedTestnetGenesis(undefined), false);
+});
+
+test('offer must support the requested turn count', () => {
+  assert.equal(offerSupportsTurns({ maxTurns: 25 }, 25), true);
+  assert.equal(offerSupportsTurns({ maxTurns: 40 }, 25), true);
+  assert.equal(offerSupportsTurns({ maxTurns: 24 }, 25), false);
+  assert.equal(offerSupportsTurns({}, 25), false);
+  assert.equal(offerSupportsTurns({ maxTurns: '25' }, 25), false);
 });
 
 test('recover anti-loss decision', () => {
@@ -141,6 +191,15 @@ test('recover anti-loss decision', () => {
     recoverDecision({ ...base, feeRaw: parseFlopToRaw('0.10'), freeBalRaw: parseFlopToRaw('0.05') }).action,
     'skip',
   );
+  // Fail closed: unknown fee or missing maxDuration never refunds.
+  const noFee = recoverDecision({ ...base, feeRaw: 0n, paymentInfoOk: false });
+  assert.equal(noFee.action, 'skip');
+  assert.equal(noFee.failClosed, true);
+  assert.equal(recoverDecision({ ...base, feeRaw: 0n, paymentInfoOk: false, force: true }).action, 'skip');
+  const noDur = recoverDecision({ ...base, maxDur: 0, feeRaw: parseFlopToRaw('0.10') });
+  assert.equal(noDur.action, 'skip');
+  assert.equal(noDur.failClosed, true);
+  assert.equal(recoverDecision({ ...base, maxDur: undefined, feeRaw: 0n }).failClosed, true);
 });
 
 test('atomic state write/read roundtrip with 0600', () => {
@@ -167,6 +226,10 @@ test('claim nonce resume matching (legacy state format)', () => {
 
   saveClaimState(file, { address: '5Addr', nonce: '12345', attempts: 18 });
   assert.equal(loadClaimState(file).attempts, 18);
+  const receipt = '0x' + 'd'.repeat(32);
+  saveClaimState(file, { address: '5Addr', nonce: '12345', attempts: 19, receipt });
+  assert.equal(loadClaimState(file).receipt, receipt);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
 
 test('farm checkpoint resume matching', () => {

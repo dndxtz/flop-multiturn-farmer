@@ -61,7 +61,7 @@ flowchart LR
 | Script | Purpose |
 | :--- | :--- |
 | `init_did.mjs` | Generates an encrypted Ed25519 DID (`~/.technocore/identity.pem`) and matching Polkadot keystore (`~/.flop/keystore.json`) with `0600` permissions. |
-| `claim_async.mjs` | Claims starter (`+5 FLOP`) and refill (`max(10 FLOP, 2× spend)`) grants with automatic `503 faucet_busy` same-nonce retries honoring `Retry-After` with a exact server `Retry-After` pacing (+0.5–2.5s jitter, configurable via `--min-wait`). |
+| `claim_async.mjs` | Claims starter (`+5 FLOP`) and refill (`max(10 FLOP, 2× spend)`) grants via the async claim lane (`async: true` + receipt polling, receipt persisted for resume) with SDK-mirroring outcome handling: only `queue:"busy"` retries the same nonce, other `faucet_busy` advances nonce+1, definitive unpaid failures take a fresh nonce, and ambiguous outcomes stop with state preserved for reconciliation. |
 | `spend_multiturn.mjs` | Executes a single hardened multi-turn compute channel with high-cap miner ranking, a 6-section / 36-appendix technical dossier (38,889 chars, `lib/dossier.mjs`), and an automatic ~31.2k-token safety brake. |
 | `farm_multiturn.mjs` | End-to-end automated loop orchestrating **Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Permissionless Escrow Recovery**. |
 | `recover.mjs` | Inspects open channels (`--status`) and executes permissionless `computeChannel.timeout` refunds for any channel past `maxDuration`. |
@@ -118,7 +118,7 @@ node claim_async.mjs --tries 120
 
 Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simultaneously from the same IP to prevent Cloudflare `429` rate limits.
 
-The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** the first POST and updated after each attempt. If the process is killed during `faucet_busy` retries, rerunning `claim_async.mjs` (or the farm) automatically resumes the **same nonce**; the state file is cleared on success or definitive rejection, and kept on busy/network/`429` outcomes. Use `--state PATH` to relocate it or `--fresh` to ignore a saved nonce. `node claim_async.mjs --status --address <SS58>` is read-only and needs no passphrase.
+The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** the first POST and updated after each attempt. If the process is killed during `faucet_busy` retries, rerunning `claim_async.mjs` (or the farm) automatically resumes the saved nonce and, if present, polls the saved async receipt before any new POST; the state file is cleared only on definitive success/rejection, and kept on busy/unknown/`429` outcomes. Use `--state PATH` to relocate it or `--fresh` to ignore a saved nonce. `node claim_async.mjs --status --address <SS58>` is read-only and needs no passphrase.
 
 ### 4. Start Automated Farming
 
@@ -220,7 +220,7 @@ npm run check   # node --check on every .mjs file
 
 | Symptom / Error | Cause | Resolution |
 | :--- | :--- | :--- |
-| `503 faucet_busy` | Faucet queue is saturated | Normal — `claim_async.mjs` automatically retries using the **same nonce** and a exact server `Retry-After` + `0.5–2.5s` jitter (configurable via `--min-wait`). |
+| `503 faucet_busy` | Claim capacity full | Normal — with `queue:"busy"` the attempt was not forwarded and `claim_async.mjs` retries the **same nonce**; without it the nonce advances by 1 (it may be recorded as failed). Both honor `Retry-After` + jitter. Ambiguous 5xx/network outcomes stop as `unknown` with state preserved — reconcile, never blindly re-claim. |
 | `403 agent_spend_missing` | No new settled spend (`≥ 0.50 FLOP`) since last faucet grant | Settle at least 1 channel via `spend_multiturn.mjs` or `farm_multiturn.mjs`, then claim again. |
 | `429` / `ip_cooldown` | Cloudflare or daily IP grant cap (`3/24h`) reached | Stop claiming and wait for the cooldown window to reset. |
 | `RequiredToplocEvidenceMissing` | Miner did not submit TOPLOC commitment within `600s` | Script skips `force-settle` to save gas; escrow is refunded automatically once `maxDuration` elapses. |
