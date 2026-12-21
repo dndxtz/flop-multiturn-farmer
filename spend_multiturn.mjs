@@ -18,9 +18,9 @@ import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
   atomicWriteJson, debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
-  getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, splitList, toRawBigInt,
+  getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { extractTxHash, preflightDecision } from './lib/guard.mjs';
+import { extractTxHash, preflightDecision, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, journalDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -79,6 +79,33 @@ function banMiner(addr, minutes = 60) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Stage instrumentation + retry budget. SDK 0.17.2 hardcodes 60s aborts in
+// its direct-session runtime (info/open/turn) with no config option; on
+// this machine those fire on slow-but-alive paths. Idempotent stages log
+// start/ok/fail with timestamps and retry transient timeout/network
+// errors inside the session budget (default 300s, --session-timeout /
+// FLOP_SESSION_TIMEOUT_MS), so the next timeout shows exactly where it
+// stopped instead of a bare "operation was aborted due to timeout".
+function makeStage(budgetMs) {
+  return async function stage(name, fn, { retry = true } = {}) {
+    const start = Date.now();
+    for (let attempt = 1; ; attempt++) {
+      console.log(`[stage ${new Date().toISOString()}] ${name} attempt ${attempt} start (budget ${budgetMs}ms)`);
+      try {
+        const out = await fn();
+        console.log(`[stage ${new Date().toISOString()}] ${name} ok in ${Date.now() - start}ms (attempt ${attempt})`);
+        return out;
+      } catch (e) {
+        const elapsed = Date.now() - start;
+        const d = retry ? stageRetryDecision({ error: e, elapsedMs: elapsed, budgetMs }) : { retry: false };
+        console.log(`[stage ${new Date().toISOString()}] ${name} FAILED after ${elapsed}ms (attempt ${attempt}): ${String(e?.message || e).slice(0, 160)}${d.retry ? ' — retrying within session budget' : ''}`);
+        if (!d.retry) throw e;
+        await sleep(Math.min(10_000, 3_000 * attempt));
+      }
+    }
+  };
+}
+
 function parseArgs(argv) {
   const opts = {
     keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
@@ -91,6 +118,7 @@ function parseArgs(argv) {
     dryRun: false,
     skipPreflight: false,
     clearPending: false,
+    sessionTimeout: null,
     rpc: null, reader: null, flopmeshMiners: null, indexer: null, blacklist: null,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -105,13 +133,14 @@ function parseArgs(argv) {
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--skip-preflight') opts.skipPreflight = true;
     else if (a === '--clear-pending') opts.clearPending = true;
+    else if (a === '--session-timeout' && argv[i + 1]) opts.sessionTimeout = numArg(argv[++i], null);
     else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
     else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
     else if (a === '--flopmesh-miners' && argv[i + 1]) opts.flopmeshMiners = String(argv[++i]);
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS]');
       process.exit(0);
     }
   }
@@ -159,6 +188,7 @@ async function getFreeBalanceRaw(api, address) {
 }
 
 async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
+  const stage = makeStage(opts.sessionTimeoutMs);
   const maxFlop = parseFlopToRaw(String(opts.escrow));
   const maxFeeRaw = parseFlopToRaw(String(opts.maxFee));
 
@@ -178,8 +208,8 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   });
   let rt = await makeRt(liveApi);
 
-  const identity = await rt.resolveIdentity();
-  const structuredOnly = await rt.structuredChatOnly(identity);
+  const identity = await stage('resolve-identity', () => rt.resolveIdentity());
+  const structuredOnly = await stage('structured-chat-check', () => rt.structuredChatOnly(identity));
   const wireVersion = structuredOnly ? STRUCTURED_CHAT_TURN_VERSION : 'flop.chat-turn.v1';
   const rendered = wireVersion === STRUCTURED_CHAT_TURN_VERSION;
 
@@ -321,13 +351,14 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
 }
 
 async function continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi = api, wireVersion = 'flop.chat-turn.v1', rendered = false) {
+  const stage = makeStage(opts.sessionTimeoutMs);
   const maxFlop = parseFlopToRaw(String(opts.escrow));
   try {
 
   let opened;
   let remainingBlocks;
   for (let w = 0; w < 40; w++) {
-    const { block, channel } = await rt.snapshot(channelId);
+    const { block, channel } = await stage('channel-snapshot', () => rt.snapshot(channelId));
     if (channel && channel.state === 'Open') {
       opened = channel;
       remainingBlocks = opened.openedAt + opened.maxDuration - block;
@@ -337,7 +368,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   }
   if (!opened) throw new Error('Channel did not reach Open state at finalized head');
 
-  const info = await rt.info(channelId, key);
+  const info = await stage('session-info', () => rt.info(channelId, key));
   if (!info.isReady || !info.modelIdentity) {
     throw new Error('Miner /session/info not ready after channel open');
   }
@@ -359,7 +390,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     pricePerGn: opened.pricePerGn,
   });
 
-  await rt.open(channelId, key);
+  await stage('session-open', () => rt.open(channelId, key));
 
   const messages = [];
   let turnsOk = 0;
@@ -402,7 +433,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
     let receipt = null;
     let stopAll = false;
-    for (let retry = 1; retry <= 4; retry++) {
+    const turnStart = Date.now();
+    for (let retry = 1; retry <= 8; retry++) {
+      console.log(`[stage ${new Date().toISOString()}] turn-${t + 1} attempt ${retry} start`);
       try {
         receipt = await session.chatTurn(req, (turn) => {
           const nextPayable = forceSettlePayable(rt.basePerTurn, turnsOk + 1, totalGn + turn.gN, opened.pricePerGn);
@@ -427,12 +460,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         }
         turnsOk = verifiedNow;
         totalGn = session.aggregateGn();
+        console.log(`[stage ${new Date().toISOString()}] turn-${t + 1} attempt ${retry} FAILED after ${Date.now() - turnStart}ms: ${String(turnErr?.message || turnErr).slice(0, 160)}`);
         const m = String(turnErr?.message || turnErr);
         const isUnknownChan = /unknown channel|session\/open/i.test(m);
         const isAuthExpired = /401|unauthorized/i.test(m);
-        const isTransient = isUnknownChan || isAuthExpired || /500|502|503|429|Pre-lock|queue|AbortError|timeout|ECONNRESET|fetch failed|ETIMEDOUT|EAI_AGAIN|socket|network/i.test(m);
-        if (isTransient && retry < 4) {
-          console.log(`  [Turn #${t + 1} retry ${retry}/3] ${isUnknownChan ? 'Re-open /session/open...' : 'Miner momentarily busy'} — waiting 6s before retry...`);
+        // "turn 0 timed out after 60000ms" must count as transient: the
+        // old /timeout/ regex missed "timed out" and killed the resume.
+        const isTransient = isUnknownChan || isAuthExpired || /429|Pre-lock|queue/i.test(m) ||
+          stageRetryDecision({ error: turnErr, elapsedMs: Date.now() - turnStart, budgetMs: opts.sessionTimeoutMs }).retry;
+        if (isTransient && retry < 8 && Date.now() - turnStart < opts.sessionTimeoutMs) {
+          console.log(`  [Turn #${t + 1} retry ${retry}] ${isUnknownChan ? 'Re-open /session/open...' : 'Miner momentarily busy'} — waiting 6s before retry...`);
           await sleep(6000);
           if (isAuthExpired) { try { await rt.info(channelId, key); } catch (e) { debugLog('spend-turn', e); } }
           if (isUnknownChan) { try { await rt.open(channelId, key); } catch (e) { debugLog('spend-turn', e); } }
@@ -606,6 +643,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);
   if (opts.rpc) RPCS = splitList(opts.rpc);
   if (opts.reader) { READERS = splitList(opts.reader); READER = READERS[0].replace(/\/$/, ''); }
   if (opts.flopmeshMiners) FLOPMESH_MINERS = opts.flopmeshMiners;
@@ -683,13 +721,13 @@ async function main() {
   // Preflight gate: no new channel on broken infrastructure.
   if (!opts.dryRun) {
     const pf = await gatherPreflight({ rpcs: RPCS, readers: READERS, faucet: FAUCET, address });
-    const gate = preflightDecision({ ...pf, skip: opts.skipPreflight });
+    const gate = preflightDecision({ ...pf, skip: opts.skipPreflight, resume: Boolean(resume) });
     if (!gate.ok) {
       console.error(`STOP [preflight]: ${gate.failures.join('; ')}. Refusing to open a channel on broken infrastructure (retry later, or --skip-preflight to override explicitly).`);
       process.exit(2);
     }
     if (gate.skipped) console.log(`[preflight] SKIPPED via --skip-preflight despite: ${gate.failures.join('; ')}`);
-    else console.log('[preflight] WSS + reader + faucet health OK.');
+    else console.log(`[preflight] rpc=${gate.rpcVia} reader=${pf.readerOk} faucetReady=${pf.faucetReady}${resume ? ' (resume: no new escrow)' : ''} OK.${gate.warnings?.length ? ` Warnings: ${gate.warnings.join('; ')}` : ''}`);
   }
 
   // Cek pending channel

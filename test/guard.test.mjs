@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   preflightDecision, extractTxHash, reconcileDecision, circuitBreakerDecision,
+  stageRetryDecision,
 } from '../lib/guard.mjs';
+import { getConfig, resolveSessionTimeoutMs } from '../lib/common.mjs';
 import { saveFarmState, loadFarmState, farmResumeGate } from '../lib/state.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -29,6 +31,49 @@ test('preflight skip flag bypasses but reports skipped failures', () => {
   assert.equal(d.ok, true);
   assert.equal(d.skipped, true);
   assert.equal(d.failures.length, 3);
+});
+
+test('preflight accepts healthy HTTPS RPC when WSS is down', () => {
+  const d = preflightDecision({ wssOk: false, httpsOk: true, readerOk: true, faucetReady: true });
+  assert.equal(d.ok, true);
+  assert.equal(d.rpcVia, 'https');
+  assert.equal(preflightDecision({ wssOk: false, httpsOk: false, readerOk: true, faucetReady: true }).ok, false);
+});
+
+test('preflight resume of proven-open channel is not blocked by faucet or reader', () => {
+  const d = preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: false, faucetReady: false, resume: true,
+  });
+  assert.equal(d.ok, true);
+  assert.equal(d.warnings.length, 2);
+  // But resume still fail-closed when no RPC leg is proven healthy.
+  assert.equal(preflightDecision({
+    wssOk: false, httpsOk: false, readerOk: true, faucetReady: true, resume: true,
+  }).ok, false);
+});
+
+test('default RPC profile falls back WSS then HTTPS; env override wins', () => {
+  assert.deepEqual(getConfig({}).rpcs, [
+    'wss://testnet.flop.network', 'https://testnet.flop.network',
+  ]);
+  assert.deepEqual(getConfig({ FLOP_RPC_URLS: 'https://only.example' }).rpcs, ['https://only.example']);
+});
+
+test('session timeout budget defaults longer and is configurable/clamped', () => {
+  assert.equal(resolveSessionTimeoutMs({}), 300_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: '120000' }), 120_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: '120000' }, 450_000), 450_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: '1' }), 60_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: '99999999' }), 900_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: 'junk' }), 300_000);
+});
+
+test('stage retry only for transient timeout/network within budget', () => {
+  const timeout = new Error('The operation was aborted due to timeout');
+  assert.equal(stageRetryDecision({ error: timeout, elapsedMs: 61_000, budgetMs: 300_000 }).retry, true);
+  assert.equal(stageRetryDecision({ error: timeout, elapsedMs: 300_000, budgetMs: 300_000 }).retry, false);
+  assert.equal(stageRetryDecision({ error: new Error('invalid signature'), elapsedMs: 1_000, budgetMs: 300_000 }).retry, false);
+  assert.equal(stageRetryDecision({ error: new Error('fetch failed ECONNRESET'), elapsedMs: 1_000, budgetMs: 300_000 }).retry, true);
 });
 
 test('extractTxHash finds hash in timeout error', () => {

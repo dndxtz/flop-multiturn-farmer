@@ -76,11 +76,12 @@ flowchart LR
 - **Transient Fault Tolerance**: Automatically retries transient `500`/`502`/`503` queue spikes, re-opens dropped `/session/open` state, and reconnects WebSocket subscriptions during allowance waits.
 - **100% Cooperative Close Only**: Refreshes `x-flop-session-challenge` prior to `/session/close`, allows a full `600s` TOPLOC upload window, checks if the miner already settled from checkpoint, and **never invokes `force-settle`** (preventing `RequiredToplocEvidenceMissing` reverts and wasted gas).
 - **Anti-Loss Refund Guard (`recover.mjs`)**: Checks live `paymentInfo` gas fees before calling `computeChannel.timeout` and automatically skips any refund where `timeout fee ≥ escrow` (override with `--force`), preventing net-negative gas spend at 100× fees.
-- **Infrastructure Preflight Gate**: Before opening any new channel, WSS RPC must connect and answer a query, at least one reader must return valid compute-channels data, and faucet `/health` must report `ready`. Any leg failing (or unverifiable) means no channel is opened; the farm waits and re-checks every 60s. Refill claims may still run — only escrow is gated. `--skip-preflight` is the explicit emergency override and logs what it skipped.
+- **Infrastructure Preflight Gate**: Before opening any new channel, an RPC leg (WSS **or** HTTPS — HTTPS is the automatic fallback on hosts where WSS disconnects repeatedly, observed `1006` on 2026-12-21 while HTTPS answered balance/fee/reconciliation) must connect and answer a query, at least one reader must return valid compute-channels data, and faucet `/health` must report `ready`. Any leg failing (or unverifiable) means no channel is opened; the farm waits and re-checks every 60s. Refill claims may still run — only escrow is gated. Resuming a journal-proven open channel opens no new escrow, so faucet/reader failures are warnings there; the RPC leg still fail-closes resume. `--skip-preflight` is the explicit emergency override and logs what it skipped.
+- **Session Stage Budget**: SDK 0.17.2 hardcodes 60s aborts in its direct-session runtime (info/open/turn) with no configuration option. Idempotent session stages (resolve-identity, snapshot, session-info, session-open, turns) log timestamped start/ok/fail lines and retry transient timeout/network errors inside an overall budget (default 300s; `--session-timeout MS` or `FLOP_SESSION_TIMEOUT_MS`, clamped 60s–900s), so slow-but-alive hosts are not killed by a single 60s abort and the next timeout shows exactly which stage stopped.
 - **Write-Ahead Open Journal (core invariant)**: No second value-moving transaction while the previous outcome is unproven. Opens use the SDK's journaled mortal-era `prepare()`; before broadcast, `~/.flop/open-journal.json` (`0600`) records the SessionKey seed, txHash, accountNonce, and era. Unknown outcomes exit with code **75** and the farm stops total (no retry). The next run reconciles from chain storage / tx scan / accountNonce+era expiry: proven open resumes turns from the journal seed, provably dead (nonce unconsumed past era, or dispatch failed) clears, anything else stays stopped. `--clear-pending` is operator-only after manual verification.
 - **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (`≥ 3`). An unreconciled open stops the whole farm (no 30s retry into a second escrow), and a balance drop beyond `--max-loss` (default `2× escrow + 0.5 FLOP`) with no channel settled in the run also stops it. The checkpoint records `pendingOpen`/`stopReason` so resume cannot repeat the loss blind.
 
-> **Status (2026-12-21):** The journal/preflight/circuit-breaker safeguards above are implemented and covered by unit tests (`npm test` 37/37). The preflight gate has been observed live holding the farm while WSS was disconnecting (`1006`) and faucet health was not ready. The journaled `prepare()` open, chain reconciliation, and turn-resume paths are not yet proven by a completed on-chain channel; their failure mode is fail-closed (`unknown` → stop), not a second escrow.
+> **Status (2026-12-21):** The journal/preflight/circuit-breaker safeguards above are implemented and covered by unit tests (`npm test` 42/42). The preflight gate has been observed live holding the farm while WSS was disconnecting (`1006`) and faucet health was not ready. The journaled `prepare()` open, chain reconciliation, and turn-resume paths are not yet proven by a completed on-chain channel; their failure mode is fail-closed (`unknown` → stop), not a second escrow.
 
 ---
 
@@ -178,6 +179,7 @@ node recover.mjs
 | `--fresh` | off | Ignore any existing checkpoint and start from channel 0. |
 | `--dry-run` | off | Validate only; send no claim, channel, or transaction. |
 | `--skip-preflight` | off | Emergency override of the infrastructure preflight gate (logged). |
+| `--session-timeout MS` | `300000` | Overall retry budget for idempotent session stages (SDK hardcodes 60s aborts). |
 | `--max-loss FLOP` | `2× escrow + 0.5` | Circuit breaker: stop if balance drops more than this with no channel settled this run. |
 | `--keystore` / `--key PATH` | `~/.flop/keystore.json` / `~/.technocore/identity.pem` | Keystore and DID identity paths. |
 
@@ -192,6 +194,7 @@ node recover.mjs
 | `--miner SS58` | *(auto)* | Pin a specific miner SS58 address instead of auto-ranking. |
 | `--dry-run` | off | Validate balance/fee/pending/miner reachability; open no channel. |
 | `--skip-preflight` | off | Emergency override of the infrastructure preflight gate (logged). |
+| `--session-timeout MS` | `300000` | Overall retry budget for idempotent session stages (SDK hardcodes 60s aborts). |
 | `--clear-pending` | off | Clear a saved unreconciled-open marker after manual verification. |
 
 ---
@@ -202,7 +205,8 @@ Endpoints default to the public FLOP testnet services and can be overridden by e
 
 | Env | CLI | Default |
 | :--- | :--- | :--- |
-| `FLOP_RPC_URLS` / `FLOP_RPC_URL` | `--rpc` | `wss://testnet.flop.network` |
+| `FLOP_RPC_URLS` / `FLOP_RPC_URL` | `--rpc` | `wss://testnet.flop.network,https://testnet.flop.network` (HTTPS fallback) |
+| `FLOP_SESSION_TIMEOUT_MS` | `--session-timeout` | `300000` (session-stage retry budget, clamped 60s–900s) |
 | `FLOP_READER_URLS` / `FLOP_READER_URL` | `--reader` | `https://testnet-reader.flop.network`, `https://testnet.flopscan.io` (claim) |
 | `FLOP_FAUCET_URL` | `--faucet` (claim/farm) | `https://faucet.flop.network` |
 | `FLOP_FLOPMESH_MINERS_URL` | `--flopmesh-miners` | `https://flopmesh.com/api/miners` |

@@ -52,6 +52,7 @@ function parseArgs(argv) {
     dryRun: false,
     skipPreflight: false,
     maxLoss: null,
+    sessionTimeout: null,
     rpc: null, reader: null, faucet: null,
     flopmeshMiners: null, indexer: null, blacklist: null,
   };
@@ -71,6 +72,7 @@ function parseArgs(argv) {
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--skip-preflight') opts.skipPreflight = true;
     else if (a === '--max-loss' && argv[i + 1]) opts.maxLoss = Math.max(0, numArg(argv[++i], 0));
+    else if (a === '--session-timeout' && argv[i + 1]) opts.sessionTimeout = numArg(argv[++i], null);
     else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
     else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
     else if (a === '--faucet' && argv[i + 1]) opts.faucet = String(argv[++i]);
@@ -78,7 +80,7 @@ function parseArgs(argv) {
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 0.55] [--turns 25] [--max-fee 45] [--claim-every 2] [--state PATH] [--fresh] [--dry-run] [--skip-preflight] [--max-loss FLOP]');
+      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 0.55] [--turns 25] [--max-fee 45] [--claim-every 2] [--state PATH] [--fresh] [--dry-run] [--skip-preflight] [--max-loss FLOP] [--session-timeout MS]');
       process.exit(0);
     }
   }
@@ -98,15 +100,23 @@ async function rpcQuery(rpc, fn) {
   }
 }
 
-function rpcBalanceRaw(rpc, address) {
-  return rpcQuery(rpc, async (api) => {
+async function rpcFirstOk(rpcs, fn) {
+  for (const rpc of [].concat(rpcs)) {
+    const v = await rpcQuery(rpc, fn);
+    if (v !== null && v !== undefined) return v;
+  }
+  return null;
+}
+
+function rpcBalanceRaw(rpcs, address) {
+  return rpcFirstOk(rpcs, async (api) => {
     const ac = await api.query.system.account(address);
     return toRawBigInt(ac.data.free.toString());
   });
 }
 
-function rpcFeeMultiplierRaw(rpc) {
-  return rpcQuery(rpc, async (api) => {
+function rpcFeeMultiplierRaw(rpcs) {
+  return rpcFirstOk(rpcs, async (api) => {
     const m = await api.query.transactionPayment.nextFeeMultiplier();
     return toRawBigInt(String(m));
   });
@@ -138,7 +148,8 @@ function runNodeScript(scriptName, args, pass) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const config = getConfig();
-  const rpc = (opts.rpc ? opts.rpc.split(',')[0].trim() : config.rpc);
+  const rpcs = opts.rpc ? opts.rpc.split(',').map((x) => x.trim()).filter(Boolean) : config.rpcs;
+  const rpc = rpcs[0];
   const readers = opts.reader ? opts.reader.split(',').map((x) => x.trim()).filter(Boolean) : config.readers;
   const reader = readers[0].replace(/\/$/, '');
   const faucet = (opts.faucet || config.faucet).replace(/\/$/, '');
@@ -179,6 +190,7 @@ async function main() {
     ...(opts.rpc ? ['--rpc', opts.rpc] : []),
     ...(opts.reader ? ['--reader', opts.reader] : []),
     ...(opts.skipPreflight ? ['--skip-preflight'] : []),
+    ...(opts.sessionTimeout ? ['--session-timeout', String(opts.sessionTimeout)] : []),
     ...(opts.flopmeshMiners ? ['--flopmesh-miners', opts.flopmeshMiners] : []),
     ...(opts.indexer ? ['--indexer', opts.indexer] : []),
     ...(opts.blacklist ? ['--blacklist', opts.blacklist] : []),
@@ -219,12 +231,12 @@ async function main() {
   console.log('======================================================');
 
   if (opts.dryRun) {
-    const bal = await rpcBalanceRaw(rpc, address);
+    const bal = await rpcBalanceRaw(rpcs, address);
     if (bal === null) {
       console.error('[dry-run] RPC balance check failed.');
       process.exit(1);
     }
-    const feeRaw = await rpcFeeMultiplierRaw(rpc);
+    const feeRaw = await rpcFeeMultiplierRaw(rpcs);
     const chRes = await fetchJson(`${reader}/api/compute-channels?agent=${address}`);
     const openRows = chRes && Array.isArray(chRes.data) ? chRes.data.filter((c) => c.status === 'open') : [];
     console.log(`[dry-run] Balance ${formatFlop(bal)} FLOP · min run balance ${formatFlop(minRunBalRaw)} FLOP`);
@@ -258,7 +270,7 @@ async function main() {
   let settledThisRun = 0;
 
   while (channelsDone < opts.channels) {
-    const bal = await rpcBalanceRaw(rpc, address);
+    const bal = await rpcBalanceRaw(rpcs, address);
     if (bal === null) {
       console.log('\n[RPC] Temporary balance check failed — retrying in 20s...');
       await sleep(20_000);
@@ -277,7 +289,7 @@ async function main() {
       let postBal = null;
       for (let w = 0; w < 9; w++) {
         await sleep(10_000);
-        postBal = await rpcBalanceRaw(rpc, address);
+        postBal = await rpcBalanceRaw(rpcs, address);
         if (postBal !== null && postBal >= minRunBalRaw) break;
       }
       if (postBal === null) {
@@ -312,7 +324,7 @@ async function main() {
     }
 
     // Fee check first (free) — if gas is high, wait 60s without counting a failure.
-    const feeRaw = await rpcFeeMultiplierRaw(rpc);
+    const feeRaw = await rpcFeeMultiplierRaw(rpcs);
     if (feeRaw === null) {
       console.log('[FEE] multiplier unreadable — fail-closed, waiting 60s...');
       await sleep(60_000);
@@ -332,6 +344,7 @@ async function main() {
       const gate = preflightDecision({ ...pf, skip: opts.skipPreflight });
       if (gate.ok) {
         if (gate.skipped) console.log(`[preflight] SKIPPED via --skip-preflight despite: ${gate.failures.join('; ')}`);
+        else console.log(`[preflight] rpc=${gate.rpcVia} reader=${pf.readerOk} faucetReady=${pf.faucetReady} OK.`);
         break;
       }
       console.log(`\n[PREFLIGHT] ${gate.failures.join('; ')} — not opening a channel, re-checking in 60s...`);
@@ -377,7 +390,7 @@ async function main() {
     } else {
       consecutiveSpendFails++;
       console.log(`Spend failed (${consecutiveSpendFails}/3).`);
-      const balAfter = await rpcBalanceRaw(rpc, address);
+      const balAfter = await rpcBalanceRaw(rpcs, address);
       const cb = circuitBreakerDecision({
         unreconciledOpen: false,
         startBalanceRaw: runStartBalanceRaw ?? bal,
@@ -402,7 +415,7 @@ async function main() {
   }
 
   checkpoint(channelsDone >= opts.channels ? 'completed' : 'stopped');
-  const finalBal = (await rpcBalanceRaw(rpc, address)) ?? 0n;
+  const finalBal = (await rpcBalanceRaw(rpcs, address)) ?? 0n;
   const vou = await fetchJson(`${reader}/api/accounts/${address}/vouchers`);
   console.log('\n================ FARM SUMMARY ================');
   console.log(`SS58 Address   : ${address}`);
