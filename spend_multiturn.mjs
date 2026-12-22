@@ -698,21 +698,33 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         if (timer) clearTimeout(timer);
       }
   };
-  try {
-    settlement = checkpointClaim
-      ? await submitClose(checkpointClaim)
-      : await session.closeCooperative(submitClose);
-  } catch (coopErr) {
-    console.log(`   Cooperative close failed (${String(coopErr.message).slice(0, 90)}), checking on-chain channel state...`);
-    const snap = await (httpsRt || rt).snapshot(channelId).catch(() => null);
-    if (snap?.channel && snap.channel.state !== 'Open') {
-      console.log(`   Channel is already ${snap.channel.state} on-chain!`);
-      settlement = { txHash: '(settled-by-miner)' };
-    } else if (shouldBanMinerForCloseFailure(coopErr.message)) {
-      banMiner(target.miner, 60);
-      throw new Error('Cooperative close did not finalize within 600s — miner banned 60m, skipping force-settle (cooperative-only mode)');
-    } else {
-      throw new Error(`Cooperative close interrupted by RPC failure (${String(coopErr.message).slice(0, 90)}) — miner not banned, resume will retry close`);
+  // RPC gateway flaps (502/503, observed 2026-12-22) kill close
+  // reconciliation mid-flight; retry the same claim in-process a few
+  // times, reconciling on-chain between attempts, instead of exiting
+  // into a full supervisor resume cycle. Miner timeouts do not retry.
+  for (let closeAttempt = 1; ; closeAttempt++) {
+    try {
+      settlement = checkpointClaim
+        ? await submitClose(checkpointClaim)
+        : await session.closeCooperative(submitClose);
+      break;
+    } catch (coopErr) {
+      console.log(`   Cooperative close failed (${String(coopErr.message).slice(0, 90)}), checking on-chain channel state...`);
+      const snap = await (httpsRt || rt).snapshot(channelId).catch(() => null);
+      if (snap?.channel && snap.channel.state !== 'Open') {
+        console.log(`   Channel is already ${snap.channel.state} on-chain!`);
+        settlement = { txHash: '(settled-by-miner)' };
+        break;
+      }
+      if (shouldBanMinerForCloseFailure(coopErr.message)) {
+        banMiner(target.miner, 60);
+        throw new Error('Cooperative close did not finalize within 600s — miner banned 60m, skipping force-settle (cooperative-only mode)');
+      }
+      if (closeAttempt >= 5) {
+        throw new Error(`Cooperative close interrupted by RPC failure (${String(coopErr.message).slice(0, 90)}) — miner not banned, resume will retry close`);
+      }
+      console.log(`   RPC failure during close; retry ${closeAttempt}/5 in 15s...`);
+      await sleep(15_000);
     }
   }
 
