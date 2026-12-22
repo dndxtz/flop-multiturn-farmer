@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  claimDecision, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
+  claimDecision, claimPollDecision, claimPollWaitMs, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
   splitList, toRawBigInt,
 } from './lib/common.mjs';
@@ -240,27 +240,35 @@ async function main() {
   };
 
   async function pollReceipt() {
-    const deadline = Date.now() + 10 * 60_000;
-    let waitSec = 3;
+    // Poll the saved receipt for up to 20m in-process. Transient status
+    // failures (502/503/504/network/429/202) continue polling the SAME
+    // receipt — no new POST, no fresh nonce. Exiting on the first 502
+    // made every supervisor claim die in ~5s (2026-12-22).
+    const deadline = Date.now() + 20 * 60_000;
+    let waitMs = 0;
+    let polls = 0;
     while (Date.now() < deadline) {
-      await sleep(Math.min(30, Math.max(3, waitSec || 3)) * 1000);
+      if (waitMs > 0) await sleep(Math.min(waitMs, Math.max(0, deadline - Date.now())));
+      if (Date.now() >= deadline) break;
+      polls++;
       const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims/status`, undefined, 30_000,
         { authorization: `Bearer ${receipt}` });
-      if (r.status === 202) {
-        if (r.json.receipt !== undefined && r.json.receipt !== receipt) {
-          return { r: { status: 0, json: { error: 'claim status receipt mismatch' }, headers: r.headers }, hadReceipt: true };
-        }
-        waitSec = Number(r.headers.get('retry-after') || 3);
-        continue;
+      if (r.json.receipt !== undefined && r.json.receipt !== receipt) {
+        return { r: { status: 0, json: { error: 'claim status receipt mismatch' }, headers: r.headers }, hadReceipt: true };
       }
-      if (r.status === 503 && r.json.queue === 'busy') {
-        waitSec = Number(r.headers.get('retry-after') || 3);
+      if (claimPollDecision(r.status, r.json) === 'continue') {
+        const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+        waitMs = claimPollWaitMs({ retryAfterSec: ra, defaultWaitSec: 3 });
+        const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
+        console.log(`   [claim-poll ${polls}] HTTP ${r.status} ${reason} — receipt preserved, ` +
+          `retrying status in ${(waitMs / 1000).toFixed(1)}s` +
+          (ra > 0 ? ` (exact Retry-After ${ra}s)` : '') + ' (no new POST)');
         continue;
       }
       return { r, hadReceipt: true };
     }
     return {
-      r: { status: 0, json: { error: 'async claim still pending after 10m' }, headers: new Headers() },
+      r: { status: 0, json: { error: 'async claim still pending after 20m receipt polling' }, headers: new Headers() },
       hadReceipt: true,
     };
   }

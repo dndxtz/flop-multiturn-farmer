@@ -18,7 +18,7 @@ import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
   atomicWriteJson, candidateOrder, debugLog, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
-  getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  getPassphrase, numArg, offerSupportsTurns, recipeTargetGn, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
@@ -122,6 +122,8 @@ function parseArgs(argv) {
     clearPending: false,
     sessionTimeout: null,
     safeBlocks: 650,
+    targetGn: 0,
+    closeMarginBlocks: 650,
     maxParallel: 3,
     promptTokens: 0,
     repeatPrompt: false,
@@ -145,6 +147,8 @@ function parseArgs(argv) {
     else if (a === '--repeat-prompt') opts.repeatPrompt = true;
     else if (a === '--journal' && argv[i + 1]) opts.journal = expandHome(argv[++i]);
     else if (a === '--safe-blocks' && argv[i + 1]) opts.safeBlocks = Math.max(100, Math.min(2000, Math.floor(numArg(argv[++i], opts.safeBlocks))));
+    else if (a === '--target-gn' && argv[i + 1]) opts.targetGn = Math.max(0, Math.floor(numArg(argv[++i], opts.targetGn)));
+    else if (a === '--close-margin-blocks' && argv[i + 1]) opts.closeMarginBlocks = Math.max(0, Math.min(2000, Math.floor(numArg(argv[++i], opts.closeMarginBlocks))));
     else if (a === '--max-parallel' && argv[i + 1]) opts.maxParallel = Math.max(1, Math.min(8, Math.floor(numArg(argv[++i], opts.maxParallel))));
     else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
     else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
@@ -152,10 +156,11 @@ function parseArgs(argv) {
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
       process.exit(0);
     }
   }
+  if (!opts.targetGn) opts.targetGn = recipeTargetGn(opts);
   return opts;
 }
 
@@ -171,10 +176,12 @@ async function fetchJson(url, timeoutMs = 20_000) {
   }
 }
 
-async function discoverMiners(maxEscrow = 0.55) {
+async function discoverMiners(opts) {
   const j = await fetchJson(FLOPMESH_MINERS);
   return filterAndRankMiners(j.data || [], {
-    maxEscrow, blacklist: BLACKLIST, banned: loadBannedMiners(),
+    maxEscrow: opts.escrow, blacklist: BLACKLIST, banned: loadBannedMiners(),
+    targetGn: opts.targetGn, maxDuration: opts.maxDuration,
+    closeMarginBlocks: opts.closeMarginBlocks,
   });
 }
 
@@ -869,8 +876,8 @@ async function main() {
       const target = { miner: resume.miner, model: resume.model, endpoint: resume.endpoint };
       result = await runMultiTurnChannel(api, pair, target, opts, resume);
     }
-    const miners = result ? [] : await discoverMiners(opts.escrow);
-    if (!result && !miners.length) throw new Error('No ready miners found with >= 2 free slots');
+    const miners = result ? [] : await discoverMiners(opts);
+    if (!result && !miners.length) throw new Error(`No ready miners pass escrow/cap gate (targetGn=${opts.targetGn}, maxDuration=${opts.maxDuration}, closeMarginBlocks=${opts.closeMarginBlocks})`);
 
     const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 2400 ? 2
       : Number(m.maxDurationSeconds || 0) >= opts.maxDuration ? 1 : 0;
@@ -892,7 +899,7 @@ async function main() {
       }
       console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${target.in_progress} | free=${target.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
       if (opts.dryRun) {
-        console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | allowanceCapEst=${target.allowanceCapGnPerBlock || Math.floor(Number(target.cap_gflops || 0) / 20)} Gn/block | model=${target.model}`);
+        console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | allowanceCapEst=${target.allowanceCapGnPerBlock || Math.floor(Number(target.cap_gflops || 0) / 32)} Gn/block | model=${target.model}`);
         console.log('[dry-run] OK — no channel opened, no transaction sent.');
         return;
       }

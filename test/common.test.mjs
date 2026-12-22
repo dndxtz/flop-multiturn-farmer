@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
-  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, candidateOrder, claimDecision,
+  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs,
   createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
-  isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg, offerSupportsTurns,
+  isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   parseFlopToRaw, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
@@ -334,4 +334,55 @@ test('voucher fetch falls back across readers and retries, never silently empty'
     }),
     /voucher fetch failed.*HTTP 502/,
   );
+});
+
+
+test('claim receipt polling survives transient gateway failures', () => {
+  // Regression 2026-12-22: saved-receipt status poll returned HTTP 502
+  // and the claim exited in ~5s instead of polling the same receipt.
+  for (const status of [0, 202, 408, 429, 500, 502, 503, 504]) {
+    assert.equal(claimPollDecision(status, { error: 'http_' + status }), 'continue', String(status));
+  }
+  assert.equal(claimPollDecision(503, { reason: 'faucet_busy', queue: 'busy' }), 'continue');
+  // Definitive outcomes return immediately.
+  assert.equal(claimPollDecision(502, { reason: 'transfer_failed' }), 'return');
+  assert.equal(claimPollDecision(403, { reason: 'agent_spend_missing' }), 'return');
+  assert.equal(claimPollDecision(200, {
+    success: true, amount: 10, status: 'finalized', txHash: '0x' + 'a'.repeat(64),
+  }), 'return');
+  // Exact Retry-After, no added wait/cap; default cadence otherwise.
+  assert.equal(claimPollWaitMs({ retryAfterSec: 27 }), 27000);
+  assert.equal(claimPollWaitMs({ retryAfterSec: 90 }), 90000);
+  assert.equal(claimPollWaitMs({ retryAfterSec: 0 }), 3000);
+});
+
+test('miner allowance gate requires Gn target plus close margin', () => {
+  const targetGn = 8_671_664;
+  assert.equal(recipeTargetGn({ turns: 8, promptTokens: 30000, repeatPrompt: true }), targetGn);
+  assert.equal(recipeTargetGn({ turns: 8, promptTokens: 30000, repeatPrompt: false }), 0);
+  // Binding ratio cap_gflops/32 (167818 -> 5244), not the old /20 proxy.
+  assert.equal(allowanceCapEstimate({ cap_gflops: 167818 }), 5244);
+  // m56/m58 class: 5244 * (2400-650) = 9,177,000 >= target.
+  assert.equal(minerAllowanceGate({ cap_gflops: 167818 }, {
+    targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+  }).ok, true);
+  // m49 class opened 2026-12-22: cap 76974 -> 2405/block cannot cover
+  // 8 turns even at full duration, let alone with close margin.
+  const low = minerAllowanceGate({ cap_gflops: 76974 }, {
+    targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+  });
+  assert.equal(low.ok, false);
+  assert.equal(low.capGnPerBlock, 2405);
+  // Exactly covering target at expiry is not enough.
+  assert.equal(minerAllowanceGate({ cap_gflops: 115600 }, {
+    targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+  }).ok, false);
+  // Filter applies the gate to fallback candidates too.
+  const rows = [
+    miner({ miner: '5LowCap', cap_gflops: 76974, endpoint: 'https://low.example.com', minEscrowFlop: 1.18 }),
+    miner({ miner: '5HighCap', cap_gflops: 167818, endpoint: 'https://high.example.com', minEscrowFlop: 1.18 }),
+  ];
+  assert.deepEqual(filterAndRankMiners(rows, {
+    maxEscrow: 1.18, targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+  }).map((m) => m.miner), ['5HighCap']);
 });
