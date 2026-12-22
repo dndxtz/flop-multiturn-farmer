@@ -2,10 +2,10 @@
 
 # FLOP Multi-Turn Farmer
 
-**Standalone Node.js automation suite for high-efficiency FLOP Testnet compute channels, async faucet compounding, and permissionless escrow recovery.**
+**Node.js automation suite (plus an optional Python 3 supervisor) for high-efficiency FLOP Testnet compute channels, async faucet compounding, and permissionless escrow recovery.**
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Zero Python](https://img.shields.io/badge/Dependencies-Pure%20Node.js-blue)](package.json)
+[![Supervisor](https://img.shields.io/badge/Supervisor-Optional%20Python%203-blue)](supervisor.py)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -15,26 +15,30 @@
 
 ## Overview
 
-**FLOP Multi-Turn Farmer** is a zero-Python, cross-platform Node.js toolkit built specifically for the FLOP Testnet `G_n`-metered voucher economy:
+**FLOP Multi-Turn Farmer** is a cross-platform Node.js toolkit (with an optional Python 3 supervisor for 24/7 operation) built specifically for the FLOP Testnet `G_n`-metered voucher economy:
 
 ```text
 Agent Vouchers = min(escrow, G_n processed × fixed price)
 ```
 
-Instead of burning on-chain gas on low-compute single-turn channels, this toolkit batches **up to 25 chained (configurable to 40) long-context inference turns** inside a single `0.55 FLOP` channel on top-calibrated miners, pairing settled work with **async faucet refills** and **permissionless escrow recovery**.
+The current proven recipe repeats a **~30k-token prompt as fresh context every turn** for **8 turns** (`max_tokens 8` + `/no_think`) inside a single **`0.69 FLOP`** escrow channel, runs up to **3 channels in parallel**, keeps a **5 FLOP balance reserve** untouched, and claims an **async faucet refill immediately after each settle**. That is what `supervisor.py` drives by default.
 
-### Why Turbo `G_n` Multi-Turn?
+### Current Recipe (observed live, 2026-12-22)
 
-| Strategy (0.55 FLOP Escrow, `qwen/qwen3-14b`) | Turns | Initial Context | Est. Verified `G_n` | Est. Vouchers / Channel | Efficiency vs 1-Turn |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Single-turn baseline | 1 | ~200 tokens | ~10,000 | ~0.0002 | 1× |
-| Standard multi-turn | 15 | ~300 tokens | ~1,040,000 | ~0.021 | ~105× |
-| **Balanced Turbo (default)** | **25** | **38,889 chars, roughly 10–12k tokens depending on tokenizer (`/no_think`)** | **~9,000,000** | **~0.18** | **~900×** |
-| **High-Throughput Turbo** | **35–40** | **same dossier (`/no_think`)** | **~12,500,000–14,500,000** | **~0.25–0.29** | **~1,350×** |
+| Parameter | Value |
+| :--- | :--- |
+| Prompt | ~30k tokens, repeated as fresh context each turn (`--prompt-tokens 30000 --repeat-prompt`, `/no_think`) |
+| Turns / output | 8 turns, `max_tokens 8` |
+| Escrow | `0.69 FLOP` per channel (supervisor default; must clear the miner's live `minEscrow`) |
+| Parallel / reserve | Up to 3 workers, 5 FLOP reserve never spent on channels |
+| Verified `G_n` | 1,083,958 Gn/turn × 8 = **8,671,664 Gn/channel** (observed exactly, repeatedly) |
+| Vouchers | **0.173433 per settled 8/8-turn channel** (observed; total reached 0.917144 across 7 mints on 2026-12-22) |
+| Miner gate | `floor(cap_gflops / 32) × (maxDuration − 650) ≥ 8,671,664` before any escrow locks |
+| Claim | Async faucet refill after each settle, same-nonce re-POST reconciliation (see §3) |
 
-> All profiles pay the **exact same** on-chain open & settle transaction fees.
+> **These `G_n` and voucher figures are observed testnet results, not guarantees.** Metering, voucher, faucet, and fee rules can change; miner behavior, `minEscrow`, and calibration also affect results, and channels can still fail (see retired-cap0 below). This toolkit is not production software and has not been audited.
 >
-> **These `G_n` and voucher figures are estimates from observed testnet runs, not guarantees.** Metering, voucher, faucet, and fee rules can change; miner behavior and calibration also affect results. This toolkit is not production software and has not been audited.
+> The older chained-dossier mode (25 turns, `0.55 FLOP` escrow) is still what `spend_multiturn.mjs` / `farm_multiturn.mjs` default to without recipe flags, but it is **legacy**: at observed allowance caps its ~9M Gn needed more allowance blocks than the channel window allowed, and channels retired (409) before settle. The repeat-prompt recipe above is the recommended operation.
 
 ---
 
@@ -42,15 +46,17 @@ Instead of burning on-chain gas on low-compute single-turn channels, this toolki
 
 ```mermaid
 flowchart LR
-    A[Discover Miners] --> B[Pre-Flight Checks<br/>cap_gflops · nonce · HTTP ping]
-    B --> C[Open 0.55 FLOP Channel]
-    C --> D[Chained Turns<br/>~31.2k Token Safety Brake]
-    D --> E[Wait On-Chain Allowance<br/>cap × elapsed ≥ total_Gn]
+    A[Discover Miners] --> B[Miner Gate + Pre-Flight<br/>floor(cap/32) × (maxDuration − 650) ≥ 8,671,664 Gn]
+    B --> C[Open 0.69 FLOP Channel<br/>journaled prepare, per-worker journal]
+    C --> D[8 Repeat-Prompt Turns<br/>~30k tokens fresh context, max_tokens 8]
+    D --> E[Wait On-Chain Allowance<br/>snapshotCap × elapsed ≥ 8,671,664 Gn]
     E --> F[Refresh Auth &<br/>Cooperative Close]
     F --> G[Settle & Mint Vouchers]
-    G --> H[Async Faucet Refill<br/>Same-Nonce + Retry-After]
+    G --> H[Async Faucet Refill<br/>Same-Nonce re-POST + Exact Retry-After]
     H --> A
-    F -. Timeout / Missing TOPLOC .-> I[Zero-Gas Skip →<br/>Auto Timeout Refund]
+    C -. snapshotCap=0 + 409 + 0 turns .-> J[Retired-cap0<br/>slot freed, escrow tracked to expiry]
+    J --> A
+    F -. Timeout / Missing TOPLOC .-> I[Zero-Gas Skip →<br/>Escrow Locked Until Expiry]
     I --> A
 ```
 
@@ -62,8 +68,8 @@ flowchart LR
 | :--- | :--- |
 | `init_did.mjs` | Generates an encrypted Ed25519 DID (`~/.technocore/identity.pem`) and matching Polkadot keystore (`~/.flop/keystore.json`) with `0600` permissions. |
 | `claim_async.mjs` | Claims starter (`+5 FLOP`) and refill (`max(10 FLOP, 2× spend)`) grants via the async claim lane (`async: true` + receipt polling, receipt persisted for resume; with a saved receipt each session first sends one identical re-POST — same address+nonce+signature, idempotent per the official SDK/llms.txt contract, never pays twice — to reconcile before polling) with SDK-mirroring outcome handling: only `queue:"busy"` retries the same nonce, other `faucet_busy` advances nonce+1, definitive unpaid failures take a fresh nonce, and ambiguous outcomes stop with state preserved for reconciliation. |
-| `spend_multiturn.mjs` | Executes a single hardened multi-turn compute channel with high-cap miner ranking, a 6-section / 36-appendix technical dossier (38,889 chars, `lib/dossier.mjs`), and an automatic ~31.2k-token safety brake. |
-| `farm_multiturn.mjs` | End-to-end automated loop orchestrating **Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Permissionless Escrow Recovery**. |
+| `spend_multiturn.mjs` | Executes a single hardened multi-turn compute channel: miner cap/close-margin gate, write-ahead journal + verified-turn checkpoint, allowance wait, cooperative close. Recipe mode (`--prompt-tokens 30000 --repeat-prompt --turns 8 --max-tokens 8`) repeats the ~30k-token dossier (`lib/dossier.mjs`) as fresh context every turn; without recipe flags it falls back to the legacy chained-dossier defaults (25 turns, `0.55 FLOP`). |
+| `farm_multiturn.mjs` | Legacy end-to-end loop orchestrating **Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Permissionless Escrow Recovery** in one process. For the current recipe use `supervisor.py` (parallel workers + reserve gate) instead. |
 | `recover.mjs` | Inspects open channels (`--status`) and executes permissionless `computeChannel.timeout` refunds for any channel past `maxDuration`. |
 | `supervisor.py` | Optional 24/7 orchestration: up to 3 parallel recipe workers (escrow 0.69, 30k repeat prompt, 8 turns, `max_tokens 8`), 5 FLOP reserve gate, miner cap/close-margin gate, per-worker journals, staggered opens, claim after settle, and reserve/retry claims that re-check balance inside the claim lock so stale queued claims never fire. Configured entirely via env vars (see §4); no address or secret is baked in. |
 
@@ -71,7 +77,7 @@ flowchart LR
 
 ## Built-In Safeguards
 
-- **Allowance-Cap Miner Ranking**: Miners are ranked by settlement allowance cap (Gn/block) first — explicit allowance fields when the directory provides them, otherwise the observed `cap_gflops/20` proxy (cap_gflops 167,818 → snapshotCap 8,390 Gn/block on 2026-12-21) — then `cap_gflops ≥ 140,000` tier, longer `maxDuration`, low load, and free slots. Allowance cap, not raw compute cap, decides whether verified turns can settle inside the channel window.
+- **Allowance-Cap Miner Gate + Ranking**: The binding allowance estimate is **`floor(cap_gflops / 32)` Gn/block** (observed cap_gflops 167,818 → on-chain snapshotCap 5,244 Gn/block on 2026-12-22; the earlier `/20` proxy overestimated the cap and let channels expire). Before escrow locks, a miner must pass **`floor(cap_gflops / 32) × (maxDuration − closeMarginBlocks) ≥ targetGn`** — for the recipe, `floor(cap_gflops / 32) × (maxDuration − 650) ≥ 8,671,664`, so the full 8-turn Gn can become allowance-settleable at least 650 blocks before the window ends. The gate applies to every fallback candidate, not just the first pick; `--target-gn` / `--close-margin-blocks` configure it, and the repeat-prompt recipe derives the 8,671,664 target automatically when `--target-gn` is omitted. Surviving miners are then ranked by allowance cap, longer `maxDuration`, low load, and free slots. Allowance cap, not raw compute cap, decides whether verified turns can settle inside the channel window.
 - **Zero-Gas Pre-Flight Filtering**: Verifies on-chain `minerCalibrated()`, checks `usedOfferNonces`, and pings the miner HTTPS endpoint before locking escrow.
 - **Context-Window Safety Brake**: Dynamically estimates cumulative prompt + completion tokens and cleanly transitions to settlement before approaching `qwen/qwen3-14b`'s `32,768`-token ceiling.
 - **Transient Fault Tolerance**: Automatically retries transient `500`/`502`/`503` queue spikes and re-opens dropped `/session/open` state during turns. Allowance waits poll snapshots over **HTTPS RPC only** (WSS disconnects `1006` on this machine and killed an allowance wait mid-flight on 2026-12-21); HTTPS snapshot failures retry/reconnect without killing the process or re-running turns.
@@ -81,14 +87,14 @@ flowchart LR
 - **Session Stage Budget**: SDK 0.17.2 hardcodes 60s aborts in its direct-session runtime (info/open/turn) with no configuration option. Idempotent session stages (resolve-identity, snapshot, session-info, session-open, turns) log timestamped start/ok/fail lines and retry transient timeout/network errors inside an overall budget (default 300s; `--session-timeout MS` or `FLOP_SESSION_TIMEOUT_MS`, clamped 60s–900s), so slow-but-alive hosts are not killed by a single 60s abort and the next timeout shows exactly which stage stopped.
 - **Write-Ahead Open Journal (core invariant)**: No second value-moving transaction while the previous outcome is unproven. Opens use the SDK's journaled mortal-era `prepare()`; before broadcast, `~/.flop/open-journal.json` (`0600`) records the SessionKey seed, txHash, accountNonce, and era. Unknown outcomes exit with code **75** and the farm stops total (no retry). The next run reconciles from chain storage / tx scan / accountNonce+era expiry: proven open resumes turns from the journal seed, provably dead (nonce unconsumed past era, or dispatch failed) clears, anything else stays stopped. `--clear-pending` is operator-only after manual verification.
 - **Channel Duration**: Default `maxDuration` is 1800s (was 900s): session-open stalls observed on this machine (146s) plus the 300s session budget, turns, allowance, and cooperative close must fit inside the channel window, or the channel retires (409) before settle. Offer filtering still requires the miner's signed offer `maxDuration` to support the requested duration; override with `--max-duration`. Escrow stays locked until expiry if a channel fails, so longer duration trades slower recovery for a completable window.
-- **Allowance-Safe Turn Budget (machine profile)**: Total verified Gn is braked at `min(snapshotCap, currentCap) × 650` blocks, not a fixed 25 turns. Two channels on 2026-12-21 verified 24–25 turns (~365k Gn/turn, ~9M Gn) at caps 7,419/8,390 Gn/block, needing ~1,089–1,182 allowance blocks; both retired (409) before cooperative close. At those caps the 650-block budget is ~4.82M/5.45M Gn, about **13–14 effective turns**. The pre-turn brake projects the next turn from the observed average and stops to settle before exceeding the budget.
+- **Allowance-Safe Turn Budget**: Total verified Gn is braked at `min(snapshotCap, currentCap) × --safe-blocks`, not by turn count alone. The recipe sets `--safe-blocks 1750` so all 8 turns (8,671,664 Gn) fit at snapshotCap ~5,244 Gn/block, and the miner gate above guarantees the window can actually deliver that allowance with 650 blocks to spare. This brake exists because two legacy channels on 2026-12-21 verified 24–25 turns (~9M Gn) at caps 7,419/8,390 Gn/block, needing ~1,089–1,182 allowance blocks, and both retired (409) before cooperative close. The pre-turn brake projects the next turn from the observed average and stops to settle before exceeding the budget.
 - **Verified-Turn Checkpoint Resume**: Every verified turn durably checkpoints `{turnsOk, totalGn, finalRoot, claimedMeasuredRoot, stage: allowance_close}` into the open journal before its ack. Resume of such a journal goes straight to allowance/cooperative close for the same channel (claim re-signed from the journal seed) and never calls `/session/open` again. Logs print `[channel-window]` evidence (`openedAt`, `authoredOpenedAt`, `maxDuration`, `snapshotCap`, `currentCap`, finalized block, wall-clock) at open, turns-done, and during allowance so the retirement window is proven from data.
 - **Allowance Cap Fallback**: Later channel snapshots can report `snapshotCap=0` (observed 2026-12-22); the binding cap is the one at open, so it is persisted into the journal at open and used as the allowance fallback. Resuming after an unknown open (journal never stored it) estimates `snapshotCap = currentCap/32` (observed 167,818 → 5,244 Gn/block). Without this the allowance looks instantly satisfied and cooperative close hangs on the miner until its 600s timeout.
 - **Retired cap0 Channel**: A channel whose open snapshot reports `snapshotCap=0`, whose `/session/open` immediately returns `409 channel retirement requires reconciliation`, and which has zero verified turns and no checkpoint (observed 2026-12-22, escrow 0.69, `lockedComputeConsumed=0` on chain) can never earn a voucher; resuming it loops the same 409 and blocks the worker slot. Only that full proven pattern marks the journal `retired-cap0` (channelId, escrow, openedAt, maxDuration, expiryBlock recorded for refund tracking after expiry; evidence is kept, not deleted) and frees the slot. `snapshotCap=0` alone never retires (healthy later snapshots report it), and 409 after verified turns stays on the checkpoint allowance/close path. The supervisor treats `retired-cap0` as terminal, like `dead`/`settled`.
 - **Era-Bounded Tx Reconciliation**: The journaled open tx is scanned inside its mortal-era window `[eraBirth, eraBirth+eraPeriod]`, not only the last 90 blocks — an older open otherwise stays `unknown` forever and resume loops without progress (observed 2026-12-22).
 - **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (new escrow stops when recent open channels exceed `--max-parallel`, default 3, so the intended 3 parallel workers can open; resuming a journal-proven channel is never blocked by that count). An unreconciled open stops the whole farm (no 30s retry into a second escrow), and a balance drop beyond `--max-loss` (default `2× escrow + 0.5 FLOP`) with no channel settled in the run also stops it. The checkpoint records `pendingOpen`/`stopReason` so resume cannot repeat the loss blind.
 
-> **Status (2026-12-22):** Safeguards above are implemented and covered by unit tests (`npm test` 70/70, `npm run check` clean). Proven live on this machine: journaled `prepare()` opens, unknown-outcome reconciliation from chain, checkpoint resume to allowance/cooperative close, and settled channels (recipe below: 7 turns / 7,587,706 Gn / ~0.152 vouchers, then 8/8 turns / 8,671,664 Gn per channel in 3-parallel operation). Failure mode remains fail-closed (`unknown` → stop/resume), never a second escrow.
+> **Status (2026-12-22):** Safeguards above are implemented and covered by unit tests (`npm test` 70/70, `npm run check` clean). Proven live: journaled `prepare()` opens, unknown-outcome reconciliation from chain, checkpoint resume to allowance/cooperative close, same-nonce claim re-POST un-sticking a gateway-502 receipt claim (+10 FLOP), retired-cap0 slot freeing, and settled recipe channels at 8/8 turns / 8,671,664 Gn / 0.173433 vouchers each (voucher total 0.917144 across 7 mints, 2026-12-22 evening, escrow 0.69, 3-parallel, 5 FLOP reserve). Failure mode remains fail-closed (`unknown` → stop/resume), never a second escrow.
 
 ---
 
@@ -96,7 +102,8 @@ flowchart LR
 
 - **Node.js ≥ 22** (required by the pinned `@flop-labs/cli`) ([nodejs.org](https://nodejs.org/))
 - **Git**
-- Works natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS** (no Python required).
+- **Python 3** only for the optional `supervisor.py` 24/7 orchestration; the Node scripts themselves need no Python.
+- Works natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS**.
 
 ---
 
@@ -134,20 +141,19 @@ The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** t
 
 ### 4. Start Automated Farming
 
-**Balanced Mode (Recommended — 25 turns, estimated ~0.18 vouchers/channel):**
-```bash
-node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1
-```
+**Recommended — supervisor 24/7 (recipe, escrow 0.69, 3 parallel, reserve 5):** see the supervisor block below; it drives per-worker `spend_multiturn.mjs` with exactly these flags and claims a faucet refill after each settle.
 
-**Repeat-Prompt Recipe (observed ~0.15–0.17 vouchers/channel, 2026-12-22):** a ~30k-token prompt repeated as fresh context every turn, 8 turns, `max_tokens 8` + `/no_think`, ~1,083,958 Gn/turn (~8.54M Gn/channel target). The allowance brake is widened to `--safe-blocks 1750` so all 8 turns fit at snapshotCap ~5,244 Gn/block, and the channel window is requested at `--max-duration 2400`:
+**Single recipe channel (observed 0.173433 vouchers per 8/8-turn settle, 2026-12-22):** a ~30k-token prompt repeated as fresh context every turn, 8 turns, `max_tokens 8` + `/no_think`, 1,083,958 Gn/turn (8,671,664 Gn/channel). The allowance brake is widened to `--safe-blocks 1750` so all 8 turns fit at snapshotCap ~5,244 Gn/block, the channel window is requested at `--max-duration 2400`, and the miner gate requires `floor(cap_gflops / 32) × (2400 − 650) ≥ 8,671,664`:
 
 ```bash
-node spend_multiturn.mjs --escrow 1.18 --turns 8 --max-tokens 8 --max-fee 105 \
+node spend_multiturn.mjs --escrow 0.69 --turns 8 --max-tokens 8 --max-fee 105 \
   --safe-blocks 1750 --prompt-tokens 30000 --repeat-prompt \
-  --max-duration 2400 --max-parallel 3 --journal ~/.flop/journal-w0.json
+  --max-duration 2400 --max-parallel 3 \
+  --target-gn 8671664 --close-margin-blocks 650 \
+  --journal ~/.flop/journal-w0.json
 ```
 
-Escrow must clear the miner's live `minEscrow`: the original 0.69 FLOP recipe escrow had **no matching miner** on 2026-12-22 (lowest `minEscrow` 0.96, high-cap miners 1.18), so operations fell back to **1.18 FLOP** on high-cap miners rather than forcing an unopenable channel. Parallel operation runs up to **3 workers**, each with its own `--journal` file (per-worker write-ahead journal + checkpoint), opens staggered so account nonces never race, a **5 FLOP balance reserve** kept untouched, and a faucet refill claim immediately after each settle. That supervisor orchestration is `supervisor.py` in this repo; the flags above are the per-worker contract it drives.
+Escrow must clear the miner's live `minEscrow`. The recipe default is **0.69 FLOP** and cheap high-cap miners (`minEscrow` ~0.43–0.45) are normally available; if live `minEscrow` rises above your escrow (observed 2026-12-22 midday: lowest 0.96, high-cap miners 1.18, before cheap miners returned that evening), raise escrow to match a gate-passing miner as a temporary adjustment (e.g. `--escrow 1.18`, or `FLOP_ESCROW=1.18` for the supervisor) rather than forcing an unopenable channel — bigger escrow does not add vouchers by itself, it only locks more if the channel fails, so return to 0.69 when miners allow. Parallel operation runs up to **3 workers**, each with its own `--journal` file (per-worker write-ahead journal + checkpoint), opens staggered so account nonces never race, a **5 FLOP balance reserve** kept untouched (a new channel needs balance ≥ reserve + escrow + ~1.17 open fee), and a faucet refill claim immediately after each settle.
 
 Farm progress is checkpointed atomically to `~/.flop/farm-state.json` (`0600`) after each settled channel and successful claim. Rerunning with the same address and parameters resumes an incomplete run; a completed run (or `--fresh`) starts over. Use `--state PATH` to relocate the checkpoint.
 
@@ -174,18 +180,16 @@ FLOP_ADDRESS=5YourOwnTestnetAddress... python3 supervisor.py
 
 Individual paths can be overridden with `FLOP_FARM_LOG`, `FLOP_SUPERVISOR_LOG`, `FLOP_SEGMENT_DIR`, `FLOP_SUPERVISOR_STATE`, `FLOP_SUPERVISOR_METRICS`, and `FLOP_SUPERVISOR_LOCK`. Supervisor state/logs/segments are gitignored. Testnet only — never point this at a mainnet wallet or reuse a mainnet passphrase.
 
-**Dry run (validate keystore, balance, fee, pending channels, and miner discovery; no claim, channel, or transaction):**
+**Dry run (validate keystore, balance, fee, pending channels, and miner discovery/gate; no claim, channel, or transaction):**
 ```bash
-node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1 --dry-run
-node spend_multiturn.mjs --dry-run
+node spend_multiturn.mjs --escrow 0.69 --turns 8 --max-tokens 8 --max-fee 105 \
+  --safe-blocks 1750 --prompt-tokens 30000 --repeat-prompt \
+  --max-duration 2400 --target-gn 8671664 --close-margin-blocks 650 --dry-run
 ```
 
-**High-Throughput Turbo Mode (40 turns, `max-tokens 16`, estimated ~0.25–0.29 vouchers/channel):**
-```bash
-node farm_multiturn.mjs --channels 20 --escrow 0.55 --turns 40 --max-tokens 16 --max-fee 105 --claim-every 1
-```
+**Legacy chained-dossier mode (not recommended):** `farm_multiturn.mjs` and bare `spend_multiturn.mjs` still default to 25 turns / `0.55 FLOP` escrow. That profile's ~9M Gn repeatedly exceeded what the allowance cap could settle inside the channel window (retired 409, escrow locked to expiry), which is why the 8-turn repeat-prompt recipe replaced it. Only use it with explicit flags and a miner gate that proves the allowance fits.
 
-**Low-Fee Conservative Mode (pauses whenever fee multiplier > 45×):**
+**Low-Fee Conservative Mode (pauses whenever fee multiplier > 45×; at the observed ~100× multiplier this simply waits):**
 ```bash
 node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 45 --claim-every 2
 ```
@@ -239,7 +243,9 @@ node recover.mjs
 | `--max-parallel N` | `3` | Intended parallel workers; new escrow stops when recent open channels exceed this. Resume is never blocked by the count. |
 | `--max-duration SEC` | `1800` | Requested channel window; miner offer must support it (supervisor recipe uses `2400`). |
 | `--safe-blocks N` | `650` | Allowance brake width: total Gn target = cap × N blocks (recipe uses `1750`). |
-| `--prompt-tokens N` | `0` | With `--repeat-prompt`, target prompt size in tokens (clamped ≤ 31000). |
+| `--target-gn N` | `0` (recipe derives `8671664`) | Miner-gate Gn target: only miners with `floor(cap_gflops / 32) × (maxDuration − closeMargin) ≥ N` may open. |
+| `--close-margin-blocks N` | `650` | Blocks of channel window reserved after allowance lands, for cooperative close (miner gate). |
+| `--prompt-tokens N` | `0` | With `--repeat-prompt`, target prompt size in tokens (clamped ≤ 31000; recipe uses `30000`). |
 | `--repeat-prompt` | off | Repeat the ~30k-token dossier as fresh context every turn (`/no_think`). |
 | `--journal PATH` | `~/.flop/open-journal.json` | Per-worker journal path for parallel operation; pending marker derives from it. |
 
@@ -279,7 +285,7 @@ npm run check   # node --check on every .mjs file
 | Symptom / Error | Cause | Resolution |
 | :--- | :--- | :--- |
 | `503 faucet_busy` | Claim capacity full | Normal — with `queue:"busy"` the attempt was not forwarded and `claim_async.mjs` retries the **same nonce**; without it the nonce advances by 1 (it may be recorded as failed). Both wait exactly `Retry-After` with no added jitter/backoff (extra wait after retry loses the queue slot; min-wait floor still applies). Ambiguous 5xx/network outcomes stop as `unknown` with state preserved — reconcile, never blindly re-claim with a fresh nonce. With a saved async receipt, the next session reconciles via one identical re-POST (idempotent, same nonce) before resuming receipt polling. |
-| `403 agent_spend_missing` | No new settled spend (`≥ 0.50 FLOP`) since last faucet grant | Settle at least 1 channel via `spend_multiturn.mjs` or `farm_multiturn.mjs`, then claim again. |
+| `403 agent_spend_missing` | No new settled spend since last faucet grant (faucet `/chain` minimum refill spend observed `0.425 FLOP` on 2026-12-22) | Settle at least 1 channel via `spend_multiturn.mjs` or the supervisor, then claim again. |
 | `429` / `ip_cooldown` | Cloudflare or daily IP grant cap (`3/24h`) reached | Stop claiming and wait for the cooldown window to reset. |
 | `RequiredToplocEvidenceMissing` | Miner did not submit TOPLOC commitment within `600s` | Script skips `force-settle` to save gas; escrow is refunded automatically once `maxDuration` elapses. |
 | Stuck `open` channels | Channel waiting for `openedAt + maxDuration` | Run `node recover.mjs --status` to check remaining blocks, or let `farm_multiturn.mjs` auto-recover. |
