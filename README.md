@@ -82,9 +82,11 @@ flowchart LR
 - **Channel Duration**: Default `maxDuration` is 1800s (was 900s): session-open stalls observed on this machine (146s) plus the 300s session budget, turns, allowance, and cooperative close must fit inside the channel window, or the channel retires (409) before settle. Offer filtering still requires the miner's signed offer `maxDuration` to support the requested duration; override with `--max-duration`. Escrow stays locked until expiry if a channel fails, so longer duration trades slower recovery for a completable window.
 - **Allowance-Safe Turn Budget (machine profile)**: Total verified Gn is braked at `min(snapshotCap, currentCap) × 650` blocks, not a fixed 25 turns. Two channels on 2026-12-21 verified 24–25 turns (~365k Gn/turn, ~9M Gn) at caps 7,419/8,390 Gn/block, needing ~1,089–1,182 allowance blocks; both retired (409) before cooperative close. At those caps the 650-block budget is ~4.82M/5.45M Gn, about **13–14 effective turns**. The pre-turn brake projects the next turn from the observed average and stops to settle before exceeding the budget.
 - **Verified-Turn Checkpoint Resume**: Every verified turn durably checkpoints `{turnsOk, totalGn, finalRoot, claimedMeasuredRoot, stage: allowance_close}` into the open journal before its ack. Resume of such a journal goes straight to allowance/cooperative close for the same channel (claim re-signed from the journal seed) and never calls `/session/open` again. Logs print `[channel-window]` evidence (`openedAt`, `authoredOpenedAt`, `maxDuration`, `snapshotCap`, `currentCap`, finalized block, wall-clock) at open, turns-done, and during allowance so the retirement window is proven from data.
-- **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (`≥ 3`). An unreconciled open stops the whole farm (no 30s retry into a second escrow), and a balance drop beyond `--max-loss` (default `2× escrow + 0.5 FLOP`) with no channel settled in the run also stops it. The checkpoint records `pendingOpen`/`stopReason` so resume cannot repeat the loss blind.
+- **Allowance Cap Fallback**: Later channel snapshots can report `snapshotCap=0` (observed 2026-12-22); the binding cap is the one at open, so it is persisted into the journal at open and used as the allowance fallback. Resuming after an unknown open (journal never stored it) estimates `snapshotCap = currentCap/32` (observed 167,818 → 5,244 Gn/block). Without this the allowance looks instantly satisfied and cooperative close hangs on the miner until its 600s timeout.
+- **Era-Bounded Tx Reconciliation**: The journaled open tx is scanned inside its mortal-era window `[eraBirth, eraBirth+eraPeriod]`, not only the last 90 blocks — an older open otherwise stays `unknown` forever and resume loops without progress (observed 2026-12-22).
+- **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (new escrow stops when recent open channels exceed `--max-parallel`, default 3, so the intended 3 parallel workers can open; resuming a journal-proven channel is never blocked by that count). An unreconciled open stops the whole farm (no 30s retry into a second escrow), and a balance drop beyond `--max-loss` (default `2× escrow + 0.5 FLOP`) with no channel settled in the run also stops it. The checkpoint records `pendingOpen`/`stopReason` so resume cannot repeat the loss blind.
 
-> **Status (2026-12-21):** The journal/preflight/circuit-breaker safeguards above are implemented and covered by unit tests (`npm test` 54/54). The preflight gate has been observed live holding the farm while WSS was disconnecting (`1006`) and faucet health was not ready. The journaled `prepare()` open, chain reconciliation, and turn-resume paths are not yet proven by a completed on-chain channel; their failure mode is fail-closed (`unknown` → stop), not a second escrow.
+> **Status (2026-12-22):** Safeguards above are implemented and covered by unit tests (`npm test` 61/61, `npm run check` clean). Proven live on this machine: journaled `prepare()` opens, unknown-outcome reconciliation from chain, checkpoint resume to allowance/cooperative close, and settled channels (recipe below: 7 turns / 7,587,706 Gn / ~0.152 vouchers, then 8/8 turns / 8,671,664 Gn per channel in 3-parallel operation). Failure mode remains fail-closed (`unknown` → stop/resume), never a second escrow.
 
 ---
 
@@ -134,6 +136,16 @@ The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** t
 ```bash
 node farm_multiturn.mjs --channels 20 --escrow 0.55 --max-fee 105 --claim-every 1
 ```
+
+**Repeat-Prompt Recipe (observed ~0.15–0.17 vouchers/channel, 2026-12-22):** a ~30k-token prompt repeated as fresh context every turn, 8 turns, `max_tokens 8` + `/no_think`, ~1,083,958 Gn/turn (~8.54M Gn/channel target). The allowance brake is widened to `--safe-blocks 1750` so all 8 turns fit at snapshotCap ~5,244 Gn/block, and the channel window is requested at `--max-duration 2400`:
+
+```bash
+node spend_multiturn.mjs --escrow 1.18 --turns 8 --max-tokens 8 --max-fee 105 \
+  --safe-blocks 1750 --prompt-tokens 30000 --repeat-prompt \
+  --max-duration 2400 --max-parallel 3 --journal ~/.flop/journal-w0.json
+```
+
+Escrow must clear the miner's live `minEscrow`: the original 0.69 FLOP recipe escrow had **no matching miner** on 2026-12-22 (lowest `minEscrow` 0.96, high-cap miners 1.18), so operations fell back to **1.18 FLOP** on high-cap miners rather than forcing an unopenable channel. Parallel operation runs up to **3 workers**, each with its own `--journal` file (per-worker write-ahead journal + checkpoint), opens staggered so account nonces never race, a **5 FLOP balance reserve** kept untouched, and a faucet refill claim immediately after each settle. That supervisor orchestration lives outside this repo; the flags above are the per-worker contract it drives.
 
 Farm progress is checkpointed atomically to `~/.flop/farm-state.json` (`0600`) after each settled channel and successful claim. Rerunning with the same address and parameters resumes an incomplete run; a completed run (or `--fresh`) starts over. Use `--state PATH` to relocate the checkpoint.
 
@@ -199,6 +211,12 @@ node recover.mjs
 | `--skip-preflight` | off | Emergency override of the infrastructure preflight gate (logged). |
 | `--session-timeout MS` | `300000` | Overall retry budget for idempotent session stages (SDK hardcodes 60s aborts). |
 | `--clear-pending` | off | Clear a saved unreconciled-open marker after manual verification. |
+| `--max-parallel N` | `3` | Intended parallel workers; new escrow stops when recent open channels exceed this. Resume is never blocked by the count. |
+| `--max-duration SEC` | `1800` | Requested channel window; miner offer must support it (supervisor recipe uses `2400`). |
+| `--safe-blocks N` | `650` | Allowance brake width: total Gn target = cap × N blocks (recipe uses `1750`). |
+| `--prompt-tokens N` | `0` | With `--repeat-prompt`, target prompt size in tokens (clamped ≤ 31000). |
+| `--repeat-prompt` | off | Repeat the ~30k-token dossier as fresh context every turn (`/no_think`). |
+| `--journal PATH` | `~/.flop/open-journal.json` | Per-worker journal path for parallel operation; pending marker derives from it. |
 
 ---
 
@@ -248,7 +266,7 @@ npm run check   # node --check on every .mjs file
 - **Passphrase Handling**: The passphrase is entered once via a masked/hidden prompt — or supplied as one stdin line with `FLOP_PASSPHRASE_STDIN=1` (e.g. `FLOP_PASSPHRASE_STDIN=1 node farm_multiturn.mjs ... < ~/.flop/passphrase`) — and kept in memory by the farm. Child scripts receive it over a **stdin pipe** with `FLOP_PASSPHRASE_STDIN=1`; it is never placed in child argv or child environment. Legacy `FLOP_KPASS` / `TECHNOCORE_PASS` environment variables are still accepted when you run a script manually, but the farm never sets them. The scripts themselves never write the passphrase to disk; if you keep a passphrase file, protect it with `0600` and never commit it.
 - **No Shell Injection Surface**: Child processes invoke `process.execPath` directly without `shell: true`.
 - **Isolated Key Storage**: Private keys are stored outside the repository (`~/.technocore/identity.pem` and `~/.flop/keystore.json`) with `0600` permissions.
-- **State Files**: `~/.flop/claim-state.json`, `~/.flop/farm-state.json`, and `~/.flop/open-journal.json` (includes the channel SessionKey seed, `0600`) contain only address, nonce/progress, parameters, and pending-open tx context (no secrets) and are written atomically with `0600` permissions.
+- **State Files**: `~/.flop/claim-state.json` and `~/.flop/farm-state.json` contain address, nonce/progress, and parameters. The open journal (`~/.flop/open-journal.json`, or per-worker `--journal` paths such as `~/.flop/journal-w0.json`) additionally contains the channel **SessionKey seed — treat it as a secret**: never commit, share, or copy it into chat/logs. All state files are written atomically with `0600` permissions, and `.gitignore` covers claim/farm state, journals (`open-journal.json`, `journal-*.json`), and pending markers.
 - **Encrypted Transport**: Default RPC, mailbox, and reader connections use `wss://` and `https://`. If you override endpoints, keep them encrypted and trusted.
 - **Testnet Disclaimer**: FLOP Testnet tokens have no monetary value. Always use dedicated testnet credentials.
 

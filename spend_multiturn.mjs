@@ -20,11 +20,11 @@ import {
   atomicWriteJson, debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
   getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, journalDecision, resumeCheckpointDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
-import { PROMPTS } from './lib/dossier.mjs';
+import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
 // loaded through the pinned-version adapter in lib/sdk.mjs.
@@ -50,8 +50,8 @@ let INDEXER_URL = config.indexer;
 let READER = config.reader;
 let READERS = config.readers;
 let FAUCET = config.faucet;
-const PENDING_OPEN_PATH = path.join(os.homedir(), '.flop', 'pending-open.json');
-const JOURNAL_PATH = path.join(os.homedir(), '.flop', 'open-journal.json');
+let PENDING_OPEN_PATH = path.join(os.homedir(), '.flop', 'pending-open.json');
+let JOURNAL_PATH = path.join(os.homedir(), '.flop', 'open-journal.json');
 let BLACKLIST = config.blacklist;
 const BAN_CACHE_PATH = path.join(os.homedir(), '.flop', 'miner-bans.json');
 
@@ -106,6 +106,8 @@ function makeStage(budgetMs) {
   };
 }
 
+function positiveCap(v) { try { const n = BigInt(String(v).split('.')[0]); return n > 0n ? n : 0n; } catch { return 0n; } }
+
 function parseArgs(argv) {
   const opts = {
     keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
@@ -119,6 +121,11 @@ function parseArgs(argv) {
     skipPreflight: false,
     clearPending: false,
     sessionTimeout: null,
+    safeBlocks: 650,
+    maxParallel: 3,
+    promptTokens: 0,
+    repeatPrompt: false,
+    journal: null,
     rpc: null, reader: null, flopmeshMiners: null, indexer: null, blacklist: null,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -134,13 +141,18 @@ function parseArgs(argv) {
     else if (a === '--skip-preflight') opts.skipPreflight = true;
     else if (a === '--clear-pending') opts.clearPending = true;
     else if (a === '--session-timeout' && argv[i + 1]) opts.sessionTimeout = numArg(argv[++i], null);
+    else if (a === '--prompt-tokens' && argv[i + 1]) opts.promptTokens = Math.max(0, Math.min(31000, Math.floor(numArg(argv[++i], 0))));
+    else if (a === '--repeat-prompt') opts.repeatPrompt = true;
+    else if (a === '--journal' && argv[i + 1]) opts.journal = expandHome(argv[++i]);
+    else if (a === '--safe-blocks' && argv[i + 1]) opts.safeBlocks = Math.max(100, Math.min(2000, Math.floor(numArg(argv[++i], opts.safeBlocks))));
+    else if (a === '--max-parallel' && argv[i + 1]) opts.maxParallel = Math.max(1, Math.min(8, Math.floor(numArg(argv[++i], opts.maxParallel))));
     else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
     else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
     else if (a === '--flopmesh-miners' && argv[i + 1]) opts.flopmeshMiners = String(argv[++i]);
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
       process.exit(0);
     }
   }
@@ -370,9 +382,13 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   }
   if (!opened) throw new Error('Channel did not reach Open state at finalized head');
   console.log(formatChannelWindow({ phase: resumeCheckpoint ? 'resume-open' : 'open', block: openedBlock, channel: opened }));
+  if (positiveCap(opened.snapshotCap) > 0n) {
+    const j = readJsonSafe(JOURNAL_PATH) || {};
+    if (!j.snapshotCap) atomicWriteJson(JOURNAL_PATH, { ...j, snapshotCap: String(opened.snapshotCap) });
+  }
   const allowanceCap = effectiveAllowanceCap(opened);
   if (allowanceCap > 0n) {
-    console.log(`[allowance-budget] cap=${allowanceCap} Gn/block x 650 safe blocks = ${allowanceCap * 650n} Gn target (turns brake here, not cap x 1200)`);
+    console.log(`[allowance-budget] cap=${allowanceCap} Gn/block x ${opts.safeBlocks} safe blocks = ${allowanceCap * BigInt(opts.safeBlocks)} Gn target (turns brake here)`);
   }
 
   let turnsOk = 0;
@@ -422,24 +438,27 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
   const messages = [];
   let lastTurnTokens = 0;
+  const repeatPromptText = opts.repeatPrompt ? buildRepeatPrompt(opts.promptTokens || 30000) : null;
+  if (repeatPromptText) console.log(`[repeat-prompt] ${repeatPromptText.length} chars (~${Math.round(repeatPromptText.length / 3.3)} tokens) fresh context every turn, max_tokens=${opts.maxTokens}`);
 
   for (let t = 0; t < opts.turns; t++) {
-    const userPrompt = PROMPTS[t % PROMPTS.length];
+    const userPrompt = repeatPromptText || PROMPTS[t % PROMPTS.length];
+    if (repeatPromptText) messages.length = 0; // fresh ~30k context per turn, no accumulation
     messages.push({ role: 'user', content: userPrompt });
 
     // Pre-turn allowance brake (machine profile): total Gn must fit
     // cap x 650 safe blocks, or allowance outlives the channel window
     // (24-25 turns at cap 7,419-8,390 retired before settle).
-    const brake = preTurnCapDecision({ turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap });
+    const brake = preTurnCapDecision({ turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap, safeBlocks: BigInt(opts.safeBlocks) });
     if (brake.stop) {
       messages.pop();
-      console.log(`  -> Pre-turn cap target reached (next ~${brake.avgGnPerTurn} G_n would exceed ${brake.capGnPerBlock}/blk x 650 blk = ${brake.targetGn}) — proceeding to settle!`);
+      console.log(`  -> Pre-turn cap target reached (next ~${brake.avgGnPerTurn} G_n would exceed ${brake.capGnPerBlock}/blk x ${opts.safeBlocks} blk = ${brake.targetGn}) — proceeding to settle!`);
       break;
     }
 
     // Exact context-window safety brake: track metered tokens (receipt.gN / 30) safely below 32,768
     const estPromptTokens = Math.ceil(messages.reduce((acc, m) => acc + String(m.content || '').length, 0) / 4.0);
-    const nextProjTokens = Math.max(estPromptTokens, lastTurnTokens) + opts.maxTokens + 300;
+    const nextProjTokens = (repeatPromptText ? estPromptTokens : Math.max(estPromptTokens, lastTurnTokens)) + opts.maxTokens + 300;
     if (turnsOk >= 1 && nextProjTokens >= 31_200) {
       messages.pop();
       console.log(`  -> Exact context safety brake (~${Math.max(estPromptTokens, lastTurnTokens)} prompt + ${opts.maxTokens} output approaching 32.7k limit) — proceeding to settle!`);
@@ -545,13 +564,13 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
       break;
     }
-    const postBrake = preTurnCapDecision({ turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap });
+    const postBrake = preTurnCapDecision({ turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap, safeBlocks: BigInt(opts.safeBlocks) });
     if (postBrake.capGnPerBlock > 0n && totalGn >= postBrake.targetGn) {
-      console.log(`  -> total_Gn (${totalGn}) reached allowance-safe cap target (${postBrake.capGnPerBlock}/block x 650 blocks) — proceeding to settle!`);
+      console.log(`  -> total_Gn (${totalGn}) reached allowance-safe cap target (${postBrake.capGnPerBlock}/block x ${opts.safeBlocks} blocks) — proceeding to settle!`);
       break;
     }
     if (turnsOk === 1 && allowanceCap > 0n) {
-      console.log(`[allowance-budget] effective turn target ~${effectiveTurnTarget({ requestedTurns: opts.turns, capGnPerBlock: allowanceCap, avgGnPerTurn: totalGn })} of ${opts.turns} requested at cap=${allowanceCap}`);
+      console.log(`[allowance-budget] effective turn target ~${effectiveTurnTarget({ requestedTurns: opts.turns, capGnPerBlock: allowanceCap, avgGnPerTurn: totalGn, safeBlocks: BigInt(opts.safeBlocks) })} of ${opts.turns} requested at cap=${allowanceCap}`);
     }
     await sleep(1500);
   }
@@ -619,7 +638,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
     const { block, channel } = snap;
     if (block !== undefined && block !== null) lastKnownBlock = block;
-    const decision = allowanceDecision({ block, channel, totalGn });
+    const journalCap = (readJsonSafe(JOURNAL_PATH) || {}).snapshotCap;
+    const decision = allowanceDecision({ block, channel, totalGn, fallbackSnapshotCap: positiveCap(opened.snapshotCap) > 0n ? opened.snapshotCap : journalCap });
     if (decision.status === 'closed') throw new Error('Channel is no longer Open before settlement');
     if (decision.status === 'impossible') {
       throw new Error(`Miner calibration allowance (cap=${decision.capGnPerBlock} * maxDur=${channel.maxDuration}) cannot cover total_Gn=${totalGn}`);
@@ -696,6 +716,10 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);
+  if (opts.journal) {
+    JOURNAL_PATH = opts.journal;
+    PENDING_OPEN_PATH = opts.journal.replace(/\.json$/, '.pending.json');
+  }
   if (opts.rpc) RPCS = splitList(opts.rpc);
   if (opts.reader) { READERS = splitList(opts.reader); READER = READERS[0].replace(/\/$/, ''); }
   if (opts.flopmeshMiners) FLOPMESH_MINERS = opts.flopmeshMiners;
@@ -790,8 +814,9 @@ async function main() {
     const twoHoursAgo = Date.now() - 2 * 3600 * 1000;
     const recentPend = openRows.filter((c) => !c.updatedAt || Number(c.updatedAt) >= twoHoursAgo).length;
     const pend = openRows.length;
-    if (recentPend >= 3) {
-      console.error(`STOP: ${recentPend} active (<2h) open pending channels detected (>= 3). Recover them first with recover.mjs.`);
+    const pendDecision = pendingChannelDecision({ recentOpen: recentPend, maxParallel: opts.maxParallel, resume: Boolean(resume) });
+    if (!pendDecision.ok) {
+      console.error(`STOP: ${pendDecision.reason}. Recover them first with recover.mjs.`);
       process.exit(1);
     }
     if (pend > 0) {
@@ -824,7 +849,10 @@ async function main() {
     const miners = result ? [] : await discoverMiners(opts.escrow);
     if (!result && !miners.length) throw new Error('No ready miners found with >= 2 free slots');
 
-    const candidates = result ? [] : (opts.miner ? miners.filter((x) => x.miner === opts.miner) : miners.slice(0, 5));
+    const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 2400 ? 2
+      : Number(m.maxDurationSeconds || 0) >= opts.maxDuration ? 1 : 0;
+    const ranked = [...miners].sort((a, b) => durTier(b) - durTier(a));
+    const candidates = result ? [] : (opts.miner ? miners.filter((x) => x.miner === opts.miner) : ranked.slice(0, 12));
   for (const target of candidates) {
       // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
       try {

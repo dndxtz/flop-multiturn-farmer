@@ -282,3 +282,10 @@ test('finalized saved claim nonce is not reused', () => {
   assert.equal(r.nonce, '999');
   assert.equal(r.reused, false);
 });
+
+import { buildRepeatPrompt } from '../lib/dossier.mjs';
+test('repeat prompt targets ~30k tokens with /no_think', () => {
+  const p = buildRepeatPrompt(30000);
+  assert.ok(p.length > 95_000 && p.length < 105_000, `chars=${p.length}`);
+  assert.ok(p.includes('/no_think'));
+});

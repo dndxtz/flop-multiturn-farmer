@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   preflightDecision, extractTxHash, reconcileDecision, circuitBreakerDecision,
-  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate,
+  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate, pendingChannelDecision,
 } from '../lib/guard.mjs';
 import { getConfig, resolveSessionTimeoutMs } from '../lib/common.mjs';
+import { txScanRange } from '../lib/reconcile.mjs';
 import { saveFarmState, loadFarmState, farmResumeGate } from '../lib/state.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -279,4 +280,62 @@ test('channel window log carries retirement evidence fields', () => {
   assert.match(line, /snapshotCap=8390/);
   assert.match(line, /currentCap=9000/);
   assert.match(line, /2026-12-21T12:07:11/);
+});
+
+test('custom safeBlocks scales the brake target (voucher experiment knob)', () => {
+  // snapshotCap 5244 observed 2026-12-22: 650 -> ~9 turns, 1000 -> ~14 turns.
+  assert.equal(allowanceCapTargetGn(5244n, 1000n), 5_244_000n);
+  const go = preTurnCapDecision({ turnsOk: 9, totalGn: 3_228_989n, snapshotCap: 5244n, currentCap: 167818n, safeBlocks: 1000n });
+  assert.equal(go.stop, false);
+  assert.equal(go.targetGn, 5_244_000n);
+  const stop = preTurnCapDecision({ turnsOk: 14, totalGn: 5_100_000n, snapshotCap: 5244n, currentCap: 167818n, safeBlocks: 1000n });
+  assert.equal(stop.stop, true);
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 5244n, avgGnPerTurn: 358_776n, safeBlocks: 1000n }), 14);
+});
+
+test('allowance fallback snapshotCap binds when later snapshot reports 0', () => {
+  const channel = { state: 'Open', openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2400n, snapshotCap: 0n, currentCap: 167818n };
+  // 8.54M Gn at cap 5244 needs 1629 blocks; at elapsed 600 still waiting.
+  const wait = allowanceDecision({ block: 1600n, channel, totalGn: 8_540_000n, fallbackSnapshotCap: 5244n });
+  assert.equal(wait.status, 'waiting');
+  assert.equal(wait.capGnPerBlock, 5244n);
+  const done = allowanceDecision({ block: 2630n, channel, totalGn: 8_540_000n, fallbackSnapshotCap: 5244n });
+  assert.equal(done.status, 'satisfied');
+  const expired = allowanceDecision({ block: 3401n, channel, totalGn: 8_540_000n, fallbackSnapshotCap: 5244n });
+  assert.equal(expired.status, 'impossible');
+});
+
+test('pending channel guard allows intended 3 parallel, never blocks resume', () => {
+  // Opening the 3rd parallel channel: 2 workers already open (+1 older
+  // channel awaiting expiry may still read as open) must not stop it.
+  assert.equal(pendingChannelDecision({ recentOpen: 3, maxParallel: 3 }).ok, true);
+  // Beyond intended parallelism (reader lag / runaway) stops new escrow.
+  assert.equal(pendingChannelDecision({ recentOpen: 4, maxParallel: 3 }).ok, false);
+  // Resume of a journal-proven channel is never blocked by the count:
+  // its own channel is one of the open rows.
+  assert.equal(pendingChannelDecision({ recentOpen: 4, maxParallel: 3, resume: true }).ok, true);
+});
+
+test('tx scan range follows journal era, not only last 90 blocks', () => {
+  // Open tx prepared at eraBirth 1798532, head already 1798900: a
+  // last-90-blocks scan can never find it and resume loops unknown.
+  const r = txScanRange({ headNum: 1798900, eraBirth: 1798532, eraPeriod: 64 });
+  assert.ok(r.from <= 1798532 && r.to >= 1798532 + 64, JSON.stringify(r));
+  assert.ok(r.to - r.from <= 160, 'scan stays bounded');
+  const recent = txScanRange({ headNum: 1000 });
+  assert.deepEqual(recent, { from: 911, to: 1000 });
+});
+
+test('allowance decision estimates snapshotCap=currentCap/32 when snapshot is 0 and no journal fallback', () => {
+  // Resume after unknown open: journal never stored snapshotCap and
+  // later snapshots report 0 (observed 2026-12-22, m58/m60). Binding
+  // cap observed = cap_gflops/32 (167818 -> 5244). Without estimate,
+  // cap=currentCap makes allowance instantly satisfied and the
+  // cooperative close hangs on the miner.
+  const channel = { state: 'Open', openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2400n, snapshotCap: 0n, currentCap: 167818n };
+  const wait = allowanceDecision({ block: 1600n, channel, totalGn: 8_671_664n });
+  assert.equal(wait.capGnPerBlock, 5244n);
+  assert.equal(wait.status, 'waiting');
+  const done = allowanceDecision({ block: 2700n, channel, totalGn: 8_671_664n });
+  assert.equal(done.status, 'satisfied');
 });
