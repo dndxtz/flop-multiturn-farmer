@@ -11,6 +11,25 @@
 
 </div>
 
+> [!WARNING]
+> **Testnet only.** FLOP Testnet tokens have no monetary value. Use a dedicated testnet identity and passphrase — never reuse a mainnet seed phrase, password, or wallet. This toolkit is not production software and has not been formally audited.
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Components](#components)
+- [Safety and Reliability](#safety-and-reliability)
+- [Requirements](#requirements)
+- [Quick Start](#quick-start)
+- [CLI Reference](#cli-reference)
+- [Configuration](#configuration)
+- [Dependencies and SDK Limitation](#dependencies-and-sdk-limitation)
+- [Tests](#tests)
+- [Troubleshooting](#troubleshooting)
+- [Security Model](#security-model)
+- [License](#license)
+
 ---
 
 ## Overview
@@ -22,6 +41,15 @@ Agent Vouchers = min(escrow, G_n processed × fixed price)
 ```
 
 The current proven recipe repeats a **~30k-token prompt as fresh context every turn** for **8 turns** (`max_tokens 8` + `/no_think`) inside a single **`0.69 FLOP`** escrow channel, runs up to **3 channels in parallel**, keeps a **5 FLOP balance reserve** untouched, and claims an **async faucet refill immediately after each settle**. That is what `supervisor.py` drives by default.
+
+### Highlights
+
+- **Proven recipe operation** — 8 repeat-prompt turns per channel, up to 3 workers in parallel, 5 FLOP reserve, faucet refill after each settle.
+- **Fail-closed by design** — a write-ahead journal records every channel open before broadcast; an unproven outcome stops the farm instead of risking a second escrow.
+- **Miner allowance gate** — escrow only locks on miners whose allowance cap can settle the full recipe Gn inside the channel window, with close margin to spare.
+- **Self-reconciling faucet claims** — persisted nonce/receipt, exact `Retry-After` waits, and idempotent same-nonce re-POST reconciliation when receipt polling hits gateway errors.
+- **Checkpoint resume** — verified turns are journaled before acknowledgement, so a crashed or restarted process resumes allowance/close for the same channel instead of starting over.
+- **No secrets in the repo** — address and paths are configuration; passphrase, keystore, journals, and claim state stay local with `0600` permissions.
 
 ### Current Recipe (observed live, 2026-12-22)
 
@@ -46,23 +74,23 @@ The current proven recipe repeats a **~30k-token prompt as fresh context every t
 
 ```mermaid
 flowchart LR
-    A[Discover Miners] --> B[Miner Gate + Pre-Flight<br/>floor(cap/32) × (maxDuration − 650) ≥ 8,671,664 Gn]
-    B --> C[Open 0.69 FLOP Channel<br/>journaled prepare, per-worker journal]
-    C --> D[8 Repeat-Prompt Turns<br/>~30k tokens fresh context, max_tokens 8]
-    D --> E[Wait On-Chain Allowance<br/>snapshotCap × elapsed ≥ 8,671,664 Gn]
-    E --> F[Refresh Auth &<br/>Cooperative Close]
-    F --> G[Settle & Mint Vouchers]
-    G --> H[Async Faucet Refill<br/>Same-Nonce re-POST + Exact Retry-After]
+    A["Discover Miners"] --> B["Miner Gate + Pre-Flight<br/>floor(cap/32) x (maxDuration - 650) >= 8,671,664 Gn"]
+    B --> C["Open 0.69 FLOP Channel<br/>journaled prepare, per-worker journal"]
+    C --> D["8 Repeat-Prompt Turns<br/>~30k tokens fresh context, max_tokens 8"]
+    D --> E["Wait On-Chain Allowance<br/>snapshotCap x elapsed >= 8,671,664 Gn"]
+    E --> F["Refresh Auth and<br/>Cooperative Close"]
+    F --> G["Settle and Mint Vouchers"]
+    G --> H["Async Faucet Refill<br/>Same-Nonce re-POST + Exact Retry-After"]
     H --> A
-    C -. snapshotCap=0 + 409 + 0 turns .-> J[Retired-cap0<br/>slot freed, escrow tracked to expiry]
+    C -. "snapshotCap=0 + 409 + 0 turns" .-> J["Retired-cap0<br/>slot freed, escrow tracked to expiry"]
     J --> A
-    F -. Timeout / Missing TOPLOC .-> I[Zero-Gas Skip →<br/>Escrow Locked Until Expiry]
+    F -. "Timeout / Missing TOPLOC" .-> I["Zero-Gas Skip<br/>Escrow Locked Until Expiry"]
     I --> A
 ```
 
 ---
 
-## Toolkit Components
+## Components
 
 | Script | Purpose |
 | :--- | :--- |
@@ -75,7 +103,9 @@ flowchart LR
 
 ---
 
-## Built-In Safeguards
+## Safety and Reliability
+
+The safeguards below are ordered by where they act in a channel's life: miner selection, channel open, turns, allowance/close, and faucet refill. The core invariant throughout is **no second value-moving transaction while the previous outcome is unproven**.
 
 - **Allowance-Cap Miner Gate + Ranking**: The binding allowance estimate is **`floor(cap_gflops / 32)` Gn/block** (observed cap_gflops 167,818 → on-chain snapshotCap 5,244 Gn/block on 2026-12-22; the earlier `/20` proxy overestimated the cap and let channels expire). Before escrow locks, a miner must pass **`floor(cap_gflops / 32) × (maxDuration − closeMarginBlocks) ≥ targetGn`** — for the recipe, `floor(cap_gflops / 32) × (maxDuration − 650) ≥ 8,671,664`, so the full 8-turn Gn can become allowance-settleable at least 650 blocks before the window ends. The gate applies to every fallback candidate, not just the first pick; `--target-gn` / `--close-margin-blocks` configure it, and the repeat-prompt recipe derives the 8,671,664 target automatically when `--target-gn` is omitted. Surviving miners are then ranked by allowance cap, longer `maxDuration`, low load, and free slots. Allowance cap, not raw compute cap, decides whether verified turns can settle inside the channel window.
 - **Zero-Gas Pre-Flight Filtering**: Verifies on-chain `minerCalibrated()`, checks `usedOfferNonces`, and pings the miner HTTPS endpoint before locking escrow.
@@ -85,7 +115,7 @@ flowchart LR
 - **Anti-Loss Refund Guard (`recover.mjs`)**: Checks live `paymentInfo` gas fees before calling `computeChannel.timeout` and automatically skips any refund where `timeout fee ≥ escrow` (override with `--force`), preventing net-negative gas spend at 100× fees.
 - **Infrastructure Preflight Gate**: Before opening any new channel, an RPC leg (WSS **or** HTTPS — HTTPS is the automatic fallback on hosts where WSS disconnects repeatedly, observed `1006` on 2026-12-21 while HTTPS answered balance/fee/reconciliation) must connect and answer a query, pending/open state must be proven either by a reader returning valid compute-channels data **or** by the write-ahead journal gate (which runs before preflight and stops on any unproven open) plus computeChannel storage readable at a finalized head over HTTPS RPC (readers are flaky from some hosts — observed valid one minute, down the next on 2026-12-21, and a full channels storage scan is impractical: state discarded mid-scan; reader down with chain storage readable is a warning, both down fail-closes), and faucet `/health` must report `ready` — unless the balance already covers escrow + a 1.25 FLOP fee buffer (observed open fee ~1.16 FLOP at ~100×), in which case faucet health is a warning because no claim is needed to fund this channel. RPC and pending-channel proof always fail-closed for new escrow. Any required leg failing (or unverifiable) means no channel is opened; the farm waits and re-checks every 60s. Refill claims may still run — only escrow is gated. Resuming a journal-proven open channel opens no new escrow, so faucet/reader failures are warnings there; the RPC leg still fail-closes resume. `--skip-preflight` is the explicit emergency override and logs what it skipped.
 - **Session Stage Budget**: SDK 0.17.2 hardcodes 60s aborts in its direct-session runtime (info/open/turn) with no configuration option. Idempotent session stages (resolve-identity, snapshot, session-info, session-open, turns) log timestamped start/ok/fail lines and retry transient timeout/network errors inside an overall budget (default 300s; `--session-timeout MS` or `FLOP_SESSION_TIMEOUT_MS`, clamped 60s–900s), so slow-but-alive hosts are not killed by a single 60s abort and the next timeout shows exactly which stage stopped.
-- **Write-Ahead Open Journal (core invariant)**: No second value-moving transaction while the previous outcome is unproven. Opens use the SDK's journaled mortal-era `prepare()`; before broadcast, `~/.flop/open-journal.json` (`0600`) records the SessionKey seed, txHash, accountNonce, and era. Unknown outcomes exit with code **75** and the farm stops total (no retry). The next run reconciles from chain storage / tx scan / accountNonce+era expiry: proven open resumes turns from the journal seed, provably dead (nonce unconsumed past era, or dispatch failed) clears, anything else stays stopped. `--clear-pending` is operator-only after manual verification.
+- **Write-Ahead Open Journal (core invariant)**: No second value-moving transaction while the previous outcome is unproven. Opens use the SDK's journaled mortal-era `prepare()`; before broadcast, `~/.flop/open-journal.json` (`0600`) records the SessionKey seed, txHash, accountNonce, and era. Unknown outcomes exit with code **75** and the farm stops entirely (no retry). The next run reconciles from chain storage / tx scan / accountNonce+era expiry: proven open resumes turns from the journal seed, provably dead (nonce unconsumed past era, or dispatch failed) clears, anything else stays stopped. `--clear-pending` is operator-only after manual verification.
 - **Channel Duration**: Default `maxDuration` is 1800s (was 900s): session-open stalls observed on this machine (146s) plus the 300s session budget, turns, allowance, and cooperative close must fit inside the channel window, or the channel retires (409) before settle. Offer filtering still requires the miner's signed offer `maxDuration` to support the requested duration; override with `--max-duration`. Escrow stays locked until expiry if a channel fails, so longer duration trades slower recovery for a completable window.
 - **Allowance-Safe Turn Budget**: Total verified Gn is braked at `min(snapshotCap, currentCap) × --safe-blocks`, not by turn count alone. The recipe sets `--safe-blocks 1750` so all 8 turns (8,671,664 Gn) fit at snapshotCap ~5,244 Gn/block, and the miner gate above guarantees the window can actually deliver that allowance with 650 blocks to spare. This brake exists because two legacy channels on 2026-12-21 verified 24–25 turns (~9M Gn) at caps 7,419/8,390 Gn/block, needing ~1,089–1,182 allowance blocks, and both retired (409) before cooperative close. The pre-turn brake projects the next turn from the observed average and stops to settle before exceeding the budget.
 - **Verified-Turn Checkpoint Resume**: Every verified turn durably checkpoints `{turnsOk, totalGn, finalRoot, claimedMeasuredRoot, stage: allowance_close}` into the open journal before its ack. Resume of such a journal goes straight to allowance/cooperative close for the same channel (claim re-signed from the journal seed) and never calls `/session/open` again. Logs print `[channel-window]` evidence (`openedAt`, `authoredOpenedAt`, `maxDuration`, `snapshotCap`, `currentCap`, finalized block, wall-clock) at open, turns-done, and during allowance so the retirement window is proven from data.
@@ -94,7 +124,7 @@ flowchart LR
 - **Era-Bounded Tx Reconciliation**: The journaled open tx is scanned inside its mortal-era window `[eraBirth, eraBirth+eraPeriod]`, not only the last 90 blocks — an older open otherwise stays `unknown` forever and resume loops without progress (observed 2026-12-22).
 - **Circuit Breakers**: Caps consecutive failures (`3×`) and pending open channels (new escrow stops when recent open channels exceed `--max-parallel`, default 3, so the intended 3 parallel workers can open; resuming a journal-proven channel is never blocked by that count). An unreconciled open stops the whole farm (no 30s retry into a second escrow), and a balance drop beyond `--max-loss` (default `2× escrow + 0.5 FLOP`) with no channel settled in the run also stops it. The checkpoint records `pendingOpen`/`stopReason` so resume cannot repeat the loss blind.
 
-> **Status (2026-12-22):** Safeguards above are implemented and covered by unit tests (`npm test` 70/70, `npm run check` clean). Proven live: journaled `prepare()` opens, unknown-outcome reconciliation from chain, checkpoint resume to allowance/cooperative close, same-nonce claim re-POST un-sticking a gateway-502 receipt claim (+10 FLOP), retired-cap0 slot freeing, and settled recipe channels at 8/8 turns / 8,671,664 Gn / 0.173433 vouchers each (voucher total 0.917144 across 7 mints, 2026-12-22 evening, escrow 0.69, 3-parallel, 5 FLOP reserve). Failure mode remains fail-closed (`unknown` → stop/resume), never a second escrow.
+> **Status (2026-12-22):** Safeguards above are implemented and covered by unit tests (`npm test` 70/70, `npm run check` clean). Proven live: journaled `prepare()` opens, unknown-outcome reconciliation from chain, checkpoint resume to allowance/cooperative close, same-nonce claim re-POST recovering a gateway-502 receipt claim (+10 FLOP), retired-cap0 slot freeing, and settled recipe channels at 8/8 turns / 8,671,664 Gn / 0.173433 vouchers each (voucher total 0.917144 across 7 mints, 2026-12-22 evening, escrow 0.69, 3-parallel, 5 FLOP reserve). Failure mode remains fail-closed (`unknown` → stop/resume), never a second escrow.
 
 ---
 
@@ -137,7 +167,7 @@ node claim_async.mjs --tries 120
 
 Let it run until `CLAIM SUCCEEDED!`. Avoid running multiple claim terminals simultaneously from the same IP to prevent Cloudflare `429` rate limits.
 
-The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** the first POST and updated after each attempt. If the process is killed during `faucet_busy` retries, rerunning `claim_async.mjs` (or the farm) automatically resumes the saved nonce and, if a receipt is present, first sends ONE identical re-POST (same address+nonce+signature+`async: true`; idempotent per the official SDK/`llms.txt` contract — repeating it never pays twice, and a fresh nonce is only taken after a final outcome) to reconcile, then polls the receipt status. This un-sticks claims whose receipt-status endpoint returns gateway `502`s while the claim record is still reconcilable (observed 2026-12-22); `faucet_busy` with `queue:"busy"` (or `signing_held`) repeats the identical re-POST after exactly `Retry-After` within the tries budget — the POST route answers definitively even while receipt-status stays gateway-`502`, so status polling must not block that retry lane — while gateway/unknown re-POST outcomes keep the receipt and state untouched and resume polling after exactly `Retry-After`, `502 transfer_failed` takes a fresh nonce, and `429` stops. The re-POST happens at most once per attempt, never per poll; on definitive success the state is marked `finalized` so the next claim takes a fresh nonce (the SDK nonce is per-claim; same-nonce retry is only for unknown outcomes — a nonce already paid by the faucet must never be reused, including when the grant was finalized outside this script, e.g. a manual curl loop, in which case mark the state finalized from the receipt evidence), cleared on definitive rejection, and kept on busy/unknown/`429` outcomes. Use `--state PATH` to relocate it or `--fresh` to ignore a saved nonce. `node claim_async.mjs --status --address <SS58>` is read-only and needs no passphrase.
+The claim nonce is persisted to `~/.flop/claim-state.json` (`0600`) **before** the first POST and updated after each attempt. If the process is killed during `faucet_busy` retries, rerunning `claim_async.mjs` (or the farm) automatically resumes the saved nonce and, if a receipt is present, first sends ONE identical re-POST (same address+nonce+signature+`async: true`; idempotent per the official SDK/`llms.txt` contract — repeating it never pays twice, and a fresh nonce is only taken after a final outcome) to reconcile, then polls the receipt status. This recovers stuck claims whose receipt-status endpoint returns gateway `502`s while the claim record is still reconcilable (observed 2026-12-22); `faucet_busy` with `queue:"busy"` (or `signing_held`) repeats the identical re-POST after exactly `Retry-After` within the tries budget — the POST route answers definitively even while receipt-status stays gateway-`502`, so status polling must not block that retry lane — while gateway/unknown re-POST outcomes keep the receipt and state untouched and resume polling after exactly `Retry-After`, `502 transfer_failed` takes a fresh nonce, and `429` stops. The re-POST happens at most once per attempt, never per poll; on definitive success the state is marked `finalized` so the next claim takes a fresh nonce (the SDK nonce is per-claim; same-nonce retry is only for unknown outcomes — a nonce already paid by the faucet must never be reused, including when the grant was finalized outside this script, e.g. a manual curl loop, in which case mark the state finalized from the receipt evidence), cleared on definitive rejection, and kept on busy/unknown/`429` outcomes. Use `--state PATH` to relocate it or `--fresh` to ignore a saved nonce. `node claim_async.mjs --status --address <SS58>` is read-only and needs no passphrase.
 
 ### 4. Start Automated Farming
 
@@ -266,7 +296,7 @@ Endpoints default to the public FLOP testnet services and can be overridden by e
 | `FLOP_MINER_BLACKLIST` | `--blacklist` | built-in blacklist plus your additions |
 | `FLOP_DEBUG=1` | — | Log otherwise-swallowed errors to stderr. |
 
-## Dependencies & SDK Limitation
+## Dependencies and SDK Limitation
 
 Dependencies are **exact-pinned** in `package.json` with a committed `package-lock.json` (`@flop-labs/cli` 0.12.4, `@flop-labs/sdk` 0.17.2, `@polkadot/keyring`/`util`/`util-crypto` 14.0.3); install with `npm ci`.
 
