@@ -251,7 +251,7 @@ test('atomic state write/read roundtrip with 0600', () => {
   const file = path.join(dir, 'nested', 'state.json');
   atomicWriteJson(file, { hello: 'world' });
   assert.deepEqual(readJsonSafe(file), { hello: 'world' });
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600); // NTFS has no POSIX mode bits
   assert.equal(readJsonSafe(path.join(dir, 'missing.json')), null);
 });
 
@@ -273,7 +273,7 @@ test('claim nonce resume matching (legacy state format)', () => {
   const receipt = '0x' + 'd'.repeat(32);
   saveClaimState(file, { address: '5Addr', nonce: '12345', attempts: 19, receipt });
   assert.equal(loadClaimState(file).receipt, receipt);
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600); // NTFS has no POSIX mode bits
 });
 
 test('farm checkpoint resume matching', () => {

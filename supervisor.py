@@ -34,7 +34,11 @@ FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
 Testnet only. The passphrase never leaves this machine: it is read
 from your local file and fed to child processes over stdin.
 """
-import fcntl, json, os, re, subprocess, threading, time, urllib.request
+import json, os, re, subprocess, threading, time, urllib.request
+try:
+    import fcntl  # POSIX only; supervisor lock needs it
+except ImportError:  # Windows: no fcntl, main() refuses with a clear message
+    fcntl = None
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~")
@@ -67,7 +71,7 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", "8", "--max-tokens", "8",
 GN_TARGET = 8_671_664  # 8 turns x 1,083,958 Gn/turn (observed)
 CLOSE_MARGIN_BLOCKS = 650  # allowance must land before this window
 
-state_lock = threading.Lock()
+state_lock = threading.RLock()  # RLock: save/load re-enter under callers holding it
 claim_lock = threading.Lock()
 open_lock = threading.Lock()  # stagger opens (account nonce)
 log_lock = threading.Lock()
@@ -80,13 +84,53 @@ def log(msg):
         os.makedirs(os.path.dirname(SLOG) or ".", exist_ok=True)
         with open(SLOG, "a") as f: f.write(line + "\n")
 
+def _read_state_file(path):
+    with open(path) as f:
+        st = json.load(f)
+    if not isinstance(st, dict):
+        raise ValueError("state is not a JSON object")
+    return st
 def load_state():
-    try: return json.load(open(STATE))
-    except Exception: return {}
+    """Baca state di bawah state_lock. File belum ada -> {} (start baru).
+    File korup/0-byte TIDAK diam-diam jadi {} (itu mereset
+    lastVoucherTotal/maxParallel/stopUntil): coba backup .bak terakhir
+    yang valid; bila backup juga rusak, file korup dikarantina sebagai
+    bukti dan state dimulai dari default env dengan log keras, supaya
+    supervisor tidak crash-loop tanpa jalan keluar."""
+    with state_lock:
+        try:
+            return _read_state_file(STATE)
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            log(f"WARNING supervisor state korup ({e!r}); coba backup {STATE}.bak")
+            try:
+                st = _read_state_file(STATE + ".bak")
+                log("supervisor state dipulihkan dari backup .bak")
+                return st
+            except Exception as e2:
+                quarantine = f"{STATE}.corrupt-{int(time.time())}"
+                try: os.replace(STATE, quarantine)
+                except Exception: quarantine = "(gagal karantina)"
+                log(f"WARNING state+backup korup ({e2!r}); dikarantina ke {quarantine}, "
+                    "mulai dari default env (maxParallel/escrow dari env, voucher total dari 0)")
+                return {"maxParallel": MAX_PARALLEL, "escrow": ESCROW,
+                        "lastVoucherTotal": 0}
 def save_state(st):
-    os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
-    tmp = STATE + ".tmp"
-    json.dump(st, open(tmp, "w"), indent=1); os.replace(tmp, STATE)
+    """Tulis atomik: tmp ditutup+flush+fsync SEBELUM os.replace, dan
+    state valid sebelumnya disalin ke .bak untuk pemulihan load_state."""
+    with state_lock:
+        os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
+        try:
+            prev = _read_state_file(STATE)
+            with open(STATE + ".bak", "w") as f:
+                json.dump(prev, f, indent=1); f.flush(); os.fsync(f.fileno())
+        except Exception:
+            pass  # belum ada state valid sebelumnya
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f, indent=1); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, STATE)
 def metric(rec):
     rec["at"] = now()
     with log_lock:
@@ -99,10 +143,17 @@ def journal_pending(slot):
     paths = [journal_path(slot)] + ([f"{FLOP_DIR}/open-journal.json"] if slot == 0 else [])
     for p in paths:
         try:
-            j = json.load(open(p))
+            with open(p) as f:
+                j = json.load(f)
             if j.get("state") not in ("dead", "settled", "retired-cap0") and j.get("txHash"):
                 return p
-        except Exception: pass
+        except FileNotFoundError:
+            continue
+        except Exception:
+            # Journal ada tapi tidak terbaca: outcome open belum terbukti,
+            # fail-closed anggap pending (resume akan rekonsiliasi/stop),
+            # jangan buka escrow kedua.
+            return p
     return None
 
 def external_process(script, needle=None):
@@ -111,15 +162,19 @@ def external_process(script, needle=None):
     membunuh child spend/claim (kill PID supervisor saja); tanpa guard
     ini supervisor baru akan resume journal yang sama secara dobel
     sementara orphan masih allowance/close (observed 2026-12-22)."""
+    if not os.path.isdir("/proc"):
+        return None  # macOS/non-Linux: tidak ada /proc, guard eksternal nonaktif
     me = os.getpid()
     for name in os.listdir("/proc"):
         if not name.isdigit() or int(name) == me:
             continue
         try:
-            cmd = open(f"/proc/{name}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
             if script not in cmd or (needle and needle not in cmd):
                 continue
-            stat = open(f"/proc/{name}/stat").read().rsplit(") ", 1)[-1].split()
+            with open(f"/proc/{name}/stat") as f:
+                stat = f.read().rsplit(") ", 1)[-1].split()
             if int(stat[1]) == me:  # child sendiri
                 continue
             return int(name)
@@ -139,7 +194,7 @@ def run_segment(kind, cmd, timeout):
             ec = p.returncode
         except subprocess.TimeoutExpired:
             ec = 124
-    text = open(seg, errors="replace").read()
+    with open(seg, errors="replace") as f: text = f.read()
     with log_lock:
         os.makedirs(os.path.dirname(LOG) or ".", exist_ok=True)
         with open(LOG, "a") as f:
@@ -148,12 +203,15 @@ def run_segment(kind, cmd, timeout):
     return ec, text
 
 def balance():
+    # ADDR lewat argv, bukan interpolasi string ke kode JS.
     js = ("import('@polkadot/api').then(async({ApiPromise,HttpProvider})=>{"
           "const api=await ApiPromise.create({provider:new HttpProvider('https://testnet.flop.network')});"
-          f"const a=await api.query.system.account('{ADDR}');"
-          "console.log(Number(BigInt(a.data.free.toString()))/1e18);await api.disconnect()})")
+          "try{const a=await api.query.system.account(process.argv[1]);"
+          "console.log(Number(BigInt(a.data.free.toString()))/1e18)}"
+          "finally{await api.disconnect().catch(()=>{});process.exit(0)}})"
+          ".catch(()=>process.exit(1))")
     try:
-        r = subprocess.run(["node", "-e", js], cwd=REPO, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["node", "-e", js, ADDR], cwd=REPO, capture_output=True, text=True, timeout=60)
         return float(r.stdout.strip().splitlines()[-1])
     except Exception as e:
         log(f"balance check failed: {e}"); return None
@@ -344,7 +402,7 @@ def worker(slot):
                 # dipilih: spend memfilter mereka, attempt terbuang 120s
                 # (observed 2026-12-22 w0 -> m58/m60 banned).
                 try:
-                    bans = json.load(open(f"{FLOP_DIR}/miner-bans.json"))
+                    with open(f"{FLOP_DIR}/miner-bans.json") as bf: bans = json.load(bf)
                 except Exception:
                     bans = {}
                 now_ms = time.time() * 1000
@@ -402,7 +460,7 @@ def worker(slot):
                     while True:
                         if not t.is_alive(): break
                         try:
-                            j = json.load(open(journal_path(slot)))
+                            with open(journal_path(slot)) as jf: j = json.load(jf)
                             if j.get("state") == "confirmed" and j.get("channelId"):
                                 log(f"w{slot} channel open {j['channelId']} miner={j.get('endpoint')} "
                                     f"escrow={j.get('escrow')} balance={bal:.4f}")
@@ -462,6 +520,12 @@ def main():
     if not os.path.exists(PASSPHRASE_FILE):
         raise SystemExit(f"passphrase file tidak ditemukan: {PASSPHRASE_FILE} "
                          "(isi FLOP_PASSPHRASE_FILE, file lokal 0600)")
+    if os.name == "posix" and (os.stat(PASSPHRASE_FILE).st_mode & 0o077) != 0:
+        raise SystemExit(f"passphrase file {PASSPHRASE_FILE} terbaca group/other; "
+                         "wajib chmod 600 sebelum supervisor jalan")
+    if fcntl is None:
+        raise SystemExit("supervisor.py butuh Linux/POSIX (fcntl untuk lock); "
+                         "di Windows jalankan lewat WSL")
     os.makedirs(os.path.dirname(LOCK) or ".", exist_ok=True)
     lockf = open(LOCK, "w")
     try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -133,7 +133,7 @@ The safeguards below are ordered by where they act in a channel's life: miner se
 - **Node.js ≥ 22** (required by the pinned `@flop-labs/cli`) ([nodejs.org](https://nodejs.org/))
 - **Git**
 - **Python 3** only for the optional `supervisor.py` 24/7 orchestration; the Node scripts themselves need no Python.
-- Works natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS**.
+- The Node scripts work natively on **Windows PowerShell**, **Linux / WSL Ubuntu**, and **macOS**. The optional `supervisor.py` requires **Linux/POSIX** (it uses `fcntl` file locking; on Windows run it inside WSL). On macOS it starts, but the `/proc`-based orphan-process guard is inactive there, so Linux/WSL is the supported supervisor platform.
 
 ---
 
@@ -187,7 +187,7 @@ Escrow must clear the miner's live `minEscrow`. The recipe default is **0.69 FLO
 
 Farm progress is checkpointed atomically to `~/.flop/farm-state.json` (`0600`) after each settled channel and successful claim. Rerunning with the same address and parameters resumes an incomplete run; a completed run (or `--fresh`) starts over. Use `--state PATH` to relocate the checkpoint.
 
-**Supervisor 24/7 (`supervisor.py`, optional):** fill in your own configuration via environment variables — nothing personal is baked into the script. `FLOP_ADDRESS` (your testnet SS58 address) is required and the supervisor refuses to start without it. Your passphrase stays in a local file (`0600`) and is only ever fed to child processes over stdin; it is never committed, logged, or sent anywhere.
+**Supervisor 24/7 (`supervisor.py`, optional, Linux/POSIX — WSL on Windows):** fill in your own configuration via environment variables — nothing personal is baked into the script. `FLOP_ADDRESS` (your testnet SS58 address) is required and the supervisor refuses to start without it. Your passphrase stays in a local file (`0600`; on POSIX the supervisor refuses to start if it is group/other-readable) and is only ever fed to child processes over stdin; it is never committed, logged, or sent anywhere. Supervisor state is written atomically (fsync + rename, with a `.bak` of the last valid state for corruption recovery).
 
 ```bash
 # 1. Put your testnet passphrase in a local file (never commit it):
@@ -308,6 +308,7 @@ The compute-channel session machinery this toolkit needs is **not** part of `@fl
 npm test        # node:test suite: prompt/line-reader, miner ranking, claim/recover/guard
                 # decisions, BigInt amounts, state resume, SDK pin
 npm run check   # node --check on every .mjs file
+python3 test/supervisor_test.py            # supervisor state/balance/platform guards
 ```
 
 ## Troubleshooting
