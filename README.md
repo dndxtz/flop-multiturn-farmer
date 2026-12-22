@@ -65,6 +65,7 @@ flowchart LR
 | `spend_multiturn.mjs` | Executes a single hardened multi-turn compute channel with high-cap miner ranking, a 6-section / 36-appendix technical dossier (38,889 chars, `lib/dossier.mjs`), and an automatic ~31.2k-token safety brake. |
 | `farm_multiturn.mjs` | End-to-end automated loop orchestrating **Multi-Turn Spend ↔ Auto-Refill Faucet ↔ Permissionless Escrow Recovery**. |
 | `recover.mjs` | Inspects open channels (`--status`) and executes permissionless `computeChannel.timeout` refunds for any channel past `maxDuration`. |
+| `supervisor.py` | Optional 24/7 orchestration: up to 3 parallel recipe workers (escrow 0.69, 30k repeat prompt, 8 turns, `max_tokens 8`), 5 FLOP reserve gate, miner cap/close-margin gate, per-worker journals, staggered opens, claim after settle, and reserve/retry claims that re-check balance inside the claim lock so stale queued claims never fire. Configured entirely via env vars (see §4); no address or secret is baked in. |
 
 ---
 
@@ -145,9 +146,32 @@ node spend_multiturn.mjs --escrow 1.18 --turns 8 --max-tokens 8 --max-fee 105 \
   --max-duration 2400 --max-parallel 3 --journal ~/.flop/journal-w0.json
 ```
 
-Escrow must clear the miner's live `minEscrow`: the original 0.69 FLOP recipe escrow had **no matching miner** on 2026-12-22 (lowest `minEscrow` 0.96, high-cap miners 1.18), so operations fell back to **1.18 FLOP** on high-cap miners rather than forcing an unopenable channel. Parallel operation runs up to **3 workers**, each with its own `--journal` file (per-worker write-ahead journal + checkpoint), opens staggered so account nonces never race, a **5 FLOP balance reserve** kept untouched, and a faucet refill claim immediately after each settle. That supervisor orchestration lives outside this repo; the flags above are the per-worker contract it drives.
+Escrow must clear the miner's live `minEscrow`: the original 0.69 FLOP recipe escrow had **no matching miner** on 2026-12-22 (lowest `minEscrow` 0.96, high-cap miners 1.18), so operations fell back to **1.18 FLOP** on high-cap miners rather than forcing an unopenable channel. Parallel operation runs up to **3 workers**, each with its own `--journal` file (per-worker write-ahead journal + checkpoint), opens staggered so account nonces never race, a **5 FLOP balance reserve** kept untouched, and a faucet refill claim immediately after each settle. That supervisor orchestration is `supervisor.py` in this repo; the flags above are the per-worker contract it drives.
 
 Farm progress is checkpointed atomically to `~/.flop/farm-state.json` (`0600`) after each settled channel and successful claim. Rerunning with the same address and parameters resumes an incomplete run; a completed run (or `--fresh`) starts over. Use `--state PATH` to relocate the checkpoint.
+
+**Supervisor 24/7 (`supervisor.py`, optional):** fill in your own configuration via environment variables — nothing personal is baked into the script. `FLOP_ADDRESS` (your testnet SS58 address) is required and the supervisor refuses to start without it. Your passphrase stays in a local file (`0600`) and is only ever fed to child processes over stdin; it is never committed, logged, or sent anywhere.
+
+```bash
+# 1. Put your testnet passphrase in a local file (never commit it):
+#    ~/.flop/passphrase   (chmod 600)
+# 2. Run with your own address:
+FLOP_ADDRESS=5YourOwnTestnetAddress... python3 supervisor.py
+# detached: FLOP_ADDRESS=5... setsid nohup python3 supervisor.py >> supervisor.out 2>&1 &
+```
+
+| Env var | Default | Meaning |
+| :--- | :--- | :--- |
+| `FLOP_ADDRESS` | — (required) | Your testnet SS58 address. |
+| `FLOP_PASSPHRASE_FILE` | `~/.flop/passphrase` | Local passphrase file, read on this machine only. |
+| `FLOP_ESCROW` | `0.69` | Escrow per channel (FLOP). Must clear live miner `minEscrow`. |
+| `FLOP_MAX_PARALLEL` | `3` | Parallel workers, each with its own journal. |
+| `FLOP_RESERVE` | `5.0` | Balance reserve (FLOP) never spent on channels. |
+| `FLOP_REPO_DIR` | supervisor.py's directory | Repo checkout the workers run from. |
+| `FLOP_SUPERVISOR_DIR` | `~/.flop-supervisor` | Supervisor state/log/segment/lock directory. |
+| `FLOP_HOME` | `~/.flop` | Per-worker journals + miner bans directory. |
+
+Individual paths can be overridden with `FLOP_FARM_LOG`, `FLOP_SUPERVISOR_LOG`, `FLOP_SEGMENT_DIR`, `FLOP_SUPERVISOR_STATE`, `FLOP_SUPERVISOR_METRICS`, and `FLOP_SUPERVISOR_LOCK`. Supervisor state/logs/segments are gitignored. Testnet only — never point this at a mainnet wallet or reuse a mainnet passphrase.
 
 **Dry run (validate keystore, balance, fee, pending channels, and miner discovery; no claim, channel, or transaction):**
 ```bash

@@ -22,3 +22,10 @@ pending-open.json
 open-journal.json
 journal-*.json
 *.pending.json
+supervisor-state.json
+supervisor.lock
+supervisor.out
+metrics.jsonl
+segments/
+.flop-supervisor/
+__pycache__/

@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""FLOP testnet farm supervisor (24/7 orchestration).
+
+Drives this repo's spend_multiturn.mjs / claim_async.mjs workers with
+the recipe defaults: ~30k-token repeat prompt, 8 turns, max_tokens 8
+(+ /no_think in the prompt), escrow 0.69 FLOP, up to 3 parallel
+workers, a 5 FLOP balance reserve that is never spent, and a faucet
+refill claim immediately after each settle. Miners are picked per
+worker (minEscrow <= escrow and allowance cap sufficient for the
+~8.67M Gn target with close margin) so workers do not pile onto one
+miner. Each worker has its own write-ahead journal
+(~/.flop/journal-wN.json); opens are staggered until the journal is
+confirmed so account nonces never race. Claims run one at a time,
+and reserve/retry claims re-check the balance inside the claim lock
+so a stale queued claim never fires after another worker's claim
+already restored the reserve.
+
+Configuration is via environment variables — fill in your own:
+  FLOP_ADDRESS           (required) your testnet SS58 address
+  FLOP_REPO_DIR          repo checkout dir (default: this file's dir)
+  FLOP_SUPERVISOR_DIR    state/log/segment/lock dir
+                         (default: ~/.flop-supervisor)
+  FLOP_HOME              journals/passphrase dir (default: ~/.flop)
+  FLOP_PASSPHRASE_FILE   passphrase file read locally, passed to
+                         children via stdin only
+                         (default: $FLOP_HOME/passphrase)
+  FLOP_ESCROW            escrow per channel (default: 0.69)
+  FLOP_MAX_PARALLEL      parallel workers (default: 3)
+  FLOP_RESERVE           untouchable balance reserve (default: 5.0)
+Individual paths can also be overridden: FLOP_FARM_LOG,
+FLOP_SUPERVISOR_LOG, FLOP_SEGMENT_DIR, FLOP_SUPERVISOR_STATE,
+FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
+
+Testnet only. The passphrase never leaves this machine: it is read
+from your local file and fed to child processes over stdin.
+"""
+import fcntl, json, os, re, subprocess, threading, time, urllib.request
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+def _env(name, default):
+    return os.path.expanduser(os.environ.get(name) or default)
+REPO = _env("FLOP_REPO_DIR", BASE_DIR)
+SUP_DIR = _env("FLOP_SUPERVISOR_DIR", f"{HOME}/.flop-supervisor")
+FLOP_DIR = _env("FLOP_HOME", f"{HOME}/.flop")
+LOG = _env("FLOP_FARM_LOG", f"{SUP_DIR}/farm.log")
+SLOG = _env("FLOP_SUPERVISOR_LOG", f"{SUP_DIR}/supervisor.log")
+SEG = _env("FLOP_SEGMENT_DIR", f"{SUP_DIR}/segments")
+STATE = _env("FLOP_SUPERVISOR_STATE", f"{SUP_DIR}/supervisor-state.json")
+METRICS = _env("FLOP_SUPERVISOR_METRICS", f"{SUP_DIR}/metrics.jsonl")
+LOCK = _env("FLOP_SUPERVISOR_LOCK", f"{SUP_DIR}/supervisor.lock")
+PASSPHRASE_FILE = _env("FLOP_PASSPHRASE_FILE", f"{FLOP_DIR}/passphrase")
+ADDR = os.environ.get("FLOP_ADDRESS", "").strip()  # required, your own
+RESERVE = float(os.environ.get("FLOP_RESERVE", "5.0"))
+ESCROW = float(os.environ.get("FLOP_ESCROW", "0.69"))
+MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL", "3"))
+OPEN_FEE_EST = 1.17  # observed open fee ~1.16-1.17 FLOP (fee multiplier ~100x)
+def channel_cost(escrow):
+    # One channel costs escrow + open fee (escrow 0.69 -> ~1.86).
+    return float(escrow) + OPEN_FEE_EST
+SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", "8", "--max-tokens", "8",
+              "--max-fee", "105", "--safe-blocks", "1750",
+              "--prompt-tokens", "30000", "--repeat-prompt",
+              "--max-duration", "2400", "--max-parallel", str(MAX_PARALLEL),
+              "--target-gn", "8671664", "--close-margin-blocks", "650"]
+GN_TARGET = 8_671_664  # 8 turns x 1,083,958 Gn/turn (observed)
+CLOSE_MARGIN_BLOCKS = 650  # allowance must land before this window
+
+state_lock = threading.Lock()
+claim_lock = threading.Lock()
+open_lock = threading.Lock()  # stagger opens (account nonce)
+log_lock = threading.Lock()
+
+def now(): return datetime.now(timezone.utc).isoformat()
+def log(msg):
+    line = f"[{now()}] {msg}"
+    with log_lock:
+        print(line, flush=True)
+        os.makedirs(os.path.dirname(SLOG) or ".", exist_ok=True)
+        with open(SLOG, "a") as f: f.write(line + "\n")
+
+def load_state():
+    try: return json.load(open(STATE))
+    except Exception: return {}
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
+    tmp = STATE + ".tmp"
+    json.dump(st, open(tmp, "w"), indent=1); os.replace(tmp, STATE)
+def metric(rec):
+    rec["at"] = now()
+    with log_lock:
+        os.makedirs(os.path.dirname(METRICS) or ".", exist_ok=True)
+        with open(METRICS, "a") as f: f.write(json.dumps(rec) + "\n")
+
+def journal_path(slot): return f"{FLOP_DIR}/journal-w{slot}.json"
+def journal_pending(slot):
+    # slot 0 juga menghormati journal lama open-journal.json
+    paths = [journal_path(slot)] + ([f"{FLOP_DIR}/open-journal.json"] if slot == 0 else [])
+    for p in paths:
+        try:
+            j = json.load(open(p))
+            if j.get("state") not in ("dead", "settled") and j.get("txHash"):
+                return p
+        except Exception: pass
+    return None
+
+def external_process(script, needle=None):
+    """PID proses script yang BUKAN child supervisor ini (orphan dari
+    supervisor sebelumnya yang direstart). Restart supervisor tidak
+    membunuh child spend/claim (kill PID supervisor saja); tanpa guard
+    ini supervisor baru akan resume journal yang sama secara dobel
+    sementara orphan masih allowance/close (observed 2026-12-22)."""
+    me = os.getpid()
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == me:
+            continue
+        try:
+            cmd = open(f"/proc/{name}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+            if script not in cmd or (needle and needle not in cmd):
+                continue
+            stat = open(f"/proc/{name}/stat").read().rsplit(") ", 1)[-1].split()
+            if int(stat[1]) == me:  # child sendiri
+                continue
+            return int(name)
+        except Exception:
+            continue
+    return None
+
+def run_segment(kind, cmd, timeout):
+    os.makedirs(SEG, exist_ok=True)
+    seg = f"{SEG}/{kind}-{int(time.time()*1000)}.log"
+    log(f"run {kind}: {' '.join(cmd)}")
+    with open(PASSPHRASE_FILE, "rb") as pw, open(seg, "wb") as out:
+        env = {**os.environ, "FLOP_PASSPHRASE_STDIN": "1"}
+        try:
+            p = subprocess.run(cmd, cwd=REPO, stdin=pw, stdout=out,
+                               stderr=subprocess.STDOUT, env=env, timeout=timeout)
+            ec = p.returncode
+        except subprocess.TimeoutExpired:
+            ec = 124
+    text = open(seg, errors="replace").read()
+    with log_lock:
+        os.makedirs(os.path.dirname(LOG) or ".", exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(f"=== supervisor {kind} {now()} exit={ec} ===\n{text}\n")
+    log(f"{kind} exit={ec}")
+    return ec, text
+
+def balance():
+    js = ("import('@polkadot/api').then(async({ApiPromise,HttpProvider})=>{"
+          "const api=await ApiPromise.create({provider:new HttpProvider('https://testnet.flop.network')});"
+          f"const a=await api.query.system.account('{ADDR}');"
+          "console.log(Number(BigInt(a.data.free.toString()))/1e18);await api.disconnect()})")
+    try:
+        r = subprocess.run(["node", "-e", js], cwd=REPO, capture_output=True, text=True, timeout=60)
+        return float(r.stdout.strip().splitlines()[-1])
+    except Exception as e:
+        log(f"balance check failed: {e}"); return None
+
+def parse_spend(text):
+    turns = re.findall(r"Turn\s+(\d+)/\d+ OK \| turn_Gn=(\d+) \| total_Gn=(\d+)", text)
+    cap = re.search(r"phase=open .*snapshotCap=(\d+)", text)
+    vouch = re.search(r"Total Vouchers : ([\d.]+) units \((\d+) mints\)", text)
+    bal = re.search(r"Balance\s+: ([\d.]+) -> ([\d.]+) FLOP", text)
+    settle = re.search(r"Settle TX\s+: (0x[0-9a-f]+)", text)
+    chan = re.search(r"Channel ID\s+: (0x[0-9a-f]+)", text)
+    return {
+        "turnsOk": int(turns[-1][0]) if turns else 0,
+        "turnGn": [int(t[1]) for t in turns],
+        "totalGn": int(turns[-1][2]) if turns else 0,
+        "snapshotCap": int(cap.group(1)) if cap else None,
+        "voucherTotal": float(vouch.group(1)) if vouch else None,
+        "mints": int(vouch.group(2)) if vouch else None,
+        "balanceBefore": float(bal.group(1)) if bal else None,
+        "balanceAfter": float(bal.group(2)) if bal else None,
+        "settleTx": settle.group(1) if settle else None,
+        "channelId": chan.group(1) if chan else None,
+        "pendingStop": "open channels exceeds maxParallel" in text,
+        "closeFailed": "Cooperative close" in text and "failed" in text.lower(),
+        "allowanceImpossible": "cannot cover total_Gn" in text,
+        "allMinersFailed": "All candidate miners failed" in text,
+        "noMiners": "No ready miners" in text,
+    }
+
+def claim_gate_decision(reason, bal, escrow):
+    """Keputusan murni boleh/tidaknya sesi claim jalan.
+
+    Jalur "settle" (resep: settle langsung claim) selalu jalan.
+    Jalur "reserve"/"retry" hanya jalan bila saldo TERBUKTI di bawah
+    gate reserve+cost saat gilirannya tiba: worker bisa antre lama di
+    claim_lock berdasarkan saldo lama, dan claim worker lain mungkin
+    sudah menaikkan saldo (observed 2026-12-22: saldo 2,8195 -> claim
+    sukses 12,8195, worker antre tetap menembak claim kedua sehingga
+    paralel 3 tidak terisi). Saldo tak terbaca = jangan claim buta;
+    worker loop akan menilai ulang reserve gate-nya sendiri.
+    """
+    if reason == "settle":
+        return "run"
+    if bal is None:
+        return "skip_unknown"
+    if bal - channel_cost(escrow) >= RESERVE:
+        return "skip_sufficient"
+    return "run"
+
+def claim_now(reason):
+    """Settle langsung claim: satu sesi 40 tries; gagal -> antre retry."""
+    with claim_lock:
+        st = load_state()
+        if time.time() < st.get("claimPauseUntil", 0):
+            log(f"claim ({reason}) skip: ip budget pause"); return False
+        if reason != "settle":
+            # Re-check saldo DI DALAM claim_lock: keputusan need_claim
+            # worker dibuat sebelum antre, bisa basi oleh claim sukses
+            # worker lain. Bila saldo sudah cukup, batalkan claim dan
+            # biarkan worker lanjut buka channel (return True supaya
+            # tidak kena sleep 300 di jalur need_claim).
+            escrow = float(st.get("escrow", ESCROW))
+            bal = balance()
+            decision = claim_gate_decision(reason, bal, escrow)
+            if decision == "skip_sufficient":
+                log(f"claim ({reason}) skip: balance={bal:.4f} >= reserve {RESERVE}"
+                    f"+cost {channel_cost(escrow):.2f} (escrow {escrow}); lanjut buka channel")
+                with state_lock:
+                    st = load_state(); st["claimRetry"] = False; save_state(st)
+                return True
+            if decision == "skip_unknown":
+                log(f"claim ({reason}) skip: balance tidak terbaca, tidak claim buta")
+                return False
+        ext = external_process("claim_async.mjs")
+        if ext:
+            log(f"claim ({reason}) skip: claim eksternal pid={ext} masih jalan"); return False
+        ec, text = run_segment("claim", ["node", "claim_async.mjs", "--tries", "40"], timeout=1500)
+        ok = "CLAIM SUCCEEDED" in text
+        m = re.search(r"CLAIM SUCCEEDED! \+([\d.]+) FLOP", text)
+        metric({"kind": "claim", "ok": ok, "reason": reason,
+                "amount": float(m.group(1)) if m else None,
+                "ipBudget": "ip_daily_budget" in text, "exit": ec})
+        with state_lock:
+            st = load_state()
+            if ok: st["claimsOk"] = st.get("claimsOk", 0) + 1; st["claimRetry"] = False
+            elif "ip_daily_budget" in text:
+                st["claimPauseUntil"] = time.time() + 6 * 3600; st["claimRetry"] = False
+                log("claim ip_daily_budget: pause 6 jam")
+            else: st["claimRetry"] = True
+            save_state(st)
+        log(f"claim ({reason}) ok={ok}")
+        return ok
+
+def claim_retry_loop():
+    while True:
+        time.sleep(300)
+        st = load_state()
+        if st.get("claimRetry") and time.time() >= st.get("claimPauseUntil", 0):
+            claim_now("retry")
+
+def fetch_miners():
+    # urllib berulang kena IncompleteRead dari flopmesh (teramati
+    # 2026-12-22 tiap run watchdog) sehingga gate supervisor selalu
+    # gagal dan miner tidak ter-pin. curl membaca respons yang sama
+    # dengan utuh; urllib tetap jadi fallback.
+    try:
+        r = subprocess.run(["curl", "-sS", "-m", "25", "--retry", "2",
+                            "-H", "user-agent: flop-supervisor/1.0",
+                            "https://flopmesh.com/api/miners"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout).get("data", [])
+    except Exception:
+        pass
+    req = urllib.request.Request("https://flopmesh.com/api/miners",
+        headers={"user-agent": "flop-supervisor/1.0"})
+    return json.load(urllib.request.urlopen(req, timeout=20)).get("data", [])
+
+def spend_args():
+    escrow = str(load_state().get("escrow", ESCROW))
+    args = list(SPEND_ARGS); args[1] = escrow; return args
+def spend_cmd(slot, miner=None):
+    cmd = ["node", "spend_multiturn.mjs", *spend_args(), "--journal", journal_path(slot)]
+    if miner: cmd += ["--miner", miner]
+    return cmd
+
+def worker(slot):
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            st = load_state()
+            if slot >= int(st.get("maxParallel", 1)):
+                time.sleep(60); continue
+            ext = external_process("spend_multiturn.mjs", journal_path(slot))
+            if ext:
+                log(f"w{slot} spend eksternal pid={ext} masih jalan (orphan supervisor lama); tunggu, tidak resume dobel")
+                time.sleep(30); continue
+            pending = journal_pending(slot)
+            # Circuit breaker pauses NEW opens only; a journal-proven
+            # channel must keep resuming or it expires unsettled
+            # (observed 2026-12-22 w2 blocked behind stopUntil).
+            if not pending and time.time() < st.get("stopUntil", 0):
+                time.sleep(300); continue
+            if pending:
+                # Resume close segera; journal lama slot0 tanpa --journal custom
+                cmd = spend_cmd(slot) if pending == journal_path(slot) else \
+                    ["node", "spend_multiturn.mjs", *spend_args()]
+                ec, text = run_segment(f"resume-w{slot}", cmd, timeout=3600)
+                r = parse_spend(text); r.update({"kind": "resume", "slot": slot, "exit": ec})
+                settled = bool(r["settleTx"]) and ec == 0
+                with state_lock:
+                    st = load_state()
+                    if settled and r["voucherTotal"] is not None:
+                        r["voucherThisChannel"] = round(r["voucherTotal"] - st.get("lastVoucherTotal", 0), 6)
+                        st["lastVoucherTotal"] = r["voucherTotal"]
+                        st["channelsSettled"] = st.get("channelsSettled", 0) + 1
+                        st["consecFail"] = 0
+                    save_state(st)
+                metric(r)
+                if settled:
+                    log(f"w{slot} resume settle Gn={r['totalGn']} voucherTotal={r['voucherTotal']}")
+                    claim_now("settle")
+                    continue
+                if r["allowanceImpossible"]:
+                    log(f"w{slot} channel expired allowance impossible: clear journal")
+                    run_segment(f"clear-w{slot}", cmd + ["--clear-pending", "--dry-run"], timeout=300)
+                    with state_lock:
+                        st = load_state()
+                        st["channelsFailed"] = st.get("channelsFailed", 0) + 1
+                        st["consecFail"] = st.get("consecFail", 0) + 1
+                        if st["consecFail"] >= 2:
+                            st["stopUntil"] = time.time() + 3600; st["consecFail"] = 0
+                            log("circuit breaker: pause opens 1 jam")
+                        save_state(st)
+                    continue
+                log(f"w{slot} resume belum settle, retry 60s")
+                time.sleep(60); continue
+            # Miner availability gate: escrow target hanya ke miner
+            # minEscrow <= escrow DAN cap cukup untuk allowance Gn target
+            # (snapshotCap ~ cap_gflops/32; Gn target harus tercapai dengan
+            # margin close 650 blok sebelum maxDuration habis).
+            escrow = float(load_state().get("escrow", ESCROW))
+            chosen_miner = None
+            try:
+                data = fetch_miners()
+                # Miner yang lagi diban script (close timeout 60m) jangan
+                # dipilih: spend memfilter mereka, attempt terbuang 120s
+                # (observed 2026-12-22 w0 -> m58/m60 banned).
+                try:
+                    bans = json.load(open(f"{FLOP_DIR}/miner-bans.json"))
+                except Exception:
+                    bans = {}
+                now_ms = time.time() * 1000
+                banned = {k.lower() for k, v in bans.items()
+                          if isinstance(v, (int, float)) and v > now_ms}
+                ready = [m for m in data if m.get("ready") and not m.get("gasPaused")
+                         and m.get("capacity_free_slots", 0) >= 2 and m.get("waiting", 0) == 0
+                         and str(m.get("miner", "")).lower() not in banned]
+                # API maxDurationSeconds bukan signed offer maxDuration
+                # (m62: API 1200, offer 3600); script yang enforce offer
+                # >= --max-duration. Gate di sini cukup cap allowance.
+                suitable = [m for m in ready if float(m.get("minEscrowFlop", 9)) <= escrow
+                            and (m.get("cap_gflops", 0) / 32) * (2400 - CLOSE_MARGIN_BLOCKS) >= GN_TARGET]
+                suitable.sort(key=lambda m: (-m.get("cap_gflops", 0), -m.get("maxDurationSeconds", 0)))
+                lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
+                if not suitable:
+                    log(f"w{slot} tidak ada miner cocok escrow={escrow} (minEscrow terendah={lowest}); tunggu 10m")
+                    metric({"kind": "miner-gate", "escrow": escrow, "lowestMinEscrow": lowest, "ready": len(ready)})
+                    time.sleep(600); continue
+                # Prefer API maxDuration >= 2400 bila ada. API bukan signed
+                # offer (m20 API 1200, offer bisa 3600), jadi miner API
+                # <2400 tidak dibuang total: script tetap enforce offer
+                # maxDuration >= --max-duration 2400 sebelum escrow lock.
+                long_dur = [m for m in suitable if m.get("maxDurationSeconds", 0) >= 2400]
+                pool = long_dur or suitable
+                pick = pool[(slot + attempt) % len(pool)]
+                chosen_miner = pick.get("miner")
+                log(f"w{slot} miner dipilih {pick.get('endpoint')} minEscrow={pick.get('minEscrowFlop')} "
+                    f"cap={pick.get('cap_gflops')} maxDur={pick.get('maxDurationSeconds')} "
+                    f"({len(suitable)} miner cocok escrow={escrow}, {len(long_dur)} API maxDur>=2400)")
+            except Exception as e:
+                log(f"w{slot} miner gate check gagal ({e}); lanjut ke spend (filter script tetap jalan)")
+            # Reserve gate + stagger open
+            with open_lock:
+                bal = balance()
+                if bal is None:
+                    time.sleep(120); continue
+                cost = channel_cost(escrow)
+                if bal - cost < RESERVE:
+                    log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (escrow {escrow}); claim dulu")
+                    need_claim = True
+                else:
+                    need_claim = False
+                    log(f"w{slot} open channel balance={bal:.4f} reserve={RESERVE}")
+                    # Jalankan spend di thread ini tapi lepas open_lock setelah
+                    # journal confirmed terdeteksi oleh monitor thread.
+                    proc_holder = {}
+                    def run_spend():
+                        proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner), timeout=5400)
+                    t = threading.Thread(target=run_spend, daemon=True); t.start()
+                    # Tunggu journal confirmed / proses selesai sebelum open
+                    # berikutnya, tanpa batas waktu: melepas lock saat open
+                    # outcome belum terbukti melanggar invariant nonce
+                    # (observed 2026-12-22, open unknown >240s).
+                    while True:
+                        if not t.is_alive(): break
+                        try:
+                            j = json.load(open(journal_path(slot)))
+                            if j.get("state") == "confirmed" and j.get("channelId"):
+                                log(f"w{slot} channel open {j['channelId']} miner={j.get('endpoint')} "
+                                    f"escrow={j.get('escrow')} balance={bal:.4f}")
+                                metric({"kind": "channel-open", "slot": slot,
+                                        "channelId": j["channelId"], "miner": j.get("miner"),
+                                        "endpoint": j.get("endpoint"), "escrow": j.get("escrow"),
+                                        "balance": round(bal, 4)})
+                                break
+                        except Exception: pass
+                        time.sleep(5)
+            if need_claim:
+                if not claim_now("reserve"):
+                    time.sleep(300)
+                continue
+            t.join()
+            ec, text = proc_holder["res"]
+            r = parse_spend(text); r.update({"kind": "spend", "slot": slot, "exit": ec,
+                "recipe": "30k-repeat-8turn-max8"})
+            settled = bool(r["settleTx"]) and ec == 0
+            with state_lock:
+                st = load_state()
+                if settled and r["voucherTotal"] is not None:
+                    r["voucherThisChannel"] = round(r["voucherTotal"] - st.get("lastVoucherTotal", 0), 6)
+                    st["lastVoucherTotal"] = r["voucherTotal"]
+                    st["channelsSettled"] = st.get("channelsSettled", 0) + 1
+                    st["consecFail"] = 0
+                save_state(st)
+            metric(r)
+            if settled:
+                log(f"w{slot} settle channel={r.get('channelId')} turns={r['turnsOk']} Gn={r['totalGn']} voucherThis={r.get('voucherThisChannel')} total={r['voucherTotal']} bal {r['balanceBefore']}->{r['balanceAfter']}")
+                claim_now("settle")
+                time.sleep(30); continue
+            if r.get("pendingStop"):
+                log(f"w{slot} pending-channel guard (reader lag/paralel penuh), transient retry 180s")
+                time.sleep(180); continue
+            if r["allMinersFailed"] or r["noMiners"]:
+                log(f"w{slot} pre-open gagal (offer/miner), transient retry 120s")
+                time.sleep(120); continue
+            if journal_pending(slot):
+                log(f"w{slot} spend gagal journal pending: loop resume"); continue
+            with state_lock:
+                st = load_state()
+                st["channelsFailed"] = st.get("channelsFailed", 0) + 1
+                st["consecFail"] = st.get("consecFail", 0) + 1
+                if st["consecFail"] >= 2:
+                    st["stopUntil"] = time.time() + 3600; st["consecFail"] = 0
+                    log("circuit breaker: pause opens 1 jam")
+                save_state(st)
+            time.sleep(300)
+        except Exception as e:
+            log(f"w{slot} error: {e!r}"); time.sleep(120)
+
+def main():
+    if not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,64}", ADDR):
+        raise SystemExit("FLOP_ADDRESS wajib diisi alamat SS58 testnet kamu "
+                         "sendiri, mis. FLOP_ADDRESS=5... python3 supervisor.py")
+    if not os.path.exists(PASSPHRASE_FILE):
+        raise SystemExit(f"passphrase file tidak ditemukan: {PASSPHRASE_FILE} "
+                         "(isi FLOP_PASSPHRASE_FILE, file lokal 0600)")
+    os.makedirs(os.path.dirname(LOCK) or ".", exist_ok=True)
+    lockf = open(LOCK, "w")
+    try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("supervisor already running"); return
+    with state_lock:
+        st = load_state()
+        st.setdefault("maxParallel", MAX_PARALLEL)
+        st.setdefault("escrow", ESCROW)
+        st.setdefault("lastVoucherTotal", 0)
+        save_state(st)
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrow={st.get('escrow')} reserve={RESERVE} recipe=30k/8turn/max8")
+    threading.Thread(target=claim_retry_loop, daemon=True).start()
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(MAX_PARALLEL)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+
+if __name__ == "__main__":
+    main()
