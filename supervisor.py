@@ -4,7 +4,9 @@
 Drives this repo's spend_multiturn.mjs / claim_async.mjs workers with
 the recipe defaults: ~30k-token repeat prompt, adaptive 8-8 turns
 (FLOP_MIN_TURNS-FLOP_TURNS), max_tokens 8
-(+ /no_think in the prompt), escrow 0.69 FLOP, up to 3 parallel
+(+ /no_think in the prompt), adaptive escrow tiers
+0.69 -> 0.96 -> 1.18 FLOP (lowest tier with a gate-passing miner
+wins per new channel), up to 3 parallel
 workers, a 5 FLOP balance reserve that is never spent, and a faucet
 refill claim immediately after each settle. Miners are picked per
 worker (minEscrow <= escrow and allowance cap sufficient for the
@@ -25,7 +27,19 @@ Configuration is via environment variables — fill in your own:
   FLOP_PASSPHRASE_FILE   passphrase file read locally, passed to
                          children via stdin only
                          (default: $FLOP_HOME/passphrase)
-  FLOP_ESCROW            escrow per channel (default: 0.69)
+  FLOP_ESCROW_TIERS      comma-separated adaptive escrow tiers,
+                         ascending (default: 0.69,0.96,1.18). Each
+                         new channel uses the lowest tier that has a
+                         miner passing the full gate (minEscrow <=
+                         tier, free slots, maxDuration >= 2400,
+                         floor(cap/32)*(maxDuration-650) >= targetGn).
+                         Escrow is fully distributed at settle
+                         (voucher to agent, remainder to miner/fees),
+                         so a lower tier is better margin for the
+                         same voucher.
+  FLOP_ESCROW            legacy single escrow tier; honored as a
+                         one-tier list when set explicitly and
+                         FLOP_ESCROW_TIERS is unset
   FLOP_MAX_PARALLEL      parallel workers (default: 3)
   FLOP_RESERVE           untouchable balance reserve (default: 5.0)
   FLOP_TURNS             maximum turns per channel (default: 8)
@@ -63,8 +77,42 @@ LOCK = _env("FLOP_SUPERVISOR_LOCK", f"{SUP_DIR}/supervisor.lock")
 PASSPHRASE_FILE = _env("FLOP_PASSPHRASE_FILE", f"{FLOP_DIR}/passphrase")
 ADDR = os.environ.get("FLOP_ADDRESS", "").strip()  # required, your own
 RESERVE = float(os.environ.get("FLOP_RESERVE", "5.0"))
-ESCROW = float(os.environ.get("FLOP_ESCROW", "0.69"))
 MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL", "3"))
+def parse_escrow_tiers_env(env):
+    """Adaptive escrow tiers: each new channel uses the lowest tier
+    with a miner passing the full gate, so cheap miners are used at
+    0.69 when they exist and the farm only pays 0.96/1.18 escrow
+    when the market forces it (escrow is fully distributed at
+    settle, so lower tier = better margin, same voucher).
+    FLOP_ESCROW_TIERS wins; legacy FLOP_ESCROW explicit = one tier.
+    Invalid values refuse to start."""
+    def _one(raw, name):
+        try:
+            value = float(str(raw).strip())
+        except ValueError:
+            raise SystemExit(f"{name} harus angka FLOP positif, dapat: {raw!r}")
+        if not 0 < value <= 10:
+            raise SystemExit(f"{name} harus >0 dan <=10 FLOP, dapat: {raw!r}")
+        return value
+    raw_tiers = env.get("FLOP_ESCROW_TIERS")
+    if raw_tiers is not None and str(raw_tiers).strip() != "":
+        parts = str(raw_tiers).split(",")
+        if len(parts) > 6 or any(part.strip() == "" for part in parts):
+            raise SystemExit(
+                f"FLOP_ESCROW_TIERS harus 1-6 angka terurut naik dipisah koma, dapat: {raw_tiers!r}")
+        tiers = tuple(_one(part, "FLOP_ESCROW_TIERS") for part in parts)
+        if any(b <= a for a, b in zip(tiers, tiers[1:])):
+            raise SystemExit(
+                f"FLOP_ESCROW_TIERS harus terurut naik tanpa duplikat, dapat: {raw_tiers!r}")
+        return tiers
+    raw_single = env.get("FLOP_ESCROW")
+    if raw_single is not None and str(raw_single).strip() != "":
+        return (_one(raw_single, "FLOP_ESCROW"),)
+    return (0.69, 0.96, 1.18)
+
+ESCROW_TIERS = parse_escrow_tiers_env(os.environ)
+ESCROW = ESCROW_TIERS[0]  # lowest tier: defaults + claim gate cost
+
 OPEN_FEE_EST = 1.17  # observed open fee ~1.16-1.17 FLOP (fee multiplier ~100x)
 def channel_cost(escrow):
     # One channel costs escrow + open fee (escrow 0.69 -> ~1.86).
@@ -307,7 +355,7 @@ def claim_now(reason):
             # worker lain. Bila saldo sudah cukup, batalkan claim dan
             # biarkan worker lanjut buka channel (return True supaya
             # tidak kena sleep 300 di jalur need_claim).
-            escrow = float(st.get("escrow", ESCROW))
+            escrow = ESCROW_TIERS[0]  # claim gate: biaya tier terendah, konsisten
             bal = balance()
             decision = claim_gate_decision(reason, bal, escrow)
             if decision == "skip_sufficient":
@@ -346,6 +394,46 @@ def claim_retry_loop():
         if st.get("claimRetry") and time.time() >= st.get("claimPauseUntil", 0):
             claim_now("retry")
 
+
+def miner_passes_gate(m, tier, banned=()):
+    """Gate penuh satu miner untuk satu tier escrow: ready, slot
+    bebas, tidak diban, minEscrow <= tier, window maxDuration >= 2400,
+    dan allowance cap cukup: floor(cap_gflops/32) * (maxDuration-650)
+    >= targetGn min-turn. Miner murah window pendek TIDAK lolos,
+    jadi tidak memicu tier rendah yang channel-nya expire."""
+    try:
+        if not m.get("ready") or m.get("gasPaused"):
+            return False
+        if m.get("capacity_free_slots", 0) < 2 or m.get("waiting", 0) != 0:
+            return False
+        if str(m.get("miner", "")).lower() in banned:
+            return False
+        if float(m.get("minEscrowFlop", 9)) > tier:
+            return False
+        max_dur = int(m.get("maxDurationSeconds", 0))
+        if max_dur < 2400:
+            return False
+        return (int(m.get("cap_gflops", 0)) // 32) * (max_dur - CLOSE_MARGIN_BLOCKS) >= GN_TARGET
+    except Exception:
+        return False
+
+def select_escrow_tier(miners, tiers, banned=()):
+    """Tier terendah yang punya miner lolos gate penuh.
+    Return (tier, pool_terurut_cap, tier_lebih_rendah_yang_dilewati).
+    Tidak ada yang lolos -> (None, [], semua tier): tunggu pasar.
+    Offer live diverifikasi spend sebelum escrow lock; bila offer
+    gagal, retry berikutnya mengevaluasi ulang pasar/tier dari awal,
+    tidak terkunci tier tinggi."""
+    skipped = []
+    for tier in tiers:
+        pool = [m for m in miners if miner_passes_gate(m, tier, banned)]
+        if pool:
+            pool.sort(key=lambda m: (-m.get("cap_gflops", 0),
+                                     -m.get("maxDurationSeconds", 0)))
+            return tier, pool, skipped
+        skipped.append(tier)
+    return None, [], skipped
+
 def fetch_miners():
     # urllib berulang kena IncompleteRead dari flopmesh (teramati
     # 2026-12-22 tiap run watchdog) sehingga gate supervisor selalu
@@ -366,7 +454,7 @@ def fetch_miners():
 
 def spend_args(escrow=None, max_turns=None, min_turns=None):
     if escrow is None:
-        escrow = load_state().get("escrow", ESCROW)
+        escrow = ESCROW_TIERS[0]
     max_turns = TURNS if max_turns is None else max_turns
     min_turns = MIN_TURNS if min_turns is None else min_turns
     return ["--escrow", str(escrow), "--turns", str(max_turns),
@@ -376,8 +464,19 @@ def spend_args(escrow=None, max_turns=None, min_turns=None):
             "--max-duration", "2400", "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(min_turns * GN_PER_TURN),
             "--close-margin-blocks", "650"]
-def spend_cmd(slot, miner=None):
-    cmd = ["node", "spend_multiturn.mjs", *spend_args(), "--journal", journal_path(slot)]
+def journal_escrow(slot):
+    """Escrow channel berjalan/resume dari jurnalnya sendiri; tier
+    adaptif hanya untuk channel BARU, tidak mengubah yang berjalan."""
+    try:
+        with open(journal_path(slot)) as f:
+            return float(json.load(f)["escrow"])
+    except Exception:
+        return ESCROW_TIERS[0]
+
+def spend_cmd(slot, miner=None, escrow=None):
+    if escrow is None:
+        escrow = journal_escrow(slot)
+    cmd = ["node", "spend_multiturn.mjs", *spend_args(escrow), "--journal", journal_path(slot)]
     if miner: cmd += ["--miner", miner]
     return cmd
 
@@ -433,17 +532,14 @@ def worker(slot):
                     continue
                 log(f"w{slot} resume belum settle, retry 60s")
                 time.sleep(60); continue
-            # Miner availability gate: escrow target hanya ke miner
-            # minEscrow <= escrow DAN cap cukup untuk allowance Gn target
-            # (snapshotCap ~ cap_gflops/32; Gn target harus tercapai dengan
-            # margin close 650 blok sebelum maxDuration habis).
-            escrow = float(load_state().get("escrow", ESCROW))
+            # Escrow adaptif: tier terendah yang punya miner lolos
+            # gate penuh. Retry berikutnya (termasuk setelah offer
+            # gagal di spend) mengevaluasi ulang pasar dari tier
+            # terendah, tidak terkunci tier tinggi.
+            escrow = ESCROW_TIERS[0]
             chosen_miner = None
             try:
                 data = fetch_miners()
-                # Miner yang lagi diban script (close timeout 60m) jangan
-                # dipilih: spend memfilter mereka, attempt terbuang 120s
-                # (observed 2026-12-22 w0 -> m58/m60 banned).
                 try:
                     with open(f"{FLOP_DIR}/miner-bans.json") as bf: bans = json.load(bf)
                 except Exception:
@@ -451,33 +547,28 @@ def worker(slot):
                 now_ms = time.time() * 1000
                 banned = {k.lower() for k, v in bans.items()
                           if isinstance(v, (int, float)) and v > now_ms}
-                ready = [m for m in data if m.get("ready") and not m.get("gasPaused")
-                         and m.get("capacity_free_slots", 0) >= 2 and m.get("waiting", 0) == 0
-                         and str(m.get("miner", "")).lower() not in banned]
-                # API maxDurationSeconds bukan signed offer maxDuration
-                # (m62: API 1200, offer 3600); script yang enforce offer
-                # >= --max-duration. Gate di sini cukup cap allowance.
-                suitable = [m for m in ready if float(m.get("minEscrowFlop", 9)) <= escrow
-                            and (m.get("cap_gflops", 0) / 32) * (2400 - CLOSE_MARGIN_BLOCKS) >= GN_TARGET]
-                suitable.sort(key=lambda m: (-m.get("cap_gflops", 0), -m.get("maxDurationSeconds", 0)))
+                tier, pool, skipped = select_escrow_tier(data, ESCROW_TIERS, banned)
+                ready = [m for m in data if m.get("ready") and not m.get("gasPaused")]
                 lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
-                if not suitable:
-                    log(f"w{slot} tidak ada miner cocok escrow={escrow} (minEscrow terendah={lowest}); tunggu 10m")
-                    metric({"kind": "miner-gate", "escrow": escrow, "lowestMinEscrow": lowest, "ready": len(ready)})
+                if tier is None:
+                    log(f"w{slot} tidak ada miner lolos gate di tier {list(ESCROW_TIERS)} "
+                        f"(minEscrow terendah={lowest}); tunggu 10m")
+                    metric({"kind": "miner-gate", "escrowTiers": list(ESCROW_TIERS),
+                            "lowestMinEscrow": lowest, "ready": len(ready)})
                     time.sleep(600); continue
-                # Prefer API maxDuration >= 2400 bila ada. API bukan signed
-                # offer (m20 API 1200, offer bisa 3600), jadi miner API
-                # <2400 tidak dibuang total: script tetap enforce offer
-                # maxDuration >= --max-duration 2400 sebelum escrow lock.
-                long_dur = [m for m in suitable if m.get("maxDurationSeconds", 0) >= 2400]
-                pool = long_dur or suitable
+                escrow = tier
                 pick = pool[(slot + attempt) % len(pool)]
                 chosen_miner = pick.get("miner")
-                log(f"w{slot} miner dipilih {pick.get('endpoint')} minEscrow={pick.get('minEscrowFlop')} "
+                skip_note = (f"tier {skipped} dilewati: 0 miner lolos gate; "
+                             if skipped else "")
+                log(f"w{slot} escrow tier {escrow} dipilih; {skip_note}"
+                    f"miner {pick.get('endpoint')} minEscrow={pick.get('minEscrowFlop')} "
                     f"cap={pick.get('cap_gflops')} maxDur={pick.get('maxDurationSeconds')} "
-                    f"({len(suitable)} miner cocok escrow={escrow}, {len(long_dur)} API maxDur>=2400)")
+                    f"({len(pool)} miner lolos gate tier {escrow})")
             except Exception as e:
-                log(f"w{slot} miner gate check gagal ({e}); lanjut ke spend (filter script tetap jalan)")
+                # Pasar tak terbaca: coba tier terendah tanpa pin miner;
+                # filter spend tetap enforce minEscrow/offer sebelum lock.
+                log(f"w{slot} miner gate check gagal ({e}); coba tier terendah {escrow} via filter spend")
             # Reserve gate + stagger open
             with open_lock:
                 bal = balance()
@@ -494,7 +585,7 @@ def worker(slot):
                     # journal confirmed terdeteksi oleh monitor thread.
                     proc_holder = {}
                     def run_spend():
-                        proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner), timeout=5400)
+                        proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow), timeout=5400)
                     t = threading.Thread(target=run_spend, daemon=True); t.start()
                     # Tunggu journal confirmed / proses selesai sebelum open
                     # berikutnya, tanpa batas waktu: melepas lock saat open
@@ -577,10 +668,11 @@ def main():
     with state_lock:
         st = load_state()
         st.setdefault("maxParallel", MAX_PARALLEL)
-        st.setdefault("escrow", ESCROW)
+        st["escrowTiers"] = list(ESCROW_TIERS)
+        st["escrow"] = ESCROW_TIERS[0]  # tier terendah; per-channel bisa naik adaptif
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrow={st.get('escrow')} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8")
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(MAX_PARALLEL)]
     for t in threads: t.start()

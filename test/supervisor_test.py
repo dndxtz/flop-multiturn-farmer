@@ -111,6 +111,98 @@ class SupervisorStateTest(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=str(env)):
                 self.sup.parse_turns_env(env)
 
+    def _miner(self, name, min_escrow, cap=660175, max_dur=3600, free=5):
+        return {"name": name, "miner": "5" + name.ljust(47, "A"),
+                "endpoint": f"https://{name}.example", "ready": True,
+                "gasPaused": False, "capacity_free_slots": free,
+                "waiting": 0, "cap_gflops": cap,
+                "minEscrowFlop": str(min_escrow),
+                "maxDurationSeconds": max_dur}
+
+    def test_escrow_tiers_env_defaults_and_legacy_single(self):
+        p = self.sup.parse_escrow_tiers_env
+        self.assertEqual(p({}), (0.69, 0.96, 1.18))
+        self.assertEqual(p({"FLOP_ESCROW_TIERS": "0.69,0.96,1.18"}),
+                         (0.69, 0.96, 1.18))
+        self.assertEqual(p({"FLOP_ESCROW_TIERS": "0.5, 1.0"}), (0.5, 1.0))
+        # Legacy FLOP_ESCROW explicit = single tier, still honored.
+        self.assertEqual(p({"FLOP_ESCROW": "1.18"}), (1.18,))
+        # Tiers win over legacy when both set.
+        self.assertEqual(
+            p({"FLOP_ESCROW": "1.18", "FLOP_ESCROW_TIERS": "0.69,1.18"}),
+            (0.69, 1.18))
+
+    def test_escrow_tiers_env_rejects_invalid(self):
+        p = self.sup.parse_escrow_tiers_env
+        for env in ({"FLOP_ESCROW_TIERS": "0"},
+                    {"FLOP_ESCROW_TIERS": "-0.69"},
+                    {"FLOP_ESCROW_TIERS": "1.18,0.69"},   # not ascending
+                    {"FLOP_ESCROW_TIERS": "0.69,0.69"},   # duplicate
+                    {"FLOP_ESCROW_TIERS": "abc"},
+                    {"FLOP_ESCROW_TIERS": "0.69,,1.18"},
+                    {"FLOP_ESCROW_TIERS": "99"},          # unreasonable cap
+                    {"FLOP_ESCROW": "0"},
+                    {"FLOP_ESCROW": "abc"}):
+            with self.assertRaises(SystemExit, msg=str(env)):
+                p(env)
+
+    def test_tier_selection_lowest_gate_passing(self):
+        sel = self.sup.select_escrow_tier
+        tiers = (0.69, 0.96, 1.18)
+        # 0.69 miner passes full gate -> lowest tier.
+        tier, pool, skipped = sel([self._miner("mA", 0.45)], tiers)
+        self.assertEqual(tier, 0.69); self.assertEqual(len(pool), 1)
+        self.assertEqual(skipped, [])
+        # Only 0.96 passes -> 0.96, 0.69 skipped with reason.
+        tier, pool, skipped = sel([self._miner("mB", 0.96)], tiers)
+        self.assertEqual(tier, 0.96); self.assertEqual(skipped, [0.69])
+        # Only 1.18 passes -> 1.18.
+        tier, pool, skipped = sel([self._miner("mC", 1.18)], tiers)
+        self.assertEqual(tier, 1.18); self.assertEqual(skipped, [0.69, 0.96])
+        # Nobody passes -> wait (None), all tiers skipped.
+        tier, pool, skipped = sel([self._miner("mD", 2.8)], tiers)
+        self.assertIsNone(tier); self.assertEqual(pool, [])
+        self.assertEqual(skipped, [0.69, 0.96, 1.18])
+
+    def test_cheap_short_window_miner_does_not_trigger_low_tier(self):
+        sel = self.sup.select_escrow_tier
+        tiers = (0.69, 0.96, 1.18)
+        cheap_short = self._miner("mCheap", 0.45, max_dur=1200)
+        tier, pool, skipped = sel([cheap_short], tiers)
+        self.assertIsNone(tier)  # window pendek: bukan alasan tier rendah
+        # Cheap short + 1.18 long: tier naik ke 1.18, bukan terkunci murah.
+        tier, pool, skipped = sel(
+            [cheap_short, self._miner("mLong", 1.18)], tiers)
+        self.assertEqual(tier, 1.18)
+        self.assertEqual([m["name"] for m in pool], ["mLong"])
+
+    def test_tier_gate_cap_free_and_banned(self):
+        sel = self.sup.select_escrow_tier
+        tiers = (0.69, 0.96, 1.18)
+        # Cap too small: floor(80000/32)*(3600-650) = 7,375,000 < 8,671,664.
+        tier, _, _ = sel([self._miner("mCap", 0.45, cap=80000)], tiers)
+        self.assertIsNone(tier)
+        # No free slots.
+        tier, _, _ = sel([self._miner("mFull", 0.45, free=1)], tiers)
+        self.assertIsNone(tier)
+        # Banned miner excluded.
+        m = self._miner("mBan", 0.45)
+        tier, _, _ = sel([m], tiers, banned={m["miner"].lower()})
+        self.assertIsNone(tier)
+
+    def test_reserve_and_claim_gate_per_tier(self):
+        # Reserve gate follows selected tier: reserve 5 + tier + fee 1.17.
+        self.assertAlmostEqual(self.sup.channel_cost(0.69), 1.86)
+        self.assertAlmostEqual(self.sup.channel_cost(0.96), 2.13)
+        self.assertAlmostEqual(self.sup.channel_cost(1.18), 2.35)
+        d = self.sup.claim_gate_decision
+        # Balance 6.90 covers lowest tier -> no claim needed.
+        self.assertEqual(d("reserve", 6.90, 0.69), "skip_sufficient")
+        # Same balance would not cover the 1.18 tier cost.
+        self.assertEqual(d("reserve", 6.90, 1.18), "run")
+        # Claim gate uses lowest tier: large balance never claims.
+        self.assertEqual(d("reserve", 161.4, 0.69), "skip_sufficient")
+
     def test_spend_args_carry_adaptive_turns_min_gate(self):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
         self.assertEqual(args[args.index("--turns") + 1], "16")
