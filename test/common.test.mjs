@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
-  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, claimDecision,
+  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
-  isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg, offerSupportsTurns,
+  isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   parseFlopToRaw, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
@@ -158,6 +158,50 @@ test('claim decision mirrors SDK outcome model', () => {
   }
 });
 
+test('claim reconcile re-POST decision (identical nonce, idempotent)', () => {
+  // Official SDK/llms.txt: repeating the identical address+nonce+signature
+  // POST is idempotent and never pays twice; a fresh nonce is only for
+  // after a final outcome. With a saved receipt whose status endpoint is
+  // stuck on gateway 502s, one identical re-POST per session reconciles.
+  const txHash = '0x' + 'a'.repeat(64);
+  const receipt = '0x' + 'b'.repeat(32);
+  // Valid success payload -> success (with or without included/finalized).
+  assert.equal(claimReconcileDecision(200, { success: true, amount: 10, txHash, status: 'finalized' }), 'success');
+  assert.equal(claimReconcileDecision(200, { success: true, amount: 10, txHash }), 'success');
+  // Incomplete success is ambiguous: keep polling the saved receipt.
+  assert.equal(claimReconcileDecision(200, { success: true }), 'poll');
+  // 202 pending with a valid receipt -> save receipt, keep polling.
+  assert.equal(claimReconcileDecision(202, { status: 'pending', success: false, receipt }), 'pending');
+  // 202 with an invalid/missing receipt -> keep polling the saved receipt.
+  assert.equal(claimReconcileDecision(202, { status: 'pending', success: false }), 'poll');
+  assert.equal(claimReconcileDecision(202, { status: 'pending', success: false, receipt: 'nope' }), 'poll');
+  // Definitive unpaid -> fresh nonce.
+  assert.equal(claimReconcileDecision(502, { reason: 'transfer_failed' }), 'fresh_nonce');
+  assert.equal(claimReconcileDecision(503, { reason: 'transfer_preparation_failed' }), 'fresh_nonce');
+  assert.equal(claimReconcileDecision(409, { reason: 'nonce_reused' }), 'fresh_nonce');
+  // Busy lanes never advance the nonce while a receipt exists.
+  // queue:"busy" (attempt not forwarded) and signing_held (nothing
+  // reserved) repeat the identical re-POST after exact Retry-After
+  // within the tries budget — the live POST route answers definitively
+  // while the receipt-status route stays gateway-502 (2026-12-22), so
+  // locking into 20m status polling would block the working retry lane.
+  assert.equal(claimReconcileDecision(503, { reason: 'faucet_busy', queue: 'busy' }), 'busy_queue');
+  assert.equal(claimReconcileDecision(503, { reason: 'signing_held' }), 'busy_same');
+  // faucet_busy without queue:"busy" may have recorded the nonce: poll.
+  assert.equal(claimReconcileDecision(503, { reason: 'faucet_busy' }), 'poll');
+  // Rate limited -> stop.
+  assert.equal(claimReconcileDecision(429, {}), 'rate_limited');
+  // Gateway/other 5xx/network/unknown -> keep polling, state intact.
+  assert.equal(claimReconcileDecision(502, { error: 'origin_bad_gateway' }), 'poll');
+  assert.equal(claimReconcileDecision(503, { reason: 'something_else' }), 'poll');
+  assert.equal(claimReconcileDecision(504, {}), 'poll');
+  assert.equal(claimReconcileDecision(500, {}), 'poll');
+  assert.equal(claimReconcileDecision(408, {}), 'poll');
+  assert.equal(claimReconcileDecision(0, { error: 'timeout' }), 'poll');
+  // A 4xx on the identical re-POST must not clear a saved receipt.
+  assert.equal(claimReconcileDecision(403, { reason: 'agent_spend_missing' }), 'poll');
+});
+
 test('claim nonce advancement and receipt/genesis validation', () => {
   assert.equal(nextClaimNonce('100', 'busy_nonce', 50), '101');
   assert.equal(nextClaimNonce('100', 'fresh_nonce', 5000), '5000');
@@ -207,7 +251,7 @@ test('atomic state write/read roundtrip with 0600', () => {
   const file = path.join(dir, 'nested', 'state.json');
   atomicWriteJson(file, { hello: 'world' });
   assert.deepEqual(readJsonSafe(file), { hello: 'world' });
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600); // NTFS has no POSIX mode bits
   assert.equal(readJsonSafe(path.join(dir, 'missing.json')), null);
 });
 
@@ -229,7 +273,7 @@ test('claim nonce resume matching (legacy state format)', () => {
   const receipt = '0x' + 'd'.repeat(32);
   saveClaimState(file, { address: '5Addr', nonce: '12345', attempts: 19, receipt });
   assert.equal(loadClaimState(file).receipt, receipt);
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600); // NTFS has no POSIX mode bits
 });
 
 test('farm checkpoint resume matching', () => {
@@ -252,4 +296,137 @@ test('dossier size is measured and stable', () => {
   assert.equal(INITIAL_CONTEXT.length, 38889);
   assert.equal(PROMPTS.length, 28);
   assert.ok(PROMPTS[0].startsWith(INITIAL_CONTEXT));
+});
+
+test('miner ranking prefers allowance cap over cap_gflops/load', () => {
+  const rows = [
+    miner({
+      miner: '5BigGflopsLowAllowance', endpoint: 'https://big.example.com',
+      cap_gflops: 200000, allowanceCapGnPerBlock: 7000, in_progress: 1,
+    }),
+    miner({
+      miner: '5HighAllowance', endpoint: 'https://allow.example.com',
+      cap_gflops: 150000, allowanceCapGnPerBlock: 12000, in_progress: 8,
+    }),
+  ];
+  const ranked = filterAndRankMiners(rows, { maxEscrow: 0.55 });
+  assert.equal(ranked[0].miner, '5HighAllowance');
+});
+
+test('candidateOrder prefers --miner but falls through to ranked miners', () => {
+  const ranked = [{ miner: '5A' }, { miner: '5B' }, { miner: '5C' }];
+  // Preferred first, others still tried in the same run on pre-open failure.
+  assert.deepEqual(candidateOrder(ranked, '5B').map((m) => m.miner), ['5B', '5A', '5C']);
+  // Preferred banned/filtered out of the pool: ranked miners still tried
+  // (observed 2026-12-22: forced banned miner gave zero candidates).
+  assert.deepEqual(candidateOrder(ranked, '5Banned').map((m) => m.miner), ['5A', '5B', '5C']);
+  assert.deepEqual(candidateOrder(ranked, null, 2).map((m) => m.miner), ['5A', '5B']);
+});
+
+test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () => {
+  const { claimWaitMs } = await import('../lib/common.mjs');
+  assert.equal(claimWaitMs({ retryAfterSec: 27, defaultWaitSec: 30, minWaitSec: 15 }), 27000);
+  assert.equal(claimWaitMs({ retryAfterSec: 22, defaultWaitSec: 30, minWaitSec: 15 }), 22000);
+  assert.equal(claimWaitMs({ retryAfterSec: 0, defaultWaitSec: 30, minWaitSec: 15 }), 30000);
+  assert.equal(claimWaitMs({ retryAfterSec: 5, defaultWaitSec: 30, minWaitSec: 15 }), 15000);
+});
+
+test('finalized saved claim nonce is not reused', () => {
+  const r = resolveClaimNonce({ saved: { address: 'A', nonce: '123', attempts: 9, finalized: true }, address: 'A', now: 999 });
+  assert.equal(r.nonce, '999');
+  assert.equal(r.reused, false);
+});
+
+import { buildRepeatPrompt } from '../lib/dossier.mjs';
+test('repeat prompt targets ~30k tokens with /no_think', () => {
+  const p = buildRepeatPrompt(30000);
+  assert.ok(p.length > 95_000 && p.length < 105_000, `chars=${p.length}`);
+  assert.ok(p.includes('/no_think'));
+});
+
+import { fetchVoucherTotals, parseVoucherTotals } from '../lib/common.mjs';
+test('voucher totals parse reader streams exactly', () => {
+  const t = parseVoucherTotals({ streams: [
+    { totalUnits: '396844720000000025', mints: 4 },
+  ] });
+  assert.equal(t.unitsRaw, 396844720000000025n);
+  assert.equal(t.mints, 4);
+  assert.equal(parseVoucherTotals({}), null);
+  assert.equal(parseVoucherTotals(null), null);
+});
+
+test('voucher fetch falls back across readers and retries, never silently empty', async () => {
+  const calls = [];
+  const fetchJson = async (url) => {
+    calls.push(url);
+    if (url.startsWith('https://reader-a')) throw new Error('HTTP 503');
+    return { streams: [{ totalUnits: '173433280000000008', mints: 1 }] };
+  };
+  const t = await fetchVoucherTotals({
+    readers: ['https://reader-a/', 'https://reader-b'], address: 'ADDR',
+    fetchJson, attempts: 2, delayMs: 0, sleep: async () => {},
+  });
+  assert.equal(t.unitsRaw, 173433280000000008n);
+  assert.equal(t.reader, 'https://reader-b');
+  assert.ok(calls[0].includes('/api/accounts/ADDR/vouchers'));
+
+  await assert.rejects(
+    fetchVoucherTotals({
+      readers: ['https://reader-a'], address: 'ADDR',
+      fetchJson: async () => { throw new Error('HTTP 502'); },
+      attempts: 2, delayMs: 0, sleep: async () => {},
+    }),
+    /voucher fetch failed.*HTTP 502/,
+  );
+});
+
+
+test('claim receipt polling survives transient gateway failures', () => {
+  // Regression 2026-12-22: saved-receipt status poll returned HTTP 502
+  // and the claim exited in ~5s instead of polling the same receipt.
+  for (const status of [0, 202, 408, 429, 500, 502, 503, 504]) {
+    assert.equal(claimPollDecision(status, { error: 'http_' + status }), 'continue', String(status));
+  }
+  assert.equal(claimPollDecision(503, { reason: 'faucet_busy', queue: 'busy' }), 'continue');
+  // Definitive outcomes return immediately.
+  assert.equal(claimPollDecision(502, { reason: 'transfer_failed' }), 'return');
+  assert.equal(claimPollDecision(403, { reason: 'agent_spend_missing' }), 'return');
+  assert.equal(claimPollDecision(200, {
+    success: true, amount: 10, status: 'finalized', txHash: '0x' + 'a'.repeat(64),
+  }), 'return');
+  // Exact Retry-After, no added wait/cap; default cadence otherwise.
+  assert.equal(claimPollWaitMs({ retryAfterSec: 27 }), 27000);
+  assert.equal(claimPollWaitMs({ retryAfterSec: 90 }), 90000);
+  assert.equal(claimPollWaitMs({ retryAfterSec: 0 }), 3000);
+});
+
+test('miner allowance gate requires Gn target plus close margin', () => {
+  const targetGn = 8_671_664;
+  assert.equal(recipeTargetGn({ turns: 8, promptTokens: 30000, repeatPrompt: true }), targetGn);
+  assert.equal(recipeTargetGn({ turns: 8, promptTokens: 30000, repeatPrompt: false }), 0);
+  // Binding ratio cap_gflops/32 (167818 -> 5244), not the old /20 proxy.
+  assert.equal(allowanceCapEstimate({ cap_gflops: 167818 }), 5244);
+  // m56/m58 class: 5244 * (2400-650) = 9,177,000 >= target.
+  assert.equal(minerAllowanceGate({ cap_gflops: 167818 }, {
+    targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+  }).ok, true);
+  // m49 class opened 2026-12-22: cap 76974 -> 2405/block cannot cover
+  // 8 turns even at full duration, let alone with close margin.
+  const low = minerAllowanceGate({ cap_gflops: 76974 }, {
+    targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+  });
+  assert.equal(low.ok, false);
+  assert.equal(low.capGnPerBlock, 2405);
+  // Exactly covering target at expiry is not enough.
+  assert.equal(minerAllowanceGate({ cap_gflops: 115600 }, {
+    targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+  }).ok, false);
+  // Filter applies the gate to fallback candidates too.
+  const rows = [
+    miner({ miner: '5LowCap', cap_gflops: 76974, endpoint: 'https://low.example.com', minEscrowFlop: 1.18 }),
+    miner({ miner: '5HighCap', cap_gflops: 167818, endpoint: 'https://high.example.com', minEscrowFlop: 1.18 }),
+  ];
+  assert.deepEqual(filterAndRankMiners(rows, {
+    maxEscrow: 1.18, targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+  }).map((m) => m.miner), ['5HighCap']);
 });

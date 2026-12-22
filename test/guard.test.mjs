@@ -2,7 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   preflightDecision, extractTxHash, reconcileDecision, circuitBreakerDecision,
+  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate, pendingChannelDecision,
 } from '../lib/guard.mjs';
+import { getConfig, resolveSessionTimeoutMs } from '../lib/common.mjs';
+import { txScanRange } from '../lib/reconcile.mjs';
 import { saveFarmState, loadFarmState, farmResumeGate } from '../lib/state.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -29,6 +32,105 @@ test('preflight skip flag bypasses but reports skipped failures', () => {
   assert.equal(d.ok, true);
   assert.equal(d.skipped, true);
   assert.equal(d.failures.length, 3);
+});
+
+test('preflight accepts healthy HTTPS RPC when WSS is down', () => {
+  const d = preflightDecision({ wssOk: false, httpsOk: true, readerOk: true, faucetReady: true });
+  assert.equal(d.ok, true);
+  assert.equal(d.rpcVia, 'https');
+  assert.equal(preflightDecision({ wssOk: false, httpsOk: false, readerOk: true, faucetReady: true }).ok, false);
+});
+
+test('preflight resume of proven-open channel is not blocked by faucet or reader', () => {
+  const d = preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: false, faucetReady: false, resume: true,
+  });
+  assert.equal(d.ok, true);
+  assert.equal(d.warnings.length, 2);
+  // But resume still fail-closed when no RPC leg is proven healthy.
+  assert.equal(preflightDecision({
+    wssOk: false, httpsOk: false, readerOk: true, faucetReady: true, resume: true,
+  }).ok, false);
+});
+
+test('preflight faucet is warning when balance covers escrow + fee buffer', () => {
+  const d = preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: true, faucetReady: false,
+    balanceSufficient: true,
+  });
+  assert.equal(d.ok, true);
+  assert.equal(d.warnings.length, 1);
+  // Insufficient/unknown balance: faucet still blocks (claim lane needed).
+  assert.equal(preflightDecision({
+    wssOk: true, readerOk: true, faucetReady: false, balanceSufficient: false,
+  }).ok, false);
+  // Reader and RPC remain fail-closed even when balance is sufficient.
+  assert.equal(preflightDecision({
+    wssOk: true, readerOk: false, faucetReady: false, balanceSufficient: true,
+  }).ok, false);
+  assert.equal(preflightDecision({
+    wssOk: false, httpsOk: false, readerOk: true, faucetReady: false, balanceSufficient: true,
+  }).ok, false);
+});
+
+test('preflight reader down is warning when chain storage proves open channels', () => {
+  const d = preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: false, chainOk: true,
+    faucetReady: false, balanceSufficient: true,
+  });
+  assert.equal(d.ok, true);
+  assert.ok(d.warnings.some((w) => /reader/i.test(w)));
+  // Both reader and chain storage down: fail-closed, no escrow blind.
+  assert.equal(preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: false, chainOk: false,
+    faucetReady: true, balanceSufficient: true,
+  }).ok, false);
+  assert.equal(preflightDecision({
+    wssOk: false, httpsOk: true, readerOk: false, chainOk: null,
+    faucetReady: true, balanceSufficient: true,
+  }).ok, false);
+});
+
+test('channelAffordable uses escrow + observed fee buffer', () => {
+  const escrow = 55n * F / 100n;
+  assert.equal(channelAffordable({ balanceRaw: 18645n * F / 10000n, escrowRaw: escrow }), true);
+  assert.equal(channelAffordable({ balanceRaw: F, escrowRaw: escrow }), false);
+  assert.equal(channelAffordable({ balanceRaw: null, escrowRaw: escrow }), false);
+});
+
+test('spend balance gate does not block journal resume (escrow already locked)', () => {
+  const escrow = 55n * F / 100n;
+  assert.equal(spendBalanceGate({ balanceRaw: 15n * F / 100n, escrowRaw: escrow, resume: true }).ok, true);
+  assert.equal(spendBalanceGate({ balanceRaw: 15n * F / 100n, escrowRaw: escrow, resume: false }).ok, false);
+  assert.equal(spendBalanceGate({ balanceRaw: 2n * F, escrowRaw: escrow, resume: false }).ok, true);
+});
+
+test('default channel duration leaves room for session-open stalls', () => {
+  assert.equal(DEFAULT_MAX_DURATION_SECONDS, 1800);
+});
+
+test('default RPC profile falls back WSS then HTTPS; env override wins', () => {
+  assert.deepEqual(getConfig({}).rpcs, [
+    'wss://testnet.flop.network', 'https://testnet.flop.network',
+  ]);
+  assert.deepEqual(getConfig({ FLOP_RPC_URLS: 'https://only.example' }).rpcs, ['https://only.example']);
+});
+
+test('session timeout budget defaults longer and is configurable/clamped', () => {
+  assert.equal(resolveSessionTimeoutMs({}), 300_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: '120000' }), 120_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: '120000' }, 450_000), 450_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: '1' }), 60_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: '99999999' }), 900_000);
+  assert.equal(resolveSessionTimeoutMs({ FLOP_SESSION_TIMEOUT_MS: 'junk' }), 300_000);
+});
+
+test('stage retry only for transient timeout/network within budget', () => {
+  const timeout = new Error('The operation was aborted due to timeout');
+  assert.equal(stageRetryDecision({ error: timeout, elapsedMs: 61_000, budgetMs: 300_000 }).retry, true);
+  assert.equal(stageRetryDecision({ error: timeout, elapsedMs: 300_000, budgetMs: 300_000 }).retry, false);
+  assert.equal(stageRetryDecision({ error: new Error('invalid signature'), elapsedMs: 1_000, budgetMs: 300_000 }).retry, false);
+  assert.equal(stageRetryDecision({ error: new Error('fetch failed ECONNRESET'), elapsedMs: 1_000, budgetMs: 300_000 }).retry, true);
 });
 
 test('extractTxHash finds hash in timeout error', () => {
@@ -118,4 +220,132 @@ test('farm state persists pendingOpen + stopReason; resume must reconcile first'
   assert.equal(farmResumeGate(s).action, 'reconcile_first');
   assert.equal(farmResumeGate({ status: 'running' }).action, 'run');
   assert.equal(farmResumeGate(null).action, 'run');
+});
+
+import {
+  ALLOWANCE_SAFE_BLOCKS, allowanceCapTargetGn, allowanceDecision,
+  effectiveTurnTarget, formatChannelWindow, preTurnCapDecision,
+  shouldBanMinerForCloseFailure,
+} from '../lib/guard.mjs';
+
+test('close failure bans miner only when miner is the problem', () => {
+  assert.equal(shouldBanMinerForCloseFailure('cooperative close timeout 600s'), true);
+  assert.equal(shouldBanMinerForCloseFailure('miner has no cooperative submitter'), true);
+  // Our WSS leg dying mid-close (2026-12-22 w1) must not ban the miner.
+  assert.equal(shouldBanMinerForCloseFailure('cooperative close and reconciliation failed: WebSocket is not connected'), false);
+  assert.equal(shouldBanMinerForCloseFailure('API-WS disconnected 1006 Abnormal Closure'), false);
+  assert.equal(shouldBanMinerForCloseFailure('cooperative close and reconciliation failed'), false);
+});
+
+test('allowance-safe turn target fits cap x 650 blocks (observed channels)', () => {
+  assert.equal(ALLOWANCE_SAFE_BLOCKS, 650n);
+  assert.equal(allowanceCapTargetGn(8390n), 5_453_500n);
+  assert.equal(allowanceCapTargetGn(7419n), 4_822_350n);
+  // Observed averages: 9,134,131/25 and 8,771,883/24.
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 8390n, avgGnPerTurn: 365_365n }), 14);
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 7419n, avgGnPerTurn: 365_495n }), 13);
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 0n, avgGnPerTurn: 365_365n }), 25);
+});
+
+test('pre-turn brake stops before exceeding cap x 650, not cap x 1200', () => {
+  const stop = preTurnCapDecision({ turnsOk: 14, totalGn: 5_100_000n, snapshotCap: 8390n, currentCap: 9000n });
+  assert.equal(stop.stop, true);
+  assert.equal(stop.capGnPerBlock, 8390n);
+  assert.equal(stop.targetGn, 5_453_500n);
+  const go = preTurnCapDecision({ turnsOk: 13, totalGn: 4_700_000n, snapshotCap: 8390n, currentCap: 8390n });
+  assert.equal(go.stop, false);
+  assert.equal(preTurnCapDecision({ turnsOk: 0, totalGn: 0n, snapshotCap: 8390n }).stop, false);
+  assert.equal(preTurnCapDecision({ turnsOk: 3, totalGn: 9_000_000n, snapshotCap: null, currentCap: null }).stop, false);
+});
+
+test('allowance decision is pure chain arithmetic with remaining blocks', () => {
+  const channel = {
+    state: 'Open', openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 1800n,
+    snapshotCap: 8390n, currentCap: 9000n,
+  };
+  const wait = allowanceDecision({ block: 1469n, channel, totalGn: 5_453_500n });
+  assert.equal(wait.status, 'waiting');
+  assert.equal(wait.allowanceGn, 8390n * 469n);
+  assert.equal(wait.remainingBlocks, 181n);
+  const done = allowanceDecision({ block: 1650n, channel, totalGn: 5_453_500n });
+  assert.equal(done.status, 'satisfied');
+  const impossible = allowanceDecision({ block: 1200n, channel, totalGn: 8390n * 1801n });
+  assert.equal(impossible.status, 'impossible');
+  assert.equal(allowanceDecision({ block: 1200n, channel: { ...channel, state: 'Closed' }, totalGn: 1n }).status, 'closed');
+});
+
+test('channel window log carries retirement evidence fields', () => {
+  const line = formatChannelWindow({
+    phase: 'open', block: 1234n, at: '2026-12-21T12:07:11.000Z',
+    channel: {
+      openedAt: 1200n, authoredOpenedAt: 1201n, maxDuration: 1800n,
+      snapshotCap: 8390n, currentCap: 9000n,
+    },
+  });
+  assert.match(line, /phase=open/);
+  assert.match(line, /block=1234/);
+  assert.match(line, /openedAt=1200/);
+  assert.match(line, /authoredOpenedAt=1201/);
+  assert.match(line, /maxDuration=1800/);
+  assert.match(line, /snapshotCap=8390/);
+  assert.match(line, /currentCap=9000/);
+  assert.match(line, /2026-12-21T12:07:11/);
+});
+
+test('custom safeBlocks scales the brake target (voucher experiment knob)', () => {
+  // snapshotCap 5244 observed 2026-12-22: 650 -> ~9 turns, 1000 -> ~14 turns.
+  assert.equal(allowanceCapTargetGn(5244n, 1000n), 5_244_000n);
+  const go = preTurnCapDecision({ turnsOk: 9, totalGn: 3_228_989n, snapshotCap: 5244n, currentCap: 167818n, safeBlocks: 1000n });
+  assert.equal(go.stop, false);
+  assert.equal(go.targetGn, 5_244_000n);
+  const stop = preTurnCapDecision({ turnsOk: 14, totalGn: 5_100_000n, snapshotCap: 5244n, currentCap: 167818n, safeBlocks: 1000n });
+  assert.equal(stop.stop, true);
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 5244n, avgGnPerTurn: 358_776n, safeBlocks: 1000n }), 14);
+});
+
+test('allowance fallback snapshotCap binds when later snapshot reports 0', () => {
+  const channel = { state: 'Open', openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2400n, snapshotCap: 0n, currentCap: 167818n };
+  // 8.54M Gn at cap 5244 needs 1629 blocks; at elapsed 600 still waiting.
+  const wait = allowanceDecision({ block: 1600n, channel, totalGn: 8_540_000n, fallbackSnapshotCap: 5244n });
+  assert.equal(wait.status, 'waiting');
+  assert.equal(wait.capGnPerBlock, 5244n);
+  const done = allowanceDecision({ block: 2630n, channel, totalGn: 8_540_000n, fallbackSnapshotCap: 5244n });
+  assert.equal(done.status, 'satisfied');
+  const expired = allowanceDecision({ block: 3401n, channel, totalGn: 8_540_000n, fallbackSnapshotCap: 5244n });
+  assert.equal(expired.status, 'impossible');
+});
+
+test('pending channel guard allows intended 3 parallel, never blocks resume', () => {
+  // Opening the 3rd parallel channel: 2 workers already open (+1 older
+  // channel awaiting expiry may still read as open) must not stop it.
+  assert.equal(pendingChannelDecision({ recentOpen: 3, maxParallel: 3 }).ok, true);
+  // Beyond intended parallelism (reader lag / runaway) stops new escrow.
+  assert.equal(pendingChannelDecision({ recentOpen: 4, maxParallel: 3 }).ok, false);
+  // Resume of a journal-proven channel is never blocked by the count:
+  // its own channel is one of the open rows.
+  assert.equal(pendingChannelDecision({ recentOpen: 4, maxParallel: 3, resume: true }).ok, true);
+});
+
+test('tx scan range follows journal era, not only last 90 blocks', () => {
+  // Open tx prepared at eraBirth 1798532, head already 1798900: a
+  // last-90-blocks scan can never find it and resume loops unknown.
+  const r = txScanRange({ headNum: 1798900, eraBirth: 1798532, eraPeriod: 64 });
+  assert.ok(r.from <= 1798532 && r.to >= 1798532 + 64, JSON.stringify(r));
+  assert.ok(r.to - r.from <= 160, 'scan stays bounded');
+  const recent = txScanRange({ headNum: 1000 });
+  assert.deepEqual(recent, { from: 911, to: 1000 });
+});
+
+test('allowance decision estimates snapshotCap=currentCap/32 when snapshot is 0 and no journal fallback', () => {
+  // Resume after unknown open: journal never stored snapshotCap and
+  // later snapshots report 0 (observed 2026-12-22, m58/m60). Binding
+  // cap observed = cap_gflops/32 (167818 -> 5244). Without estimate,
+  // cap=currentCap makes allowance instantly satisfied and the
+  // cooperative close hangs on the miner.
+  const channel = { state: 'Open', openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2400n, snapshotCap: 0n, currentCap: 167818n };
+  const wait = allowanceDecision({ block: 1600n, channel, totalGn: 8_671_664n });
+  assert.equal(wait.capGnPerBlock, 5244n);
+  assert.equal(wait.status, 'waiting');
+  const done = allowanceDecision({ block: 2700n, channel, totalGn: 8_671_664n });
+  assert.equal(done.status, 'satisfied');
 });

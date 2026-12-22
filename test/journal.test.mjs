@@ -36,3 +36,50 @@ test('journal: missing evidence -> unknown', () => {
   const d = journalDecision({ journal: J, txStatus: 'unknown', channelId: null, channelState: null, accountNonceNow: null, finalizedBlock: null });
   assert.equal(d.outcome, 'unknown');
 });
+
+import { resumeCheckpointDecision } from '../lib/journal.mjs';
+
+test('checkpoint resume goes to allowance/close, never session-open', () => {
+  const journal = {
+    channelId: '0x' + 'ab'.repeat(32),
+    checkpoint: {
+      stage: 'allowance_close', channelId: '0x' + 'ab'.repeat(32),
+      turnsOk: 14, totalGn: '5100000',
+      finalRoot: '0x' + 'cd'.repeat(32),
+      claimedMeasuredRoot: '0x' + 'ef'.repeat(32),
+    },
+  };
+  const d = resumeCheckpointDecision(journal, journal.channelId);
+  assert.equal(d.mode, 'allowance_close');
+  assert.equal(d.turnsOk, 14);
+  assert.equal(d.totalGn, 5_100_000n);
+  assert.equal(resumeCheckpointDecision(journal, '0x' + '00'.repeat(32)).mode, 'turns');
+  assert.equal(resumeCheckpointDecision({ channelId: journal.channelId }, journal.channelId).mode, 'turns');
+  assert.equal(resumeCheckpointDecision({
+    channelId: journal.channelId,
+    checkpoint: { ...journal.checkpoint, stage: 'turns' },
+  }, journal.channelId).mode, 'turns');
+});
+
+import { retiredCap0Decision } from '../lib/journal.mjs';
+
+test('cap0 + session-open 409 retirement + 0 turns -> retired-cap0, slot freed', () => {
+  const d = retiredCap0Decision({
+    snapshotCap: 0,
+    sessionOpenError: 'https://m52.flopmesh.com/session/open → 409 {"error":"channel retirement requires reconciliation"}',
+    turnsOk: 0, hasCheckpoint: false,
+    channelId: '0x' + '11'.repeat(32), escrow: '0.69', openedAt: 1819302, maxDuration: 3600,
+  });
+  assert.equal(d.retire, true);
+  assert.equal(d.state, 'retired-cap0');
+  assert.equal(d.expiryBlock, 1822902);
+});
+
+test('cap0 alone or 409 with turns/checkpoint never retires', () => {
+  const base = { snapshotCap: 0, turnsOk: 0, hasCheckpoint: false, openedAt: 100, maxDuration: 3600 };
+  assert.equal(retiredCap0Decision({ ...base, sessionOpenError: null }).retire, false);
+  assert.equal(retiredCap0Decision({ ...base, snapshotCap: 5244, sessionOpenError: '409 channel retirement' }).retire, false);
+  assert.equal(retiredCap0Decision({ ...base, turnsOk: 8, sessionOpenError: '409 channel retirement' }).retire, false);
+  assert.equal(retiredCap0Decision({ ...base, hasCheckpoint: true, sessionOpenError: '409 channel retirement' }).retire, false);
+  assert.equal(retiredCap0Decision({ ...base, sessionOpenError: '503 service unavailable' }).retire, false);
+});
