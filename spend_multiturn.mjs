@@ -17,10 +17,10 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  atomicWriteJson, debugLog, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
+  atomicWriteJson, candidateOrder, debugLog, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
   getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, journalDecision, resumeCheckpointDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -640,7 +640,12 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     if (block !== undefined && block !== null) lastKnownBlock = block;
     const journalCap = (readJsonSafe(JOURNAL_PATH) || {}).snapshotCap;
     const decision = allowanceDecision({ block, channel, totalGn, fallbackSnapshotCap: positiveCap(opened.snapshotCap) > 0n ? opened.snapshotCap : journalCap });
-    if (decision.status === 'closed') throw new Error('Channel is no longer Open before settlement');
+    if (decision.status === 'closed') {
+      // Miner settled after a previous close attempt whose response was
+      // lost (e.g. WSS 1006): that is a settle, not a failure loop.
+      console.log('   Channel already closed on-chain — settled by miner.');
+      return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: '(settled-by-miner)' };
+    }
     if (decision.status === 'impossible') {
       throw new Error(`Miner calibration allowance (cap=${decision.capGnPerBlock} * maxDur=${channel.maxDuration}) cannot cover total_Gn=${totalGn}`);
     }
@@ -659,8 +664,12 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     await sleep(6000);
   }
   // Refresh session auth challenge before /session/close (important after long multi-turn runs)
+  // Close over the HTTPS runtime when available: the WSS leg from this
+  // machine disconnects 1006 mid-close (observed 2026-12-22 w1), while
+  // allowance polling already proved the HTTPS leg.
+  const closeRt = httpsRt || rt;
   try {
-    await rt.info(channelId, key);
+    await closeRt.info(channelId, key);
   } catch (reInfoErr) {
     console.log(`   Pre-close info refresh failed (${String(reInfoErr.message).slice(0, 80)}), continuing to close...`);
   }
@@ -672,7 +681,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       let timer;
       try {
         const res = await Promise.race([
-          rt.close(claim, key, scanFrom),
+          closeRt.close(claim, key, scanFrom),
           new Promise((_, rej) => {
             timer = setTimeout(() => rej(new Error('cooperative close timeout 600s')), 600_000);
             timer.unref?.();
@@ -699,9 +708,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     if (snap?.channel && snap.channel.state !== 'Open') {
       console.log(`   Channel is already ${snap.channel.state} on-chain!`);
       settlement = { txHash: '(settled-by-miner)' };
-    } else {
+    } else if (shouldBanMinerForCloseFailure(coopErr.message)) {
       banMiner(target.miner, 60);
       throw new Error('Cooperative close did not finalize within 600s — miner banned 60m, skipping force-settle (cooperative-only mode)');
+    } else {
+      throw new Error(`Cooperative close interrupted by RPC failure (${String(coopErr.message).slice(0, 90)}) — miner not banned, resume will retry close`);
     }
   }
 
@@ -852,7 +863,7 @@ async function main() {
     const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 2400 ? 2
       : Number(m.maxDurationSeconds || 0) >= opts.maxDuration ? 1 : 0;
     const ranked = [...miners].sort((a, b) => durTier(b) - durTier(a));
-    const candidates = result ? [] : (opts.miner ? miners.filter((x) => x.miner === opts.miner) : ranked.slice(0, 12));
+    const candidates = result ? [] : candidateOrder(ranked, opts.miner || null, 12);
   for (const target of candidates) {
       // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
       try {

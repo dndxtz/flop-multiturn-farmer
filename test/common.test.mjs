@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
-  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, claimDecision,
+  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, candidateOrder, claimDecision,
   createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg, offerSupportsTurns,
   parseFlopToRaw, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
@@ -267,6 +267,16 @@ test('miner ranking prefers allowance cap over cap_gflops/load', () => {
   ];
   const ranked = filterAndRankMiners(rows, { maxEscrow: 0.55 });
   assert.equal(ranked[0].miner, '5HighAllowance');
+});
+
+test('candidateOrder prefers --miner but falls through to ranked miners', () => {
+  const ranked = [{ miner: '5A' }, { miner: '5B' }, { miner: '5C' }];
+  // Preferred first, others still tried in the same run on pre-open failure.
+  assert.deepEqual(candidateOrder(ranked, '5B').map((m) => m.miner), ['5B', '5A', '5C']);
+  // Preferred banned/filtered out of the pool: ranked miners still tried
+  // (observed 2026-12-22: forced banned miner gave zero candidates).
+  assert.deepEqual(candidateOrder(ranked, '5Banned').map((m) => m.miner), ['5A', '5B', '5C']);
+  assert.deepEqual(candidateOrder(ranked, null, 2).map((m) => m.miner), ['5A', '5B']);
 });
 
 test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () => {

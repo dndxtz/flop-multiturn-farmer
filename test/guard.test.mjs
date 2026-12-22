@@ -225,7 +225,16 @@ test('farm state persists pendingOpen + stopReason; resume must reconcile first'
 import {
   ALLOWANCE_SAFE_BLOCKS, allowanceCapTargetGn, allowanceDecision,
   effectiveTurnTarget, formatChannelWindow, preTurnCapDecision,
+  shouldBanMinerForCloseFailure,
 } from '../lib/guard.mjs';
+
+test('close failure bans miner only when miner is the problem', () => {
+  assert.equal(shouldBanMinerForCloseFailure('cooperative close timeout 600s'), true);
+  assert.equal(shouldBanMinerForCloseFailure('miner has no cooperative submitter'), true);
+  // Our WSS leg dying mid-close (2026-12-22 w1) must not ban the miner.
+  assert.equal(shouldBanMinerForCloseFailure('cooperative close and reconciliation failed: WebSocket is not connected'), false);
+  assert.equal(shouldBanMinerForCloseFailure('API-WS disconnected 1006 Abnormal Closure'), false);
+});
 
 test('allowance-safe turn target fits cap x 650 blocks (observed channels)', () => {
   assert.equal(ALLOWANCE_SAFE_BLOCKS, 650n);
