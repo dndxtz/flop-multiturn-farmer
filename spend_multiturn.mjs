@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  atomicWriteJson, debugLog, expandHome, filterAndRankMiners, formatFlop, getConfig,
+  atomicWriteJson, debugLog, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
   getPassphrase, numArg, offerSupportsTurns, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
@@ -892,8 +892,10 @@ async function main() {
 
     await sleep(6000);
     const balEnd = await getFreeBalanceRaw(api, address).catch((e) => { debugLog('spend-balance', e); return balStart; });
-    let vou = null;
-    try { vou = await fetchJson(`${READER}/api/accounts/${address}/vouchers`); } catch (e) { debugLog('spend-vouchers', e); }
+    let vou = null; let vouError = null;
+    try {
+      vou = await fetchVoucherTotals({ readers: READERS, address, fetchJson, sleep });
+    } catch (e) { vouError = e; debugLog('spend-vouchers', e); }
 
     console.log('\n================ MULTI-TURN SUMMARY ================');
     console.log(`SS58 Address   : ${address}`);
@@ -903,9 +905,9 @@ async function main() {
     console.log(`Settle TX      : ${result.settleTx}`);
     console.log(`Balance        : ${formatFlop(balStart)} -> ${formatFlop(balEnd)} FLOP`);
     if (vou) {
-      const unitsRaw = (vou.streams || []).reduce((a, s) => a + toRawBigInt(s.totalUnits || 0), 0n);
-      const mints = (vou.streams || []).reduce((a, s) => a + Number(s.mints || 0), 0);
-      console.log(`Total Vouchers : ${formatFlop(unitsRaw, 6)} units (${mints} mints)`);
+      console.log(`Total Vouchers : ${formatFlop(vou.unitsRaw, 6)} units (${vou.mints} mints)`);
+    } else {
+      console.log(`Total Vouchers : unavailable (${String(vouError?.message || vouError)})`);
     }
     console.log('======================================================');
   } finally {

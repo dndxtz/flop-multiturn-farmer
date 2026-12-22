@@ -25,7 +25,7 @@ import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady } from '@polkadot/util-crypto';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  buildChildEnv, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
+  buildChildEnv, debugLog, expandHome, fetchVoucherTotals, formatFlop, getConfig, getPassphrase,
   numArg, parseFlopToRaw, readJsonSafe, toRawBigInt,
 } from './lib/common.mjs';
 import { channelAffordable, circuitBreakerDecision, preflightDecision } from './lib/guard.mjs';
@@ -416,16 +416,19 @@ async function main() {
 
   checkpoint(channelsDone >= opts.channels ? 'completed' : 'stopped');
   const finalBal = (await rpcBalanceRaw(rpcs, address)) ?? 0n;
-  const vou = await fetchJson(`${reader}/api/accounts/${address}/vouchers`);
+  let vou = null; let vouError = null;
+  try {
+    vou = await fetchVoucherTotals({ readers, address, fetchJson, sleep });
+  } catch (e) { vouError = e; debugLog('farm-vouchers', e); }
   console.log('\n================ FARM SUMMARY ================');
   console.log(`SS58 Address   : ${address}`);
   console.log(`Channels OK    : ${channelsDone}`);
   console.log(`Refills OK     : ${claimsDone}`);
   console.log(`Final balance  : ${formatFlop(finalBal)} FLOP`);
   if (vou) {
-    const unitsRaw = (vou.streams || []).reduce((a, s) => a + toRawBigInt(s.totalUnits || 0), 0n);
-    const mints = (vou.streams || []).reduce((a, s) => a + Number(s.mints || 0), 0);
-    console.log(`Total Vouchers : ${formatFlop(unitsRaw, 6)} units (${mints} mints)`);
+    console.log(`Total Vouchers : ${formatFlop(vou.unitsRaw, 6)} units (${vou.mints} mints)`);
+  } else {
+    console.log(`Total Vouchers : unavailable (${String(vouError?.message || vouError)})`);
   }
   console.log('================================================');
 }

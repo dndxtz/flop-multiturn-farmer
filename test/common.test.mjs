@@ -289,3 +289,39 @@ test('repeat prompt targets ~30k tokens with /no_think', () => {
   assert.ok(p.length > 95_000 && p.length < 105_000, `chars=${p.length}`);
   assert.ok(p.includes('/no_think'));
 });
+
+import { fetchVoucherTotals, parseVoucherTotals } from '../lib/common.mjs';
+test('voucher totals parse reader streams exactly', () => {
+  const t = parseVoucherTotals({ streams: [
+    { totalUnits: '396844720000000025', mints: 4 },
+  ] });
+  assert.equal(t.unitsRaw, 396844720000000025n);
+  assert.equal(t.mints, 4);
+  assert.equal(parseVoucherTotals({}), null);
+  assert.equal(parseVoucherTotals(null), null);
+});
+
+test('voucher fetch falls back across readers and retries, never silently empty', async () => {
+  const calls = [];
+  const fetchJson = async (url) => {
+    calls.push(url);
+    if (url.startsWith('https://reader-a')) throw new Error('HTTP 503');
+    return { streams: [{ totalUnits: '173433280000000008', mints: 1 }] };
+  };
+  const t = await fetchVoucherTotals({
+    readers: ['https://reader-a/', 'https://reader-b'], address: 'ADDR',
+    fetchJson, attempts: 2, delayMs: 0, sleep: async () => {},
+  });
+  assert.equal(t.unitsRaw, 173433280000000008n);
+  assert.equal(t.reader, 'https://reader-b');
+  assert.ok(calls[0].includes('/api/accounts/ADDR/vouchers'));
+
+  await assert.rejects(
+    fetchVoucherTotals({
+      readers: ['https://reader-a'], address: 'ADDR',
+      fetchJson: async () => { throw new Error('HTTP 502'); },
+      attempts: 2, delayMs: 0, sleep: async () => {},
+    }),
+    /voucher fetch failed.*HTTP 502/,
+  );
+});
