@@ -234,6 +234,7 @@ test('close failure bans miner only when miner is the problem', () => {
   // Our WSS leg dying mid-close (2026-12-22 w1) must not ban the miner.
   assert.equal(shouldBanMinerForCloseFailure('cooperative close and reconciliation failed: WebSocket is not connected'), false);
   assert.equal(shouldBanMinerForCloseFailure('API-WS disconnected 1006 Abnormal Closure'), false);
+  assert.equal(shouldBanMinerForCloseFailure('cooperative close and reconciliation failed'), false);
 });
 
 test('allowance-safe turn target fits cap x 650 blocks (observed channels)', () => {
