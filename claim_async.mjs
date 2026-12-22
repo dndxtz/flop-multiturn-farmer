@@ -18,7 +18,9 @@
 //     identical POST never pays twice and a fresh nonce is only for
 //     after a final outcome. This un-sticks claims whose receipt-status
 //     endpoint returns gateway 502s while the claim record itself is
-//     still reconcilable (observed 2026-12-22). Never re-POST per poll.
+//     still reconcilable (observed 2026-12-22). Never re-POST per poll;
+//     only queue:"busy"/signing_held answers repeat the identical
+//     re-POST after exact Retry-After within the tries budget.
 //   * Stops immediately on Cloudflare 429 / ip_cooldown / agent_spend_missing to avoid throttling.
 //   * Displays before/after balance and retry summary.
 
@@ -305,6 +307,14 @@ async function main() {
       // after exactly Retry-After when the faucet sent one.
       if (ra > 0) await sleep(claimPollWaitMs({ retryAfterSec: ra }));
       return pollReceipt();
+    }
+    if (decision === 'busy_queue' || decision === 'busy_same') {
+      // Attempt not forwarded / nothing reserved: the main loop waits
+      // exactly Retry-After and retries; allow the next attempt to
+      // re-POST identically again instead of locking into 20m receipt
+      // polling (status route gateway-502 while POST answers busy).
+      reconciled = false;
+      return { r, hadReceipt: true, decisionOverride: decision };
     }
     // success / fresh_nonce / rate_limited are final for this attempt;
     // the main loop applies them (finalized marking, fresh nonce, stop).

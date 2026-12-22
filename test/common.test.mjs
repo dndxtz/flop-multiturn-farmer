@@ -179,10 +179,16 @@ test('claim reconcile re-POST decision (identical nonce, idempotent)', () => {
   assert.equal(claimReconcileDecision(502, { reason: 'transfer_failed' }), 'fresh_nonce');
   assert.equal(claimReconcileDecision(503, { reason: 'transfer_preparation_failed' }), 'fresh_nonce');
   assert.equal(claimReconcileDecision(409, { reason: 'nonce_reused' }), 'fresh_nonce');
-  // Busy lanes never advance the nonce while a receipt exists: poll.
-  assert.equal(claimReconcileDecision(503, { reason: 'faucet_busy', queue: 'busy' }), 'poll');
+  // Busy lanes never advance the nonce while a receipt exists.
+  // queue:"busy" (attempt not forwarded) and signing_held (nothing
+  // reserved) repeat the identical re-POST after exact Retry-After
+  // within the tries budget — the live POST route answers definitively
+  // while the receipt-status route stays gateway-502 (2026-12-22), so
+  // locking into 20m status polling would block the working retry lane.
+  assert.equal(claimReconcileDecision(503, { reason: 'faucet_busy', queue: 'busy' }), 'busy_queue');
+  assert.equal(claimReconcileDecision(503, { reason: 'signing_held' }), 'busy_same');
+  // faucet_busy without queue:"busy" may have recorded the nonce: poll.
   assert.equal(claimReconcileDecision(503, { reason: 'faucet_busy' }), 'poll');
-  assert.equal(claimReconcileDecision(503, { reason: 'signing_held' }), 'poll');
   // Rate limited -> stop.
   assert.equal(claimReconcileDecision(429, {}), 'rate_limited');
   // Gateway/other 5xx/network/unknown -> keep polling, state intact.
