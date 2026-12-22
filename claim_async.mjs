@@ -12,6 +12,13 @@
 //     unpaid failures take a fresh nonce; ambiguous outcomes are `unknown`
 //     (state + receipt preserved, no blind re-POST).
 //   * Async receipt is persisted (0600) and polling resumes after restart.
+//   * With a saved receipt, each session first sends ONE identical
+//     re-POST (same address+nonce+signature+async:true) to reconcile:
+//     the official SDK/llms.txt idempotency contract says repeating the
+//     identical POST never pays twice and a fresh nonce is only for
+//     after a final outcome. This un-sticks claims whose receipt-status
+//     endpoint returns gateway 502s while the claim record itself is
+//     still reconcilable (observed 2026-12-22). Never re-POST per poll.
 //   * Stops immediately on Cloudflare 429 / ip_cooldown / agent_spend_missing to avoid throttling.
 //   * Displays before/after balance and retry summary.
 
@@ -20,7 +27,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  claimDecision, claimPollDecision, claimPollWaitMs, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
+  claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
   splitList, toRawBigInt,
 } from './lib/common.mjs';
@@ -226,17 +233,17 @@ async function main() {
     ? saved.receipt : null;
   if (resolved.reused) {
     console.log(`Resuming saved claim nonce (${totalAttempts} attempts so far) from ${opts.state}` +
-      (receipt ? ' with saved async receipt (polling first, no new POST)' : ''));
+      (receipt ? ' with saved async receipt (one identical re-POST to reconcile, then polling)' : ''));
   }
   const persist = () => saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, receipt });
   // Persist before the first POST so a killed process resumes the same nonce.
   persist();
 
   const useAsync = chainRes.json.asyncClaims === true;
-  const buildPayload = () => {
+  const buildPayload = (forceAsync = false) => {
     const msg = Buffer.from(`flop-faucet-agent/v1|${genesis}|${address}|${nonce}`, 'utf8');
     const signature = '0x' + crypto.sign(null, msg, priv).toString('hex');
-    return { address, nonce, signature, ...(useAsync ? { async: true } : {}) };
+    return { address, nonce, signature, ...((useAsync || forceAsync) ? { async: true } : {}) };
   };
 
   async function pollReceipt() {
@@ -273,7 +280,39 @@ async function main() {
     };
   }
 
+  // One identical re-POST per session when a receipt is saved (see header).
+  let reconciled = false;
+  async function reconcileReceipt() {
+    reconciled = true;
+    // Identical payload: same address+nonce, deterministic Ed25519
+    // signature, async:true forced so it matches the original submit
+    // even if /chain asyncClaims flaps.
+    const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, buildPayload(true), 45_000);
+    const decision = claimReconcileDecision(r.status, r.json);
+    const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
+    const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+    console.log(`   [claim-reconcile] identical re-POST (same nonce, idempotent) -> HTTP ${r.status} ${reason} (${decision})` +
+      (ra > 0 ? ` Retry-After ${ra}s` : ''));
+    if (decision === 'pending') {
+      receipt = r.json.receipt;
+      persist(); // receipt durable before polling resumes
+      console.log('   Claim still pending async (202) — receipt saved, polling status...');
+      if (ra > 0) await sleep(claimPollWaitMs({ retryAfterSec: ra }));
+      return pollReceipt();
+    }
+    if (decision === 'poll') {
+      // Busy/gateway/unknown: state + receipt untouched, resume polling
+      // after exactly Retry-After when the faucet sent one.
+      if (ra > 0) await sleep(claimPollWaitMs({ retryAfterSec: ra }));
+      return pollReceipt();
+    }
+    // success / fresh_nonce / rate_limited are final for this attempt;
+    // the main loop applies them (finalized marking, fresh nonce, stop).
+    return { r, hadReceipt: true, decisionOverride: decision };
+  }
+
   async function submitClaim() {
+    if (receipt && !reconciled) return reconcileReceipt();
     if (receipt) return pollReceipt();
     const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, buildPayload(), 45_000);
     if (r.status !== 202) return { r, hadReceipt: false };
@@ -296,9 +335,9 @@ async function main() {
   let busyCount = 0;
 
   for (let attempt = 1; attempt <= opts.maxTries; attempt++) {
-    const { r, hadReceipt } = await submitClaim();
+    const { r, hadReceipt, decisionOverride } = await submitClaim();
     const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
-    const decision = claimDecision(r.status, r.json, { hadReceipt });
+    const decision = decisionOverride || claimDecision(r.status, r.json, { hadReceipt });
     totalAttempts++;
 
     if (decision === 'success') {

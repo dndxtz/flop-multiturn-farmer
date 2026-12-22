@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
-  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs,
+  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
   isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   parseFlopToRaw, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
@@ -156,6 +156,44 @@ test('claim decision mirrors SDK outcome model', () => {
   for (const d of ['busy_queue', 'busy_nonce', 'busy_same', 'fresh_nonce', 'rate_limited', 'unknown']) {
     assert.equal(shouldClearClaimState(d), false, d);
   }
+});
+
+test('claim reconcile re-POST decision (identical nonce, idempotent)', () => {
+  // Official SDK/llms.txt: repeating the identical address+nonce+signature
+  // POST is idempotent and never pays twice; a fresh nonce is only for
+  // after a final outcome. With a saved receipt whose status endpoint is
+  // stuck on gateway 502s, one identical re-POST per session reconciles.
+  const txHash = '0x' + 'a'.repeat(64);
+  const receipt = '0x' + 'b'.repeat(32);
+  // Valid success payload -> success (with or without included/finalized).
+  assert.equal(claimReconcileDecision(200, { success: true, amount: 10, txHash, status: 'finalized' }), 'success');
+  assert.equal(claimReconcileDecision(200, { success: true, amount: 10, txHash }), 'success');
+  // Incomplete success is ambiguous: keep polling the saved receipt.
+  assert.equal(claimReconcileDecision(200, { success: true }), 'poll');
+  // 202 pending with a valid receipt -> save receipt, keep polling.
+  assert.equal(claimReconcileDecision(202, { status: 'pending', success: false, receipt }), 'pending');
+  // 202 with an invalid/missing receipt -> keep polling the saved receipt.
+  assert.equal(claimReconcileDecision(202, { status: 'pending', success: false }), 'poll');
+  assert.equal(claimReconcileDecision(202, { status: 'pending', success: false, receipt: 'nope' }), 'poll');
+  // Definitive unpaid -> fresh nonce.
+  assert.equal(claimReconcileDecision(502, { reason: 'transfer_failed' }), 'fresh_nonce');
+  assert.equal(claimReconcileDecision(503, { reason: 'transfer_preparation_failed' }), 'fresh_nonce');
+  assert.equal(claimReconcileDecision(409, { reason: 'nonce_reused' }), 'fresh_nonce');
+  // Busy lanes never advance the nonce while a receipt exists: poll.
+  assert.equal(claimReconcileDecision(503, { reason: 'faucet_busy', queue: 'busy' }), 'poll');
+  assert.equal(claimReconcileDecision(503, { reason: 'faucet_busy' }), 'poll');
+  assert.equal(claimReconcileDecision(503, { reason: 'signing_held' }), 'poll');
+  // Rate limited -> stop.
+  assert.equal(claimReconcileDecision(429, {}), 'rate_limited');
+  // Gateway/other 5xx/network/unknown -> keep polling, state intact.
+  assert.equal(claimReconcileDecision(502, { error: 'origin_bad_gateway' }), 'poll');
+  assert.equal(claimReconcileDecision(503, { reason: 'something_else' }), 'poll');
+  assert.equal(claimReconcileDecision(504, {}), 'poll');
+  assert.equal(claimReconcileDecision(500, {}), 'poll');
+  assert.equal(claimReconcileDecision(408, {}), 'poll');
+  assert.equal(claimReconcileDecision(0, { error: 'timeout' }), 'poll');
+  // A 4xx on the identical re-POST must not clear a saved receipt.
+  assert.equal(claimReconcileDecision(403, { reason: 'agent_spend_missing' }), 'poll');
 });
 
 test('claim nonce advancement and receipt/genesis validation', () => {
