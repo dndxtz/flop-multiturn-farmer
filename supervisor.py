@@ -100,7 +100,7 @@ def journal_pending(slot):
     for p in paths:
         try:
             j = json.load(open(p))
-            if j.get("state") not in ("dead", "settled") and j.get("txHash"):
+            if j.get("state") not in ("dead", "settled", "retired-cap0") and j.get("txHash"):
                 return p
         except Exception: pass
     return None

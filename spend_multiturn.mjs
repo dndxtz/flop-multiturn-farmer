@@ -22,7 +22,7 @@ import {
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
-import { EXIT_UNKNOWN, journalDecision, resumeCheckpointDecision } from './lib/journal.mjs';
+import { EXIT_UNKNOWN, journalDecision, resumeCheckpointDecision, retiredCap0Decision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 
@@ -441,7 +441,30 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     pricePerGn: opened.pricePerGn,
   });
 
-  await stage('session-open', () => rt.open(channelId, key));
+  try {
+    await stage('session-open', () => rt.open(channelId, key));
+  } catch (e) {
+    // cap0 + 409 retirement + 0 turns: channel can never earn; mark
+    // journal retired-cap0 (evidence kept, escrow tracked to expiry)
+    // so the worker slot frees instead of looping resume forever.
+    const d = retiredCap0Decision({
+      snapshotCap: opened.snapshotCap, sessionOpenError: String(e?.message || e),
+      turnsOk: 0, hasCheckpoint: false, channelId: u8aToHex(channelId),
+      escrow: String(opts.escrow), openedAt: opened.openedAt, maxDuration: opened.maxDuration,
+    });
+    if (d.retire) {
+      const j = readJsonSafe(JOURNAL_PATH) || {};
+      atomicWriteJson(JOURNAL_PATH, { ...j, state: 'retired-cap0',
+        retired: { channelId: d.channelId, escrow: d.escrow, openedAt: Number(opened.openedAt),
+          maxDuration: Number(opened.maxDuration), expiryBlock: d.expiryBlock,
+          snapshotCap: 0, reason: d.reason, at: new Date().toISOString() } });
+      console.log(`[retired-cap0] channel ${d.channelId} escrow ${d.escrow} expiryBlock=${d.expiryBlock} — slot freed, escrow tracked for refund after expiry`);
+      const err = new Error(`channel retired-cap0 ${d.channelId} (snapshotCap=0, session-open 409 retirement, 0 turns)`);
+      err.retiredCap0 = true;
+      throw err;
+    }
+    throw e;
+  }
 
   const messages = [];
   let lastTurnTokens = 0;
@@ -784,7 +807,7 @@ async function main() {
   // clear only if provably dead, otherwise stop total (EXIT_UNKNOWN).
   const journal = readJsonSafe(JOURNAL_PATH);
   let resume = null;
-  if (journal?.txHash && journal.address === address && journal.state !== 'dead' && journal.state !== 'settled' && !opts.clearPending) {
+  if (journal?.txHash && journal.address === address && journal.state !== 'dead' && journal.state !== 'settled' && journal.state !== 'retired-cap0' && !opts.clearPending) {
     console.log(`Open journal found (state=${journal.state}, tx ${journal.txHash}) — reconciling from chain...`);
     const ev = await gatherJournalEvidence(journal, address, READERS);
     const jd = journalDecision({ journal, ...ev });
