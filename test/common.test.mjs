@@ -8,7 +8,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  parseFlopToRaw, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
+  parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -441,4 +441,26 @@ test('adaptive turns: gate target uses min turns, offer filter uses min turns', 
   assert.deepEqual(plan, { minTurns: 8, maxTurns: 16, effectiveMaxTurns: 12 });
   assert.equal(adaptiveTurnPlan({ maxTurns: 16, minTurns: 8, offerMaxTurns: 40 }).effectiveMaxTurns, 16);
   assert.equal(adaptiveTurnPlan({ maxTurns: 8, minTurns: 8 }).effectiveMaxTurns, 8);
+});
+
+test('spend CLI: --min-turns is parsed, offer filter floor is min not max', () => {
+  // Regression 2026-12-22 live: supervisor passed --turns 16 --min-turns 8
+  // but spend reported "16 min turns" — the flag had no parser branch, so
+  // minTurns fell back to the ceiling and every offer was rejected.
+  const opts = parseSpendArgs(['--escrow', '0.69', '--turns', '16', '--min-turns', '8',
+    '--prompt-tokens', '30000', '--repeat-prompt', '--target-gn', '8671664']);
+  assert.equal(opts.turns, 16);
+  assert.equal(opts.minTurns, 8);
+  assert.equal(opts.targetGn, 8_671_664);
+  for (const offerMaxTurns of [8, 12]) {
+    assert.equal(offerSupportsTurns({ maxTurns: offerMaxTurns }, opts.minTurns), true);
+    assert.equal(adaptiveTurnPlan({
+      maxTurns: opts.turns, minTurns: opts.minTurns, offerMaxTurns,
+    }).effectiveMaxTurns, offerMaxTurns);
+  }
+  assert.equal(offerSupportsTurns({ maxTurns: 7 }, opts.minTurns), false);
+  // No --min-turns: floor defaults to ceiling (old fixed behaviour).
+  assert.equal(parseSpendArgs(['--turns', '8']).minTurns, 8);
+  // Floor above ceiling clamps to ceiling.
+  assert.equal(parseSpendArgs(['--turns', '8', '--min-turns', '16']).minTurns, 8);
 });

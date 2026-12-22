@@ -18,7 +18,7 @@ import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
   atomicWriteJson, candidateOrder, debugLog, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
-  adaptiveTurnPlan, getPassphrase, numArg, offerSupportsTurns, recipeTargetGn, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  adaptiveTurnPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
@@ -107,67 +107,6 @@ function makeStage(budgetMs) {
 }
 
 function positiveCap(v) { try { const n = BigInt(String(v).split('.')[0]); return n > 0n ? n : 0n; } catch { return 0n; } }
-
-function parseArgs(argv) {
-  const opts = {
-    keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
-    escrow: 0.55,
-    turns: 25,
-    minTurns: 0,
-    maxTokens: 16,
-    maxDuration: DEFAULT_MAX_DURATION_SECONDS,
-    maxFee: 45,
-    miner: null,
-    dryRun: false,
-    skipPreflight: false,
-    clearPending: false,
-    sessionTimeout: null,
-    safeBlocks: 650,
-    targetGn: 0,
-    closeMarginBlocks: 650,
-    maxParallel: 3,
-    promptTokens: 0,
-    repeatPrompt: false,
-    journal: null,
-    rpc: null, reader: null, flopmeshMiners: null, indexer: null, blacklist: null,
-  };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--keystore' && argv[i + 1]) opts.keystore = expandHome(argv[++i]);
-    else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, numArg(argv[++i], opts.escrow));
-    else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Math.floor(numArg(argv[++i], opts.turns))));
-    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(8, Math.min(1024, Math.floor(numArg(argv[++i], opts.maxTokens))));
-    else if (a === '--max-duration' && argv[i + 1]) opts.maxDuration = Math.max(180, Math.floor(numArg(argv[++i], opts.maxDuration)));
-    else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, numArg(argv[++i], opts.maxFee));
-    else if (a === '--miner' && argv[i + 1]) opts.miner = argv[++i];
-    else if (a === '--dry-run') opts.dryRun = true;
-    else if (a === '--skip-preflight') opts.skipPreflight = true;
-    else if (a === '--clear-pending') opts.clearPending = true;
-    else if (a === '--session-timeout' && argv[i + 1]) opts.sessionTimeout = numArg(argv[++i], null);
-    else if (a === '--prompt-tokens' && argv[i + 1]) opts.promptTokens = Math.max(0, Math.min(31000, Math.floor(numArg(argv[++i], 0))));
-    else if (a === '--repeat-prompt') opts.repeatPrompt = true;
-    else if (a === '--journal' && argv[i + 1]) opts.journal = expandHome(argv[++i]);
-    else if (a === '--safe-blocks' && argv[i + 1]) opts.safeBlocks = Math.max(100, Math.min(2000, Math.floor(numArg(argv[++i], opts.safeBlocks))));
-    else if (a === '--target-gn' && argv[i + 1]) opts.targetGn = Math.max(0, Math.floor(numArg(argv[++i], opts.targetGn)));
-    else if (a === '--close-margin-blocks' && argv[i + 1]) opts.closeMarginBlocks = Math.max(0, Math.min(2000, Math.floor(numArg(argv[++i], opts.closeMarginBlocks))));
-    else if (a === '--max-parallel' && argv[i + 1]) opts.maxParallel = Math.max(1, Math.min(8, Math.floor(numArg(argv[++i], opts.maxParallel))));
-    else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
-    else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
-    else if (a === '--flopmesh-miners' && argv[i + 1]) opts.flopmeshMiners = String(argv[++i]);
-    else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
-    else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
-    else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--min-turns N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
-      process.exit(0);
-    }
-  }
-  // Adaptive turns: --turns is the ceiling, --min-turns the floor the
-  // miner gate/offer filter use. Default floor = ceiling (old fixed
-  // behaviour) when --min-turns is not passed.
-  opts.minTurns = opts.minTurns > 0 ? Math.min(opts.minTurns, opts.turns) : opts.turns;
-  if (!opts.targetGn) opts.targetGn = recipeTargetGn(opts);
-  return opts;
-}
 
 async function fetchJson(url, timeoutMs = 20_000) {
   const ctrl = new AbortController();
@@ -790,7 +729,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 }
 
 async function main() {
-  const opts = parseArgs(process.argv.slice(2));
+  const opts = parseSpendArgs(process.argv.slice(2), { defaultMaxDuration: DEFAULT_MAX_DURATION_SECONDS });
+  if (opts.help) {
+    console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--min-turns N] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
+    process.exit(0);
+  }
   opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);
   if (opts.journal) {
     JOURNAL_PATH = opts.journal;
