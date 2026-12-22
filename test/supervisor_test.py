@@ -203,12 +203,42 @@ class SupervisorStateTest(unittest.TestCase):
         # Claim gate uses lowest tier: large balance never claims.
         self.assertEqual(d("reserve", 161.4, 0.69), "skip_sufficient")
 
+    def test_adaptive_duration_gate_1800(self):
+        gate = self.sup.miner_passes_gate
+        # 1800 high-cap: floor(570000/32)=17812; 17812*1150 >= target.
+        self.assertTrue(gate(self._miner("m1800hi", 0.45, cap=570000, max_dur=1800), 0.69))
+        # 1800 m56-class cap 211286: 6602*1150=7,592,300 < 8,671,664.
+        self.assertFalse(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
+        # Same cap at 2400 passes (margin unchanged at 650).
+        self.assertTrue(gate(self._miner("m2400lo", 0.45, cap=211286, max_dur=2400), 0.69))
+        # 1200 rejected even with huge cap: window floor is 1800.
+        self.assertFalse(gate(self._miner("m1200", 0.45, cap=660175, max_dur=1200), 0.69))
+
+    def test_pending_claim_must_resume_despite_balance(self):
+        import json as _json
+        d = self.sup.claim_gate_decision
+        self.assertEqual(d("retry", 141.18, 0.69, pending=True), "run")
+        self.assertEqual(d("pending", 141.18, 0.69, pending=True), "run")
+        self.assertEqual(d("retry", 141.18, 0.69, pending=False), "skip_sufficient")
+        path = os.path.join(self.tmp, "claim-state.json")
+        with open(path, "w") as f:
+            _json.dump({"address": self.sup.ADDR, "nonce": "1", "attempts": 38,
+                        "receipt": "0x" + "ab" * 16}, f)
+        self.assertTrue(self.sup.claim_state_pending(path))
+        with open(path, "w") as f:
+            _json.dump({"address": self.sup.ADDR, "nonce": "1",
+                        "finalized": True}, f)
+        self.assertFalse(self.sup.claim_state_pending(path))
+        self.assertFalse(self.sup.claim_state_pending(path + ".missing"))
+
     def test_spend_args_carry_adaptive_turns_min_gate(self):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
         self.assertEqual(args[args.index("--turns") + 1], "16")
         self.assertEqual(args[args.index("--min-turns") + 1], "8")
         # Miner gate target stays the min-turn target, not 16 turns.
         self.assertEqual(args[args.index("--target-gn") + 1], "8671664")
+        self.assertEqual(args[args.index("--max-duration") + 1], "2400")
+        self.assertEqual(args[args.index("--min-duration") + 1], "1800")
 
 
 if __name__ == "__main__":

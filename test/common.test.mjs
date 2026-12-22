@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
-  adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
+  adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, effectiveChannelDuration, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
@@ -463,4 +463,36 @@ test('spend CLI: --min-turns is parsed, offer filter floor is min not max', () =
   assert.equal(parseSpendArgs(['--turns', '8']).minTurns, 8);
   // Floor above ceiling clamps to ceiling.
   assert.equal(parseSpendArgs(['--turns', '8', '--min-turns', '16']).minTurns, 8);
+});
+
+test('adaptive duration gate: 1800 high-cap passes, low-cap and 1200 fail', () => {
+  const targetGn = 8_671_664;
+  const gate = (cap, dur) => minerAllowanceGate(
+    { cap_gflops: cap, maxDurationSeconds: dur },
+    { targetGn, maxDuration: 2400, minDuration: 1800, closeMarginBlocks: 650 });
+  // cap 570k -> 17812/block; 17812*(1800-650)=20,483,800 >= target.
+  assert.equal(gate(570000, 1800).ok, true);
+  assert.equal(gate(570000, 1800).effectiveDuration, 1800);
+  // m56 class cap 211286 -> 6602/block; 6602*1150=7,592,300 < target.
+  assert.equal(gate(211286, 1800).ok, false);
+  // Same miner at 2400 passes: 6602*1750=11,553,500 >= target.
+  assert.equal(gate(211286, 2400).ok, true);
+  // 1200 floor: even cap 660175 (20629*550=11,345,950) is rejected;
+  // session+turns+close do not fit safely in that window.
+  assert.equal(gate(660175, 1200).ok, false);
+  assert.equal(effectiveChannelDuration({ maxDurationSeconds: 1800 }, 2400), 1800);
+  assert.equal(effectiveChannelDuration({ maxDurationSeconds: 3600 }, 2400), 2400);
+  assert.equal(effectiveChannelDuration({}, 2400), 2400);
+  const rows = [
+    miner({ miner: '5Short1800', cap_gflops: 570000, maxDurationSeconds: 1800, endpoint: 'https://s.example.com', minEscrowFlop: 0.69 }),
+    miner({ miner: '5Low1800', cap_gflops: 211286, maxDurationSeconds: 1800, endpoint: 'https://l.example.com', minEscrowFlop: 0.69 }),
+    miner({ miner: '5Short1200', cap_gflops: 660175, maxDurationSeconds: 1200, endpoint: 'https://x.example.com', minEscrowFlop: 0.69 }),
+  ];
+  assert.deepEqual(filterAndRankMiners(rows, {
+    maxEscrow: 0.69, targetGn, maxDuration: 2400, minDuration: 1800, closeMarginBlocks: 650,
+  }).map((m) => m.miner), ['5Short1800']);
+  // Exact supervisor argv carries the duration floor.
+  const opts = parseSpendArgs(['--max-duration', '2400', '--min-duration', '1800']);
+  assert.equal(opts.maxDuration, 2400);
+  assert.equal(opts.minDuration, 1800);
 });

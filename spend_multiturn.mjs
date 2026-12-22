@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  atomicWriteJson, candidateOrder, debugLog, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
+  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
   adaptiveTurnPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
@@ -125,7 +125,7 @@ async function discoverMiners(opts) {
   return filterAndRankMiners(j.data || [], {
     maxEscrow: opts.escrow, blacklist: BLACKLIST, banned: loadBannedMiners(),
     targetGn: opts.targetGn, maxDuration: opts.maxDuration,
-    closeMarginBlocks: opts.closeMarginBlocks,
+    minDuration: opts.minDuration, closeMarginBlocks: opts.closeMarginBlocks,
   });
 }
 
@@ -156,6 +156,10 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const maxFeeRaw = parseFlopToRaw(String(opts.maxFee));
 
   let liveApi = api;
+  // Adaptive duration: request this miner's own window capped by the
+  // recipe ceiling, so an 1800 miner gets an 1800 channel its signed
+  // offer can support (gate already proved allowance fits at 1800).
+  const effDuration = effectiveChannelDuration(target, opts.maxDuration);
   const makeRt = (curApi) => createDirectSessionRuntime({
     api: curApi,
     signer: pair,
@@ -164,7 +168,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     endpoint: target.endpoint,
     maxFlop,
     maxTokens: opts.maxTokens,
-    maxDurationSeconds: opts.maxDuration,
+    maxDurationSeconds: effDuration,
     via: 'offer',
     indexerUrl: INDEXER_URL,
     maxFeeMultiplierRaw: maxFeeRaw,
@@ -881,7 +885,7 @@ async function main() {
     if (!result && !miners.length) throw new Error(`No ready miners pass escrow/cap gate (targetGn=${opts.targetGn}, maxDuration=${opts.maxDuration}, closeMarginBlocks=${opts.closeMarginBlocks})`);
 
     const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 2400 ? 2
-      : Number(m.maxDurationSeconds || 0) >= opts.maxDuration ? 1 : 0;
+      : Number(m.maxDurationSeconds || 0) >= opts.minDuration ? 1 : 0;
     const ranked = [...miners].sort((a, b) => durTier(b) - durTier(a));
     const candidates = result ? [] : candidateOrder(ranked, opts.miner || null, 12);
   for (const target of candidates) {

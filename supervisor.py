@@ -31,7 +31,9 @@ Configuration is via environment variables — fill in your own:
                          ascending (default: 0.69,0.96,1.18). Each
                          new channel uses the lowest tier that has a
                          miner passing the full gate (minEscrow <=
-                         tier, free slots, maxDuration >= 2400,
+                         tier, free slots, maxDuration >= 1800 (adaptive:
+                         1800 allowed only when the allowance formula
+                         passes with the same 650-block close margin),
                          floor(cap/32)*(maxDuration-650) >= targetGn).
                          Escrow is fully distributed at settle
                          (voucher to agent, remainder to miner/fees),
@@ -149,9 +151,11 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--min-turns", str(MIN_TURNS), "--max-tokens", "8",
               "--max-fee", "105", "--safe-blocks", "1750",
               "--prompt-tokens", "30000", "--repeat-prompt",
-              "--max-duration", "2400", "--max-parallel", str(MAX_PARALLEL),
+              "--max-duration", "2400", "--min-duration", "1800",
+              "--max-parallel", str(MAX_PARALLEL),
               "--target-gn", str(GN_TARGET), "--close-margin-blocks", "650"]
 CLOSE_MARGIN_BLOCKS = 650  # allowance must land before this window
+MIN_CHANNEL_DURATION = 1800  # adaptive floor: 1800 ok only if gate formula passes
 
 state_lock = threading.RLock()  # RLock: save/load re-enter under callers holding it
 claim_lock = threading.Lock()
@@ -323,7 +327,24 @@ def parse_spend(text):
         "noMiners": "No ready miners" in text,
     }
 
-def claim_gate_decision(reason, bal, escrow):
+def claim_state_pending(path=None):
+    """Receipt pending tersimpan = kewajiban resume, bukan claim baru.
+    Terdampar 2026-12-23: proses claim mati kena restart runtime,
+    receipt masih pending, claimRetry false, gate retry skip karena
+    saldo cukup -> refill tidak pernah resume sendiri. Deteksi dari
+    claim-state: receipt valid, belum finalized, alamat cocok."""
+    try:
+        with open(path or f"{FLOP_DIR}/claim-state.json") as f:
+            st = json.load(f)
+        if st.get("finalized"):
+            return False
+        if st.get("address") and ADDR and st["address"] != ADDR:
+            return False
+        return bool(re.fullmatch(r"0x[0-9a-f]{32}", str(st.get("receipt") or "")))
+    except Exception:
+        return False
+
+def claim_gate_decision(reason, bal, escrow, pending=False):
     """Keputusan murni boleh/tidaknya sesi claim jalan.
 
     Jalur "settle" (resep: settle langsung claim) selalu jalan.
@@ -335,6 +356,8 @@ def claim_gate_decision(reason, bal, escrow):
     paralel 3 tidak terisi). Saldo tak terbaca = jangan claim buta;
     worker loop akan menilai ulang reserve gate-nya sendiri.
     """
+    if pending:
+        return "run"  # receipt pending wajib di-resume walau saldo cukup
     if reason == "settle":
         return "run"
     if bal is None:
@@ -349,6 +372,9 @@ def claim_now(reason):
         st = load_state()
         if time.time() < st.get("claimPauseUntil", 0):
             log(f"claim ({reason}) skip: ip budget pause"); return False
+        pending = claim_state_pending()
+        if pending:
+            log(f"claim ({reason}): receipt pending terdeteksi, resume wajib")
         if reason != "settle":
             # Re-check saldo DI DALAM claim_lock: keputusan need_claim
             # worker dibuat sebelum antre, bisa basi oleh claim sukses
@@ -357,12 +383,13 @@ def claim_now(reason):
             # tidak kena sleep 300 di jalur need_claim).
             escrow = ESCROW_TIERS[0]  # claim gate: biaya tier terendah, konsisten
             bal = balance()
-            decision = claim_gate_decision(reason, bal, escrow)
+            decision = claim_gate_decision(reason, bal, escrow, pending=pending)
             if decision == "skip_sufficient":
                 log(f"claim ({reason}) skip: balance={bal:.4f} >= reserve {RESERVE}"
                     f"+cost {channel_cost(escrow):.2f} (escrow {escrow}); lanjut buka channel")
-                with state_lock:
-                    st = load_state(); st["claimRetry"] = False; save_state(st)
+                if not pending:
+                    with state_lock:
+                        st = load_state(); st["claimRetry"] = False; save_state(st)
                 return True
             if decision == "skip_unknown":
                 log(f"claim ({reason}) skip: balance tidak terbaca, tidak claim buta")
@@ -388,16 +415,25 @@ def claim_now(reason):
         return ok
 
 def claim_retry_loop():
+    last = 0.0
     while True:
-        time.sleep(300)
         st = load_state()
-        if st.get("claimRetry") and time.time() >= st.get("claimPauseUntil", 0):
-            claim_now("retry")
+        pending = claim_state_pending()
+        due = (pending or st.get("claimRetry")) and \
+            time.time() >= st.get("claimPauseUntil", 0) and \
+            time.time() - last >= 300
+        if due:
+            last = time.time()
+            claim_now("pending" if pending else "retry")
+            last = time.time()
+        time.sleep(60)
 
 
 def miner_passes_gate(m, tier, banned=()):
     """Gate penuh satu miner untuk satu tier escrow: ready, slot
-    bebas, tidak diban, minEscrow <= tier, window maxDuration >= 2400,
+    bebas, tidak diban, minEscrow <= tier, window maxDuration >= 1800
+    (adaptif: 1800 hanya lolos bila formula allowance di bawah lolos
+    dengan margin tutup 650 yang sama; 1200 tetap ditolak),
     dan allowance cap cukup: floor(cap_gflops/32) * (maxDuration-650)
     >= targetGn min-turn. Miner murah window pendek TIDAK lolos,
     jadi tidak memicu tier rendah yang channel-nya expire."""
@@ -411,7 +447,7 @@ def miner_passes_gate(m, tier, banned=()):
         if float(m.get("minEscrowFlop", 9)) > tier:
             return False
         max_dur = int(m.get("maxDurationSeconds", 0))
-        if max_dur < 2400:
+        if max_dur < MIN_CHANNEL_DURATION:
             return False
         return (int(m.get("cap_gflops", 0)) // 32) * (max_dur - CLOSE_MARGIN_BLOCKS) >= GN_TARGET
     except Exception:
@@ -461,7 +497,8 @@ def spend_args(escrow=None, max_turns=None, min_turns=None):
             "--min-turns", str(min_turns), "--max-tokens", "8",
             "--max-fee", "105", "--safe-blocks", "1750",
             "--prompt-tokens", "30000", "--repeat-prompt",
-            "--max-duration", "2400", "--max-parallel", str(MAX_PARALLEL),
+            "--max-duration", "2400", "--min-duration", "1800",
+              "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(min_turns * GN_PER_TURN),
             "--close-margin-blocks", "650"]
 def journal_escrow(slot):
