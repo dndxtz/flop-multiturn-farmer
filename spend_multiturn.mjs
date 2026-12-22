@@ -410,7 +410,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     // journal retired-cap0 (evidence kept, escrow tracked to expiry)
     // so the worker slot frees instead of looping resume forever.
     const d = retiredCap0Decision({
-      snapshotCap: opened.snapshotCap, sessionOpenError: String(e?.message || e),
+      snapshotCap: opened.snapshotCap, journalSnapshotCap: journalAtOpen.snapshotCap, sessionOpenError: String(e?.message || e),
       turnsOk: 0, hasCheckpoint: false, channelId: u8aToHex(channelId),
       escrow: String(opts.escrow), openedAt: opened.openedAt, maxDuration: opened.maxDuration,
     });

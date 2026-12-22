@@ -82,6 +82,8 @@ test('cap0 alone or 409 with turns/checkpoint never retires', () => {
   assert.equal(retiredCap0Decision({ ...base, turnsOk: 8, sessionOpenError: '409 channel retirement' }).retire, false);
   assert.equal(retiredCap0Decision({ ...base, hasCheckpoint: true, sessionOpenError: '409 channel retirement' }).retire, false);
   assert.equal(retiredCap0Decision({ ...base, sessionOpenError: '503 service unavailable' }).retire, false);
+  // Later snapshot cap0 must not retire a channel whose open cap was positive.
+  assert.equal(retiredCap0Decision({ ...base, journalSnapshotCap: '9656', sessionOpenError: '409 channel retirement' }).retire, false);
 });
 
 import { isTerminalJournal } from '../lib/journal.mjs';
