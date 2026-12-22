@@ -18,7 +18,7 @@ import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
   atomicWriteJson, candidateOrder, debugLog, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
-  getPassphrase, numArg, offerSupportsTurns, recipeTargetGn, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  adaptiveTurnPlan, getPassphrase, numArg, offerSupportsTurns, recipeTargetGn, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
@@ -113,6 +113,7 @@ function parseArgs(argv) {
     keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
     escrow: 0.55,
     turns: 25,
+    minTurns: 0,
     maxTokens: 16,
     maxDuration: DEFAULT_MAX_DURATION_SECONDS,
     maxFee: 45,
@@ -156,10 +157,14 @@ function parseArgs(argv) {
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
+      console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--min-turns N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
       process.exit(0);
     }
   }
+  // Adaptive turns: --turns is the ceiling, --min-turns the floor the
+  // miner gate/offer filter use. Default floor = ceiling (old fixed
+  // behaviour) when --min-turns is not passed.
+  opts.minTurns = opts.minTurns > 0 ? Math.min(opts.minTurns, opts.turns) : opts.turns;
   if (!opts.targetGn) opts.targetGn = recipeTargetGn(opts);
   return opts;
 }
@@ -245,7 +250,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     offer.precision === identity.precision &&
     offer.minEscrow <= maxFlop &&
     offer.maxDuration >= rt.maxDuration &&
-    offerSupportsTurns(offer, opts.turns)
+    offerSupportsTurns(offer, opts.minTurns)
   );
   // Prefer newest offers (highest expiry) and check usedOfferNonces on-chain (free, 0 gas)
   offers.sort((a, b) => (b.offer.expiry > a.offer.expiry ? 1 : b.offer.expiry < a.offer.expiry ? -1 : 0));
@@ -261,7 +266,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     if (!used) { signed = cand; break; }
   }
   if (!signed) {
-    throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.turns} turns`);
+    throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.minTurns} min turns`);
   }
 
   const accepted = {
@@ -306,6 +311,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       state: 'prepared', address: rt.agentAddress, miner: target.miner,
       model: target.model, endpoint: target.endpoint,
       escrow: String(opts.escrow), offerNonce: String(signed.offer.nonce),
+      offerMaxTurns: signed.offer.maxTurns, minTurns: opts.minTurns, maxTurns: opts.turns,
       seed: u8aToHex(seed), agentKey: u8aToHex(key.publicKey),
       txHash: prepared.txHash, accountNonce: String(prepared.accountNonce),
       eraBirth: String(prepared.eraBirth), eraPeriod: String(prepared.eraPeriod),
@@ -393,6 +399,12 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     const j = readJsonSafe(JOURNAL_PATH) || {};
     if (!j.snapshotCap) atomicWriteJson(JOURNAL_PATH, { ...j, snapshotCap: String(opened.snapshotCap) });
   }
+  const journalAtOpen = readJsonSafe(JOURNAL_PATH) || {};
+  const turnPlan = adaptiveTurnPlan({
+    maxTurns: opts.turns, minTurns: opts.minTurns,
+    offerMaxTurns: journalAtOpen.offerMaxTurns,
+  });
+  const effectiveMaxTurns = turnPlan.effectiveMaxTurns;
   const allowanceCap = effectiveAllowanceCap(opened);
   if (allowanceCap > 0n) {
     console.log(`[allowance-budget] cap=${allowanceCap} Gn/block x ${opts.safeBlocks} safe blocks = ${allowanceCap * BigInt(opts.safeBlocks)} Gn target (turns brake here)`);
@@ -471,7 +483,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   const repeatPromptText = opts.repeatPrompt ? buildRepeatPrompt(opts.promptTokens || 30000) : null;
   if (repeatPromptText) console.log(`[repeat-prompt] ${repeatPromptText.length} chars (~${Math.round(repeatPromptText.length / 3.3)} tokens) fresh context every turn, max_tokens=${opts.maxTokens}`);
 
-  for (let t = 0; t < opts.turns; t++) {
+  const turnsStartedAt = Date.now();
+  for (let t = 0; t < effectiveMaxTurns; t++) {
     const userPrompt = repeatPromptText || PROMPTS[t % PROMPTS.length];
     if (repeatPromptText) messages.length = 0; // fresh ~30k context per turn, no accumulation
     messages.push({ role: 'user', content: userPrompt });
@@ -479,10 +492,20 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     // Pre-turn allowance brake (machine profile): total Gn must fit
     // cap x 650 safe blocks, or allowance outlives the channel window
     // (24-25 turns at cap 7,419-8,390 retired before settle).
-    const brake = preTurnCapDecision({ turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap, safeBlocks: BigInt(opts.safeBlocks) });
+    // Conservative current-block estimate: 1 block/sec from the open
+    // snapshot (observed ~1.35s/block, so age is over-estimated and
+    // the window brake errs early, never late).
+    const currentBlockEst = BigInt(openedBlock) + BigInt(Math.floor((Date.now() - turnsStartedAt) / 1000));
+    const brake = preTurnCapDecision({
+      turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap,
+      safeBlocks: BigInt(opts.safeBlocks),
+      openedAt: opened.openedAt, authoredOpenedAt: opened.authoredOpenedAt,
+      maxDuration: opened.maxDuration, currentBlock: currentBlockEst,
+      closeMarginBlocks: BigInt(opts.closeMarginBlocks),
+    });
     if (brake.stop) {
       messages.pop();
-      console.log(`  -> Pre-turn cap target reached (next ~${brake.avgGnPerTurn} G_n would exceed ${brake.capGnPerBlock}/blk x ${opts.safeBlocks} blk = ${brake.targetGn}) — proceeding to settle!`);
+      console.log(`  -> Adaptive brake (${brake.stopReason}) at ${turnsOk} turns: next ~${brake.avgGnPerTurn} G_n, cap=${brake.capGnPerBlock}/blk, safe target=${brake.targetGn} — proceeding to settle!`);
       break;
     }
 
@@ -588,7 +611,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     lastTurnTokens = Math.ceil(Number(receipt.gN || 0) / 30);
     const payable = forceSettlePayable(rt.basePerTurn, turnsOk, totalGn, opened.pricePerGn);
     const pct = Number((payable * 100n) / maxFlop);
-    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${opts.turns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${formatFlop(payable)}/${opts.escrow} FLOP (${pct}%)`);
+    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${effectiveMaxTurns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${formatFlop(payable)}/${opts.escrow} FLOP (${pct}%)`);
 
     if (pct >= 75) {
       console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
@@ -600,7 +623,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       break;
     }
     if (turnsOk === 1 && allowanceCap > 0n) {
-      console.log(`[allowance-budget] effective turn target ~${effectiveTurnTarget({ requestedTurns: opts.turns, capGnPerBlock: allowanceCap, avgGnPerTurn: totalGn, safeBlocks: BigInt(opts.safeBlocks) })} of ${opts.turns} requested at cap=${allowanceCap}`);
+      console.log(`[allowance-budget] effective turn target ~${effectiveTurnTarget({ requestedTurns: effectiveMaxTurns, capGnPerBlock: allowanceCap, avgGnPerTurn: totalGn, safeBlocks: BigInt(opts.safeBlocks) })} of ${effectiveMaxTurns} requested (min ${opts.minTurns}) at cap=${allowanceCap}`);
     }
     await sleep(1500);
   }
@@ -800,7 +823,7 @@ async function main() {
 
   const address = pair.address;
   console.log(`SS58 Address   : ${address}`);
-  console.log(`Target         : 1 channel · escrow ${opts.escrow} FLOP · max ${opts.turns} chained turns · max_tokens ${opts.maxTokens}`);
+  console.log(`Target         : 1 channel · escrow ${opts.escrow} FLOP · adaptive ${opts.minTurns}-${opts.turns} chained turns · max_tokens ${opts.maxTokens}`);
 
   // Journal gate: a non-final journal means a previous value-moving tx
   // outcome is unproven. Reconcile from chain; resume turns if open,

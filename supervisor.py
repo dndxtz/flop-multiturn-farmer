@@ -2,7 +2,8 @@
 """FLOP testnet farm supervisor (24/7 orchestration).
 
 Drives this repo's spend_multiturn.mjs / claim_async.mjs workers with
-the recipe defaults: ~30k-token repeat prompt, 8 turns, max_tokens 8
+the recipe defaults: ~30k-token repeat prompt, adaptive 8-8 turns
+(FLOP_MIN_TURNS-FLOP_TURNS), max_tokens 8
 (+ /no_think in the prompt), escrow 0.69 FLOP, up to 3 parallel
 workers, a 5 FLOP balance reserve that is never spent, and a faucet
 refill claim immediately after each settle. Miners are picked per
@@ -27,6 +28,11 @@ Configuration is via environment variables — fill in your own:
   FLOP_ESCROW            escrow per channel (default: 0.69)
   FLOP_MAX_PARALLEL      parallel workers (default: 3)
   FLOP_RESERVE           untouchable balance reserve (default: 5.0)
+  FLOP_TURNS             maximum turns per channel (default: 8)
+  FLOP_MIN_TURNS         minimum turns the miner gate/offer filter
+                         require (default: 8). With FLOP_TURNS=16 a
+                         fast miner runs up to 16 turns while a slow
+                         miner brakes at ~8 and settles safely.
 Individual paths can also be overridden: FLOP_FARM_LOG,
 FLOP_SUPERVISOR_LOG, FLOP_SEGMENT_DIR, FLOP_SUPERVISOR_STATE,
 FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
@@ -63,12 +69,40 @@ OPEN_FEE_EST = 1.17  # observed open fee ~1.16-1.17 FLOP (fee multiplier ~100x)
 def channel_cost(escrow):
     # One channel costs escrow + open fee (escrow 0.69 -> ~1.86).
     return float(escrow) + OPEN_FEE_EST
-SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", "8", "--max-tokens", "8",
+def parse_turns_env(env):
+    """Adaptive turns: FLOP_TURNS is the ceiling, FLOP_MIN_TURNS the
+    floor (miner gate + offer filter). Defaults keep the proven fixed
+    8-turn recipe; FLOP_TURNS=16 lets fast miners run longer while
+    slow miners brake at the floor. Invalid values refuse to start."""
+    def _parse(name, default):
+        raw = env.get(name)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            value = int(str(raw).strip())
+        except ValueError:
+            raise SystemExit(f"{name} harus integer 1..40, dapat: {raw!r}")
+        if str(value) != str(raw).strip() or not 1 <= value <= 40:
+            raise SystemExit(f"{name} harus integer 1..40, dapat: {raw!r}")
+        return value
+    max_turns = _parse("FLOP_TURNS", 8)
+    min_turns = _parse("FLOP_MIN_TURNS", 8)
+    if min_turns > max_turns:
+        raise SystemExit(
+            f"FLOP_MIN_TURNS ({min_turns}) tidak boleh > FLOP_TURNS ({max_turns})")
+    return max_turns, min_turns
+
+TURNS, MIN_TURNS = parse_turns_env(os.environ)
+GN_PER_TURN = 1_083_958  # observed Gn per ~30k repeat-prompt turn
+# Miner gate target is the MINIMUM turn count, never the ceiling, so
+# slow miners are not rejected before the brake can settle them.
+GN_TARGET = MIN_TURNS * GN_PER_TURN
+SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
+              "--min-turns", str(MIN_TURNS), "--max-tokens", "8",
               "--max-fee", "105", "--safe-blocks", "1750",
               "--prompt-tokens", "30000", "--repeat-prompt",
               "--max-duration", "2400", "--max-parallel", str(MAX_PARALLEL),
-              "--target-gn", "8671664", "--close-margin-blocks", "650"]
-GN_TARGET = 8_671_664  # 8 turns x 1,083,958 Gn/turn (observed)
+              "--target-gn", str(GN_TARGET), "--close-margin-blocks", "650"]
 CLOSE_MARGIN_BLOCKS = 650  # allowance must land before this window
 
 state_lock = threading.RLock()  # RLock: save/load re-enter under callers holding it
@@ -330,9 +364,18 @@ def fetch_miners():
         headers={"user-agent": "flop-supervisor/1.0"})
     return json.load(urllib.request.urlopen(req, timeout=20)).get("data", [])
 
-def spend_args():
-    escrow = str(load_state().get("escrow", ESCROW))
-    args = list(SPEND_ARGS); args[1] = escrow; return args
+def spend_args(escrow=None, max_turns=None, min_turns=None):
+    if escrow is None:
+        escrow = load_state().get("escrow", ESCROW)
+    max_turns = TURNS if max_turns is None else max_turns
+    min_turns = MIN_TURNS if min_turns is None else min_turns
+    return ["--escrow", str(escrow), "--turns", str(max_turns),
+            "--min-turns", str(min_turns), "--max-tokens", "8",
+            "--max-fee", "105", "--safe-blocks", "1750",
+            "--prompt-tokens", "30000", "--repeat-prompt",
+            "--max-duration", "2400", "--max-parallel", str(MAX_PARALLEL),
+            "--target-gn", str(min_turns * GN_PER_TURN),
+            "--close-margin-blocks", "650"]
 def spend_cmd(slot, miner=None):
     cmd = ["node", "spend_multiturn.mjs", *spend_args(), "--journal", journal_path(slot)]
     if miner: cmd += ["--miner", miner]
@@ -478,7 +521,7 @@ def worker(slot):
             t.join()
             ec, text = proc_holder["res"]
             r = parse_spend(text); r.update({"kind": "spend", "slot": slot, "exit": ec,
-                "recipe": "30k-repeat-8turn-max8"})
+                "recipe": f"30k-repeat-{MIN_TURNS}-{TURNS}turn-max8"})
             settled = bool(r["settleTx"]) and ec == 0
             with state_lock:
                 st = load_state()
@@ -537,7 +580,7 @@ def main():
         st.setdefault("escrow", ESCROW)
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrow={st.get('escrow')} reserve={RESERVE} recipe=30k/8turn/max8")
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrow={st.get('escrow')} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(MAX_PARALLEL)]
     for t in threads: t.start()

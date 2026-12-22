@@ -349,3 +349,51 @@ test('allowance decision estimates snapshotCap=currentCap/32 when snapshot is 0 
   const done = allowanceDecision({ block: 2700n, channel, totalGn: 8_671_664n });
   assert.equal(done.status, 'satisfied');
 });
+
+test('adaptive turns: fast miner cap 11002 window 3600 allows 16th turn', () => {
+  const avg = 1_083_958n;
+  const d = preTurnCapDecision({
+    turnsOk: 15, totalGn: avg * 15n, snapshotCap: 11002n, currentCap: 660175n,
+    safeBlocks: 1750n, openedAt: 1000n, authoredOpenedAt: 1000n,
+    maxDuration: 3600n, currentBlock: 1100n, closeMarginBlocks: 650n,
+  });
+  assert.equal(d.stop, false);
+  assert.equal(d.capGnPerBlock, 11002n);
+});
+
+test('adaptive turns: slow miner cap 5244 window 2400 brakes at ~8 turns', () => {
+  const avg = 1_083_958n;
+  const base = {
+    snapshotCap: 5244n, currentCap: 167818n, safeBlocks: 1750n,
+    openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2400n,
+    currentBlock: 1100n, closeMarginBlocks: 650n,
+  };
+  // 8th turn (7 done) still fits: allowance 1654 + margin 650 <= 2400.
+  assert.equal(preTurnCapDecision({ ...base, turnsOk: 7, totalGn: avg * 7n }).stop, false);
+  // 9th turn does not: allowance 1861 + margin 650 > 2400.
+  const stop = preTurnCapDecision({ ...base, turnsOk: 8, totalGn: avg * 8n });
+  assert.equal(stop.stop, true);
+});
+
+test('adaptive turns: old channel age brakes earlier', () => {
+  const avg = 1_083_958n;
+  const d = preTurnCapDecision({
+    turnsOk: 8, totalGn: avg * 8n, snapshotCap: 11002n, currentCap: 660175n,
+    safeBlocks: 1750n, openedAt: 1000n, authoredOpenedAt: 1000n,
+    maxDuration: 2400n, currentBlock: 3000n, closeMarginBlocks: 650n,
+  });
+  // Remaining window 400 blocks < close margin 650: no more turns.
+  assert.equal(d.stop, true);
+  assert.equal(d.stopReason, 'window');
+});
+
+test('adaptive turns: snapshotCap 0 healthy channel falls back to currentCap/32', () => {
+  const avg = 1_083_958n;
+  const d = preTurnCapDecision({
+    turnsOk: 8, totalGn: avg * 8n, snapshotCap: 0n, currentCap: 167818n,
+    safeBlocks: 1750n, openedAt: 1000n, authoredOpenedAt: 1000n,
+    maxDuration: 2400n, currentBlock: 1100n, closeMarginBlocks: 650n,
+  });
+  assert.equal(d.capGnPerBlock, 5244n);
+  assert.equal(d.stop, true);
+});

@@ -93,6 +93,31 @@ class SupervisorStateTest(unittest.TestCase):
             self.sup.main()
         self.assertIn("chmod 600", str(ctx.exception))
 
+    def test_turns_env_defaults_and_adaptive(self):
+        self.assertEqual(self.sup.parse_turns_env({}), (8, 8))
+        self.assertEqual(
+            self.sup.parse_turns_env({"FLOP_TURNS": "16"}), (16, 8))
+        self.assertEqual(
+            self.sup.parse_turns_env(
+                {"FLOP_TURNS": "16", "FLOP_MIN_TURNS": "8"}), (16, 8))
+        self.assertEqual(
+            self.sup.parse_turns_env({"FLOP_TURNS": "40"}), (40, 8))
+
+    def test_turns_env_rejects_invalid(self):
+        for env in ({"FLOP_TURNS": "0"}, {"FLOP_TURNS": "41"},
+                    {"FLOP_TURNS": "abc"}, {"FLOP_TURNS": "8.5"},
+                    {"FLOP_TURNS": "8", "FLOP_MIN_TURNS": "16"},
+                    {"FLOP_MIN_TURNS": "0"}):
+            with self.assertRaises(SystemExit, msg=str(env)):
+                self.sup.parse_turns_env(env)
+
+    def test_spend_args_carry_adaptive_turns_min_gate(self):
+        args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
+        self.assertEqual(args[args.index("--turns") + 1], "16")
+        self.assertEqual(args[args.index("--min-turns") + 1], "8")
+        # Miner gate target stays the min-turn target, not 16 turns.
+        self.assertEqual(args[args.index("--target-gn") + 1], "8671664")
+
 
 if __name__ == "__main__":
     unittest.main()

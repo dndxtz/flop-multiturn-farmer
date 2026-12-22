@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
-  isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
+  adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   parseFlopToRaw, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
@@ -429,4 +429,16 @@ test('miner allowance gate requires Gn target plus close margin', () => {
   assert.deepEqual(filterAndRankMiners(rows, {
     maxEscrow: 1.18, targetGn, maxDuration: 2400, closeMarginBlocks: 650,
   }).map((m) => m.miner), ['5HighCap']);
+});
+
+test('adaptive turns: gate target uses min turns, offer filter uses min turns', () => {
+  // Max 16 / min 8: gate target stays the 8-turn target so slow miners
+  // are not rejected before the brake can settle them at ~8 turns.
+  assert.equal(recipeTargetGn({ turns: 16, minTurns: 8, promptTokens: 30000, repeatPrompt: true }), 8_671_664);
+  assert.equal(offerSupportsTurns({ maxTurns: 12 }, 8), true);
+  assert.equal(offerSupportsTurns({ maxTurns: 7 }, 8), false);
+  const plan = adaptiveTurnPlan({ maxTurns: 16, minTurns: 8, offerMaxTurns: 12 });
+  assert.deepEqual(plan, { minTurns: 8, maxTurns: 16, effectiveMaxTurns: 12 });
+  assert.equal(adaptiveTurnPlan({ maxTurns: 16, minTurns: 8, offerMaxTurns: 40 }).effectiveMaxTurns, 16);
+  assert.equal(adaptiveTurnPlan({ maxTurns: 8, minTurns: 8 }).effectiveMaxTurns, 8);
 });
