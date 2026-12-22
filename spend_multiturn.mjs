@@ -22,7 +22,7 @@ import {
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
-import { EXIT_UNKNOWN, journalDecision, resumeCheckpointDecision, retiredCap0Decision } from './lib/journal.mjs';
+import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 
@@ -269,6 +269,13 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     // proven not-opened outcome may try another miner.
     const journal = readJsonSafe(JOURNAL_PATH);
     const txHash = journal?.txHash || extractTxHash(openErr?.message || openErr);
+    if (isTerminalJournal(journal)) {
+      // Prepare died before writing this attempt's journal; the file still
+      // holds a previous terminal channel. Reconciling it would resurrect
+      // that channel (2026-12-22 w1 retired-cap0 clobbered to confirmed).
+      // This attempt opened nothing: plain pre-open failure, retry miner.
+      throw openErr;
+    }
     if (journal?.txHash) {
       const ev = await gatherJournalEvidence(journal, rt.agentAddress, READERS);
       const jd = journalDecision({ journal, ...ev });
@@ -773,7 +780,12 @@ async function main() {
   // clear only if provably dead, otherwise stop total (EXIT_UNKNOWN).
   const journal = readJsonSafe(JOURNAL_PATH);
   let resume = null;
-  if (journal?.txHash && journal.address === address && journal.state !== 'dead' && journal.state !== 'settled' && journal.state !== 'retired-cap0' && !opts.clearPending) {
+  if (journal?.txHash && journal.address === address && isTerminalJournal(journal) && journal.state !== 'retired-cap0' && journal.retired?.channelId) {
+    // Self-heal a clobbered retired-cap0 state (evidence preserved).
+    atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'retired-cap0' });
+    console.log('Journal retired-cap0 evidence restored (state was clobbered) — slot free.');
+  }
+  if (journal?.txHash && journal.address === address && !isTerminalJournal(journal) && !opts.clearPending) {
     console.log(`Open journal found (state=${journal.state}, tx ${journal.txHash}) — reconciling from chain...`);
     const ev = await gatherJournalEvidence(journal, address, READERS);
     const jd = journalDecision({ journal, ...ev });
