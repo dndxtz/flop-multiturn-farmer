@@ -213,6 +213,19 @@ class SupervisorStateTest(unittest.TestCase):
         # Claim gate uses lowest tier: large balance never claims.
         self.assertEqual(d("reserve", 161.4, 0.69), "skip_sufficient")
 
+    def test_claim_now_reserve_uses_selected_tier(self):
+        # Audit 2026-12-24: balance between tier costs busy-spun the
+        # worker because claim_now("reserve") checked the lowest tier
+        # while the worker had selected a higher tier.
+        import inspect
+        self.assertIn("escrow", inspect.signature(self.sup.claim_now).parameters)
+        src = inspect.getsource(self.sup.worker)
+        self.assertIn('claim_now("reserve", escrow=escrow)', src)
+        # The gate itself: 7.10 covers 0.8 tier cost, not 1.18.
+        d = self.sup.claim_gate_decision
+        self.assertEqual(d("reserve", 7.10, 0.8), "skip_sufficient")
+        self.assertEqual(d("reserve", 7.10, 1.18), "run")
+
     def test_adaptive_duration_gate_1800(self):
         gate = self.sup.miner_passes_gate
         # 1800 high-cap: floor(570000/32)=17812; 17812*1150 >= target.

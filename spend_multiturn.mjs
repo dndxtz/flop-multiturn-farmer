@@ -74,7 +74,7 @@ function banMiner(addr, minutes = 60) {
     const now = Date.now();
     for (const [k, exp] of Object.entries(j)) { if (Number(exp) <= now) delete j[k]; }
     j[String(addr).toLowerCase()] = now + minutes * 60 * 1000;
-    fs.writeFileSync(BAN_CACHE_PATH, JSON.stringify(j, null, 2) + '\n', { mode: 0o600 });
+    atomicWriteJson(BAN_CACHE_PATH, j);
   } catch (e) { debugLog('miner-bans', e); }
 }
 
@@ -116,8 +116,7 @@ function recordMinerOutcome(target, kind, totalGn = 0) {
     };
     bump(outcomes.miners, target?.miner);
     bump(outcomes.operators, target?.operator);
-    fs.mkdirSync(path.dirname(OUTCOMES_PATH), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(OUTCOMES_PATH, JSON.stringify(outcomes, null, 2) + '\n', { mode: 0o600 });
+    atomicWriteJson(OUTCOMES_PATH, outcomes);
     console.log(`[outcome] ${kind} miner=${target?.miner} operator=${target?.operator || '?'} totalGn=${totalGn}`);
   } catch (e) { debugLog('miner-outcomes', e); }
 }
@@ -994,6 +993,15 @@ async function main() {
     if (jd.outcome === 'dead') {
       atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'dead' });
       console.log('Journaled tx provably dead — cleared, proceeding.');
+    } else if (jd.outcome === 'closed-unverified') {
+      // Channel proven Closed on chain but Agent mint delta was never
+      // verified (reader lag / missing baseline). Terminal for the
+      // slot: resuming would loop unknown forever. Evidence stays in
+      // the journal for manual mint reconcile; never claim refill or
+      // recover from this state blind.
+      atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'closed-unverified' });
+      console.error('STOP [closed-unverified]: channel is Closed on-chain but voucher mint delta is unverified. Journal preserved for manual reconcile; slot freed, no refill claim.');
+      process.exit(EXIT_UNKNOWN);
     } else if (jd.outcome === 'resume') {
       const cp = resumeCheckpointDecision(journal, jd.channelId);
       resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, model: journal.model, endpoint: journal.endpoint, checkpoint: cp.mode === 'allowance_close' ? cp : null };
@@ -1093,11 +1101,11 @@ async function main() {
     const miners = result ? [] : await discoverMiners(opts, api, address);
     if (!result && !miners.length) throw new Error(`No ready miners pass escrow/cap gate (targetGn=${opts.targetGn}, maxDuration=${opts.maxDuration}, closeMarginBlocks=${opts.closeMarginBlocks})`);
 
-    const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 3600 ? 3
-      : Number(m.maxDurationSeconds || 0) >= 2400 ? 2
-      : Number(m.maxDurationSeconds || 0) >= opts.minDuration ? 1 : 0;
-    const ranked = [...miners].sort((a, b) => durTier(b) - durTier(a));
-    const candidates = result ? [] : candidateOrder(ranked, opts.miner || null, 12, opts.slot || 0, !!opts.strictMiner);
+    // discoverMiners/filterAndRankMiners already ranked by finishTier
+    // (proven cooperative settler first) then job efficiency. Do NOT
+    // re-sort by duration here: a 3600s close-fail miner must never
+    // jump ahead of a proven 2400s settler (audit 2026-12-24).
+    const candidates = result ? [] : candidateOrder(miners, opts.miner || null, 12, opts.slot || 0, !!opts.strictMiner);
   for (const target of candidates) {
       // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
       try {
@@ -1224,4 +1232,4 @@ async function main() {
   }
 }
 
-main().then(() => process.exit(0)).catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });
+main().then(() => process.exit(process.exitCode || 0)).catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });

@@ -261,7 +261,7 @@ def journal_pending(slot):
         try:
             with open(p) as f:
                 j = json.load(f)
-            if j.get("state") not in ("dead", "settled", "retired-cap0", "retired-session") and j.get("txHash"):
+            if j.get("state") not in ("dead", "settled", "retired-cap0", "retired-session", "closed-unverified") and j.get("txHash"):
                 return p
         except FileNotFoundError:
             continue
@@ -456,7 +456,7 @@ def refill_state(st=None, now=None):
     est["lastClaimAt"] = st.get("lastClaimAt")
     return est
 
-def claim_now(reason):
+def claim_now(reason, escrow=None):
     """Settle langsung claim: satu sesi 40 tries; gagal -> antre retry."""
     if os.environ.get("FLOP_CLAIM_DISABLED") == "1":
         log(f"claim ({reason}) skip: FLOP_CLAIM_DISABLED=1 (user stop claim)")
@@ -490,7 +490,12 @@ def claim_now(reason):
             # worker lain. Bila saldo sudah cukup, batalkan claim dan
             # biarkan worker lanjut buka channel (return True supaya
             # tidak kena sleep 300 di jalur need_claim).
-            escrow = ESCROW_TIERS[0]  # claim gate: biaya tier terendah, konsisten
+            # Claim gate must use the escrow tier the worker actually
+            # selected: checking the lowest tier while the worker needs
+            # a higher tier returned skip_sufficient/True without
+            # claiming or sleeping, busy-spinning the worker loop
+            # (audit 2026-12-24, balance between tier costs).
+            escrow = ESCROW_TIERS[0] if escrow is None else escrow
             bal = balance()
             decision = claim_gate_decision(reason, bal, escrow, pending=pending)
             if decision == "skip_sufficient":
@@ -1051,7 +1056,7 @@ def worker(slot):
                         except Exception: pass
                         time.sleep(5)
             if need_claim:
-                if not claim_now("reserve"):
+                if not claim_now("reserve", escrow=escrow):
                     time.sleep(300)
                 continue
             t.join()
