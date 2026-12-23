@@ -559,7 +559,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           turnsOk = verifiedNow;
           totalGn = session.aggregateGn();
           messages.pop();
-          console.log(`  -> Turn verified (${turnsOk}) but ack failed (${String(turnErr?.message || turnErr).slice(0, 100)}) — proceeding to settle, not re-sending.`);
+          console.log(`  -> Turn verified (${turnsOk}) but ack failed (${String(turnErr?.message || turnErr).slice(0, 100)}) — proceeding to settle, not re-sending. Miner banned 60m for new channels.`);
+          banMiner(target.miner, 60);
           stopAll = true;
           break;
         }
@@ -932,7 +933,7 @@ async function main() {
     const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 2400 ? 2
       : Number(m.maxDurationSeconds || 0) >= opts.minDuration ? 1 : 0;
     const ranked = [...miners].sort((a, b) => durTier(b) - durTier(a));
-    const candidates = result ? [] : candidateOrder(ranked, opts.miner || null, 12);
+    const candidates = result ? [] : candidateOrder(ranked, opts.miner || null, 12, opts.slot || 0);
   for (const target of candidates) {
       // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
       try {

@@ -322,6 +322,26 @@ test('candidateOrder prefers --miner but falls through to ranked miners', () => 
   // (observed 2026-12-22: forced banned miner gave zero candidates).
   assert.deepEqual(candidateOrder(ranked, '5Banned').map((m) => m.miner), ['5A', '5B', '5C']);
   assert.deepEqual(candidateOrder(ranked, null, 2).map((m) => m.miner), ['5A', '5B']);
+  // Parallel slots rotate the fallthrough order so every worker does
+  // not pile onto the same top-ranked miner after a pre-open failure
+  // (2026-12-23: w0+w3 both landed on m31, w1+w2 both on amb-m19;
+  // turn acks then timed out under the doubled load).
+  assert.deepEqual(candidateOrder(ranked, '5A', 12, 1).map((m) => m.miner), ['5A', '5C', '5B']);
+  assert.deepEqual(candidateOrder(ranked, null, 12, 2).map((m) => m.miner), ['5C', '5A', '5B']);
+});
+
+test('miner ranking prefers fewer turns to target Gn (model size)', () => {
+  // Observed Gn/turn at ~30k prompt: qwen3-14b 1,083,958 (8 turns to
+  // 8,671,664) vs qwen3-8b 649,706 (14 turns). More turns = more ack
+  // failure chances; an 8b miner must not outrank a gate-passing 14b
+  // miner merely on cap_gflops (2026-12-23 m31 8b cap 168,417 picked
+  // over amb-m19 14b, ack failed at turn 4 and turn 1).
+  const rows = [
+    miner({ miner: '5EightB', model: 'qwen/qwen3-8b', cap_gflops: 168417, maxDurationSeconds: 2400 }),
+    miner({ miner: '5FourteenB', model: 'qwen/qwen3-14b', cap_gflops: 160000, maxDurationSeconds: 2400, endpoint: 'https://14b.example.com' }),
+  ];
+  const ranked = filterAndRankMiners(rows, { maxEscrow: 0.69, targetGn: 8671664 });
+  assert.deepEqual(ranked.map((m) => m.miner), ['5FourteenB', '5EightB']);
 });
 
 test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () => {

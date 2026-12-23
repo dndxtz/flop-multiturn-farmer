@@ -246,6 +246,27 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(tier, 1.18)
         self.assertEqual(len(pool), 2)
 
+    def test_gate_rejects_low_max_turns_and_prefers_bigger_model(self):
+        gate = self.sup.miner_passes_gate
+        # Directory maxTurns below the recipe floor can never run the
+        # minimum turns (forceOpenPlan rejects it pre-open); the gate
+        # must not count it as a tier pool member.
+        m = self._miner("mFewTurns", 0.10, cap=203703, max_dur=2400)
+        m["maxTurns"] = 4
+        self.assertFalse(gate(m, 0.69))
+        m["maxTurns"] = 8
+        self.assertTrue(gate(m, 0.69))
+        # Pool order: 14b (8 turns to target Gn) before 8b (14 turns)
+        # even when the 8b cap_gflops is higher (m31 vs amb-m19,
+        # 2026-12-23 ack failures).
+        small = self._miner("m8b", 0.55, cap=168417, max_dur=2400)
+        small.update({"model": "qwen/qwen3-8b", "maxTurns": 1024})
+        big = self._miner("m14b", 0.10, cap=160000, max_dur=2400)
+        big.update({"model": "qwen/qwen3-14b", "maxTurns": 8})
+        tier, pool, _ = self.sup.select_escrow_tier([small, big], (0.69,))
+        self.assertEqual(tier, 0.69)
+        self.assertEqual([m["name"] for m in pool], ["m14b", "m8b"])
+
     def test_pending_claim_must_resume_despite_balance(self):
         import json as _json
         d = self.sup.claim_gate_decision

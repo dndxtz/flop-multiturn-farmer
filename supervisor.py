@@ -431,6 +431,14 @@ def claim_retry_loop():
         time.sleep(60)
 
 
+def _model_params_b(model):
+    """Model size in billions from a directory model string
+    ('qwen/qwen3-14b' -> 14.0); 0 when unknown."""
+    import re
+    m = re.search(r"(\d+(?:\.\d+)?)\s*b\b", str(model or ""), re.I)
+    return float(m.group(1)) if m else 0.0
+
+
 def miner_passes_gate(m, tier, banned=()):
     """Gate penuh satu miner untuk satu tier escrow: ready, slot
     bebas, tidak diban, minEscrow <= tier, window maxDuration >= 1800
@@ -451,6 +459,12 @@ def miner_passes_gate(m, tier, banned=()):
         max_dur = int(m.get("maxDurationSeconds", 0))
         if max_dur < MIN_CHANNEL_DURATION:
             return False
+        # Directory maxTurns below the recipe floor can never run the
+        # minimum turns; counting it would trigger a low tier whose
+        # channel cannot open (forceOpenPlan rejects it pre-open).
+        max_turns = m.get("maxTurns")
+        if max_turns is not None and int(max_turns) < MIN_TURNS:
+            return False
         # Recipe requests at most 2400s even from a 3600 miner.
         eff_dur = min(max_dur, 2400)
         return (int(m.get("cap_gflops") or 0) // 32) * (eff_dur - CLOSE_MARGIN_BLOCKS) >= GN_TARGET
@@ -468,7 +482,12 @@ def select_escrow_tier(miners, tiers, banned=()):
     for tier in tiers:
         pool = [m for m in miners if miner_passes_gate(m, tier, banned)]
         if pool:
-            pool.sort(key=lambda m: (-(m.get("cap_gflops") or 0),
+            # Fewer turns to target Gn first: Gn/turn scales with
+            # model size (14b 1,083,958 vs 8b 649,706 observed), and
+            # every extra turn is another ack that can truncate the
+            # channel. Cap breaks ties within a model class.
+            pool.sort(key=lambda m: (-_model_params_b(m.get("model")),
+                                     -(m.get("cap_gflops") or 0),
                                      -m.get("maxDurationSeconds", 0)))
             return tier, pool, skipped
         skipped.append(tier)
@@ -572,7 +591,7 @@ def journal_escrow(slot):
 def spend_cmd(slot, miner=None, escrow=None):
     if escrow is None:
         escrow = journal_escrow(slot)
-    cmd = ["node", "spend_multiturn.mjs", *spend_args(escrow), "--journal", journal_path(slot)]
+    cmd = ["node", "spend_multiturn.mjs", *spend_args(escrow), "--slot", str(slot), "--journal", journal_path(slot)]
     if miner: cmd += ["--miner", miner]
     return cmd
 
