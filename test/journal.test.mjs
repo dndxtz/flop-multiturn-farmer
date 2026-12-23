@@ -123,3 +123,12 @@ test('session-open 409 retirement x3 + 0 turns -> retired-session', () => {
   assert.equal(retiredSessionDecision({ ...base, priorAttempts: 2, sessionOpenError: '503 unavailable' }).attempts, 2);
   assert.equal(isTerminalJournal({ state: 'retired-session', channelId: base.channelId }), true);
 });
+
+
+test('journal: close-unknown and expired-open are terminal for automated resume', () => {
+  for (const state of ['close-unknown', 'expired-open']) {
+    const j = { ...J, state, channelId: '0x' + 'cd'.repeat(32) };
+    assert.equal(isTerminalJournal(j), true);
+    assert.equal(journalDecision({ journal: j, channelId: j.channelId, channelState: 'open' }).outcome, 'terminal');
+  }
+});

@@ -224,17 +224,43 @@ test('farm state persists pendingOpen + stopReason; resume must reconcile first'
 
 import {
   ALLOWANCE_SAFE_BLOCKS, allowanceBudgetBlocks, allowanceCapTargetGn,
-  allowanceDecision, effectiveTurnTarget, formatChannelWindow,
+  allowanceDecision, closeFailureDecision, closeScanFromBlock,
+  effectiveTurnTarget, formatChannelWindow,
   preTurnCapDecision, shouldBanMinerForCloseFailure,
 } from '../lib/guard.mjs';
 
-test('close failure bans miner only when miner is the problem', () => {
-  assert.equal(shouldBanMinerForCloseFailure('cooperative close timeout 600s'), true);
+test('close failure bans miner only on explicit miner refusal evidence', () => {
   assert.equal(shouldBanMinerForCloseFailure('miner has no cooperative submitter'), true);
-  // Our WSS leg dying mid-close (2026-12-22 w1) must not ban the miner.
+  assert.equal(closeFailureDecision('miner has no cooperative submitter').category, 'miner-refusal');
+  // Ambiguous timeout/RPC/SDK reconciliation evidence must not ban:
+  // batch slot2 2026-12-24, SDK 0.19 returned RECONCILIATION_UNKNOWN
+  // before real expiry after RPC header errors + miner 409 in-progress.
+  assert.equal(shouldBanMinerForCloseFailure('cooperative close timeout 600s'), false);
   assert.equal(shouldBanMinerForCloseFailure('cooperative close and reconciliation failed: WebSocket is not connected'), false);
   assert.equal(shouldBanMinerForCloseFailure('API-WS disconnected 1006 Abnormal Closure'), false);
   assert.equal(shouldBanMinerForCloseFailure('cooperative close and reconciliation failed'), false);
+  const sdkUnknown = Object.assign(
+    new Error('cooperative settlement was not finalized within the channel lifetime and finality grace', {
+      cause: new Error('https://m48.example/session/close -> 409 {"error":"channel close is in progress"}'),
+    }),
+    { code: 'RECONCILIATION_UNKNOWN' },
+  );
+  assert.equal(closeFailureDecision(sdkUnknown).category, 'in-progress');
+  assert.equal(closeFailureDecision(sdkUnknown).banMiner, false);
+  assert.equal(closeFailureDecision(sdkUnknown).resubmit, false);
+  const rpcUnknown = Object.assign(
+    new AggregateError([new Error('Unable to retrieve header 0x0000 and parent 0x0000 from supplied hash')],
+      'cooperative close and reconciliation failed'),
+    { code: 'RECONCILIATION_UNKNOWN' },
+  );
+  assert.equal(closeFailureDecision(rpcUnknown).category, 'reconciliation-unknown');
+  assert.equal(closeFailureDecision(rpcUnknown).banMiner, false);
+});
+
+test('close scan starts at fresh Open snapshot, not old allowance block', () => {
+  assert.equal(closeScanFromBlock({ allowanceBlock: 1894679n, freshBlock: 1894833n }), 1894833n);
+  assert.equal(closeScanFromBlock({ allowanceBlock: 1894679n, freshBlock: 1894600n }), 1894679n);
+  assert.equal(closeScanFromBlock({ allowanceBlock: 1894679n, freshBlock: null }), 1894679n);
 });
 
 test('allowance-safe turn target fits cap x 650 blocks (observed channels)', () => {
@@ -312,7 +338,8 @@ test('allowance fallback snapshotCap binds when later snapshot reports 0', () =>
   const done = allowanceDecision({ block: 2630n, channel, totalGn: 8_540_000n, fallbackSnapshotCap: 5244n });
   assert.equal(done.status, 'satisfied');
   const expired = allowanceDecision({ block: 3401n, channel, totalGn: 8_540_000n, fallbackSnapshotCap: 5244n });
-  assert.equal(expired.status, 'impossible');
+  assert.equal(expired.status, 'expired');
+  assert.equal(expired.expiryBlock, 3400n);
 });
 
 test('pending channel guard allows intended 3 parallel, never blocks resume', () => {

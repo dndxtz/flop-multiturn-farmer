@@ -261,7 +261,7 @@ def journal_pending(slot):
         try:
             with open(p) as f:
                 j = json.load(f)
-            if j.get("state") not in ("dead", "settled", "retired-cap0", "retired-session", "closed-unverified") and j.get("txHash"):
+            if j.get("state") not in ("dead", "settled", "retired-cap0", "retired-session", "closed-unverified", "close-unknown", "expired-open") and j.get("txHash"):
                 return p
         except FileNotFoundError:
             continue

@@ -20,7 +20,7 @@ import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -811,9 +811,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   const allowanceStart = Date.now();
   for (;;) {
     if (Date.now() - allowanceStart > 60 * 60 * 1000) {
-      scanFrom = lastKnownBlock;
-      console.log("   [allowance] 60m wait cap reached — proceeding to cooperative close...");
-      break;
+      // Never close before allowance is proven satisfied: the chain
+      // rejects an early settle and the miner close then hangs into
+      // retirement. Checkpoint is already journaled; resume retries
+      // allowance/close without new escrow or turns.
+      throw new Error('allowance wait exceeded 60m without satisfaction — checkpoint preserved, resume will retry allowance/close (no early close)');
     }
     let snap;
     try {
@@ -841,6 +843,15 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     if (decision.status === 'impossible') {
       throw new Error(`Miner calibration allowance (cap=${decision.capGnPerBlock} * maxDur=${channel.maxDuration}) cannot cover total_Gn=${totalGn}`);
     }
+    if (decision.status === 'expired') {
+      const j = readJsonSafe(JOURNAL_PATH) || {};
+      atomicWriteJson(JOURNAL_PATH, { ...j, state: 'expired-open',
+        channelId: u8aToHex(channelId), expiryBlock: String(decision.expiryBlock),
+        closeEvidence: { reason: 'channel expired before cooperative close', block: String(block), totalGn: String(totalGn), at: new Date().toISOString() } });
+      const err = new Error(`channel expired before cooperative close (block ${block} > expiry ${decision.expiryBlock}); escrow locked, manual fee-checked recover only — journal expired-open, no futile resume`);
+      err.code = 'CHANNEL_EXPIRED_OPEN';
+      throw err;
+    }
     if (decision.status === 'satisfied') {
       console.log(`   Allowance satisfied! (${decision.allowanceGn} >= ${totalGn} G_n at block ${block})`);
       console.log(formatChannelWindow({ phase: 'allowance-satisfied', block, channel }));
@@ -859,7 +870,64 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // Close over the HTTPS runtime when available: the WSS leg from this
   // machine disconnects 1006 mid-close (observed 2026-12-22 w1), while
   // allowance polling already proved the HTTPS leg.
-  const closeRt = httpsRt || rt;
+  let closeRt = httpsRt || rt;
+  const expiryBlock = BigInt(opened.openedAt) + BigInt(opened.maxDuration);
+  const markCloseUnknown = (reason, snap) => {
+    const j = readJsonSafe(JOURNAL_PATH) || {};
+    atomicWriteJson(JOURNAL_PATH, { ...j, state: 'close-unknown',
+      channelId: u8aToHex(channelId), expiryBlock: String(expiryBlock),
+      closeEvidence: { reason, block: snap?.block !== undefined ? String(snap.block) : null,
+        state: snap?.channel?.state || null, totalGn: String(totalGn), at: new Date().toISOString() } });
+  };
+  const freshCloseSnapshot = async () => {
+    try {
+      if (!httpsRt) { await connectHttpsRt(); closeRt = httpsRt; }
+      return await httpsRt.snapshot(channelId);
+    } catch (snapErr) {
+      console.log(`   [close] HTTPS snapshot failed (${String(snapErr?.message || snapErr).slice(0, 90)}); reconnecting HTTPS runtime...`);
+      httpsRt = null;
+      try {
+        await connectHttpsRt();
+        closeRt = httpsRt;
+        return await httpsRt.snapshot(channelId);
+      } catch (retryErr) {
+        console.log(`   [close] HTTPS snapshot retry failed (${String(retryErr?.message || retryErr).slice(0, 90)})`);
+        return null;
+      }
+    }
+  };
+  // Poll finalized chain state without resubmitting close delivery.
+  // Returns closed / expired (past expiry + 90-block grace) / timeout.
+  const pollCloseState = async ({ maxPollMs, label }) => {
+    const started = Date.now();
+    let lastSnap = null;
+    for (;;) {
+      const snap = await freshCloseSnapshot();
+      if (snap) {
+        lastSnap = snap;
+        if (snap.channel && snap.channel.state !== 'Open') return { closed: true, snap };
+        if (snap.block !== undefined && BigInt(snap.block) > expiryBlock + 90n) {
+          return { expired: true, snap };
+        }
+      }
+      if (Date.now() - started >= maxPollMs) return { timeout: true, snap: lastSnap };
+      console.log(`   [close] ${label}: channel still Open${lastSnap?.block !== undefined ? ` at block ${lastSnap.block}` : ''}, expiry ${expiryBlock}; polling finalized state, no close resubmit...`);
+      await sleep(6000);
+    }
+  };
+
+  const preCloseSnap = await freshCloseSnapshot();
+  if (preCloseSnap?.channel && preCloseSnap.channel.state !== 'Open') {
+    console.log(`   Channel already ${preCloseSnap.channel.state} on-chain before close — settled by miner.`);
+    if (Number(totalGn) > 0) recordMinerOutcome(target, 'coop-settle', totalGn);
+    return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: '(settled-by-miner)' };
+  }
+  // SDK close() rescans finalized events from fromBlock. A fresh Open
+  // snapshot proves no settle event exists at/before that block, so
+  // scan from there instead of the old allowance block (batch slot2
+  // rescanned hundreds of blocks into RPC header errors).
+  scanFrom = closeScanFromBlock({ allowanceBlock: scanFrom, freshBlock: preCloseSnap?.block });
+  console.log(`   [close] scanFrom=${scanFrom} expiry=${expiryBlock}${preCloseSnap?.block !== undefined ? ` remainingBlocks=${expiryBlock - BigInt(preCloseSnap.block)}` : ''}`);
   try {
     await closeRt.info(channelId, key, opened.enclaveKey);
   } catch (reInfoErr) {
@@ -868,12 +936,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
   console.log('Closing & settling channel (cooperative close)...');
   let settlement;
-  const submitClose = async (claim) => {
-      // Kirim /session/close dan tampilkan status aslinya (tidak ditelan diam-diam!)
+  const submitClose = async (claim, fromBlock) => {
       let timer;
       try {
         const res = await Promise.race([
-          closeRt.close(claim, key, scanFrom),
+          closeRt.close(claim, key, fromBlock),
           new Promise((_, rej) => {
             timer = setTimeout(() => rej(new Error('cooperative close timeout 600s')), 600_000);
             timer.unref?.();
@@ -882,45 +949,75 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         if (!res) throw new Error('miner has no cooperative submitter');
         return res;
       } catch (closeErr) {
-        if (closeErr?.cause) {
-          console.log(`   Close error detail: ${String(closeErr.cause?.message || closeErr.cause).slice(0, 200)}`);
-        }
+        const decision = closeFailureDecision(closeErr);
+        console.log(`   Close error detail [${decision.category}]: ${decision.text.slice(0, 300)}`);
         throw closeErr;
       } finally {
         if (timer) clearTimeout(timer);
       }
   };
-  // RPC gateway flaps (502/503, observed 2026-12-22) kill close
-  // reconciliation mid-flight; retry the same claim in-process a few
-  // times, reconciling on-chain between attempts, instead of exiting
-  // into a full supervisor resume cycle. Miner timeouts do not retry.
+  // Close delivery/reconciliation policy (batch slot2, 2026-12-24):
+  // SDK 0.19 bounds close() by remainingBlocks x 1s expectedBlockTime
+  // + 60s, so RECONCILIATION_UNKNOWN can arrive well before real
+  // expiry. Ambiguous failures never ban/record close-fail. A miner
+  // 409 "close is in progress" means poll chain state only. Other
+  // reconciliation failures may resubmit at most 5 deliveries, each
+  // with a fresh scan block, only while >120 blocks of lifetime
+  // remain; near/past expiry, poll through expiry + 90-block grace,
+  // then journal close-unknown for manual fee-checked recover.
   for (let closeAttempt = 1; ; closeAttempt++) {
     try {
       settlement = checkpointClaim
-        ? await submitClose(checkpointClaim)
-        : await session.closeCooperative(submitClose);
+        ? await submitClose(checkpointClaim, scanFrom)
+        : await session.closeCooperative((claim) => submitClose(claim, scanFrom));
       break;
     } catch (coopErr) {
-      console.log(`   Cooperative close failed (${String(coopErr.message).slice(0, 90)}), checking on-chain channel state...`);
-      const snap = await (httpsRt || rt).snapshot(channelId).catch(() => null);
+      const decision = closeFailureDecision(coopErr);
+      console.log(`   Cooperative close attempt ${closeAttempt} failed [${decision.category}] (${String(coopErr.message).slice(0, 110)}), checking on-chain channel state...`);
+      const snap = await freshCloseSnapshot();
       if (snap?.channel && snap.channel.state !== 'Open') {
         console.log(`   Channel is already ${snap.channel.state} on-chain!`);
         settlement = { txHash: '(settled-by-miner)' };
         break;
       }
-      if (shouldBanMinerForCloseFailure(coopErr.message)) {
-        // Accepted the escrow, did not finish/sign cooperative
-        // settlement: the exact failure that earns nobody anything.
-        // 24h ban (was 60m) + outcomes ledger, never force-settle.
+      if (decision.category === 'miner-refusal') {
         recordMinerOutcome(target, 'close-fail', totalGn);
         banMiner(target.miner, 24 * 60);
-        throw new Error('Cooperative close did not finalize within 600s — miner banned 24h, skipping force-settle (cooperative-only mode)');
+        throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
       }
-      if (closeAttempt >= 5) {
-        throw new Error(`Cooperative close interrupted by RPC failure (${String(coopErr.message).slice(0, 90)}) — miner not banned, resume will retry close`);
+      const remainingBlocks = snap?.block !== undefined ? expiryBlock - BigInt(snap.block) : null;
+      if (decision.category === 'in-progress' || closeAttempt >= 5 ||
+          (remainingBlocks !== null && remainingBlocks <= 120n)) {
+        const label = decision.category === 'in-progress'
+          ? 'miner close in progress'
+          : 'close outcome unknown near expiry / delivery budget exhausted';
+        // Poll through actual expiry + grace even on a 3600-block
+        // channel: budget from remaining blocks at a conservative
+        // 2.5s/block + 5m, never the SDK's 1s/block assumption.
+        const pollBudgetMs = remainingBlocks !== null && remainingBlocks > 0n
+          ? Math.min(2 * 60 * 60 * 1000, Number(remainingBlocks) * 2500 + 5 * 60 * 1000)
+          : 30 * 60 * 1000;
+        const polled = await pollCloseState({ maxPollMs: pollBudgetMs, label });
+        if (polled.closed) {
+          console.log(`   Channel is already ${polled.snap.channel.state} on-chain!`);
+          settlement = { txHash: '(settled-by-miner)' };
+          break;
+        }
+        markCloseUnknown(`${label}; category=${decision.category}; ${decision.text.slice(0, 240)}`, polled.snap || snap);
+        throw new Error(`Cooperative close outcome unknown [${decision.category}] past expiry+grace or poll budget — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)`);
       }
-      console.log(`   RPC failure during close; retry ${closeAttempt}/5 in 15s...`);
-      await sleep(15_000);
+      const polled = await pollCloseState({ maxPollMs: 30_000, label: 'reconciliation unknown, brief poll before resubmit' });
+      if (polled.closed) {
+        console.log(`   Channel is already ${polled.snap.channel.state} on-chain!`);
+        settlement = { txHash: '(settled-by-miner)' };
+        break;
+      }
+      if (polled.expired) {
+        markCloseUnknown(`reconciliation unknown past expiry+grace; ${decision.text.slice(0, 240)}`, polled.snap);
+        throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
+      }
+      scanFrom = closeScanFromBlock({ allowanceBlock: scanFrom, freshBlock: polled.snap?.block });
+      console.log(`   [close] resubmitting delivery ${closeAttempt + 1}/5 with fresh scanFrom=${scanFrom} (remainingBlocks=${remainingBlocks})...`);
     }
   }
 
