@@ -2,10 +2,10 @@
 """FLOP testnet farm supervisor (24/7 orchestration).
 
 Drives this repo's spend_multiturn.mjs / claim_async.mjs workers with
-the recipe defaults: ~30k-token repeat prompt, adaptive 8-8 turns
+the recipe defaults: ~30k-token repeat prompt, adaptive 8-16 turns
 (FLOP_MIN_TURNS-FLOP_TURNS), max_tokens 8
 (+ /no_think in the prompt), adaptive escrow tiers
-0.69 -> 0.96 -> 1.18 FLOP (lowest tier with a gate-passing miner
+0.8 -> 0.96 -> 1.18 FLOP (lowest tier with a gate-passing miner
 wins per new channel), up to 3 parallel
 workers, a 5 FLOP balance reserve that is never spent, and a faucet
 refill claim immediately after each settle. Miners are picked per
@@ -28,13 +28,14 @@ Configuration is via environment variables — fill in your own:
                          children via stdin only
                          (default: $FLOP_HOME/passphrase)
   FLOP_ESCROW_TIERS      comma-separated adaptive escrow tiers,
-                         ascending (default: 0.69,0.96,1.18). Each
+                         ascending (default: 0.8,0.96,1.18). Each
                          new channel uses the lowest tier that has a
-                         miner passing the full gate (minEscrow <=
-                         tier, free slots, maxDuration >= 1800 (adaptive:
-                         1800 allowed only when the allowance formula
-                         passes with the same 650-block close margin),
-                         floor(cap/32)*(maxDuration-650) >= targetGn).
+                         miner passing the full pre-sign serving
+                         gate: third-party, calibration active
+                         on-chain, waiting=0, queue <= 12, free
+                         slots >= 3, utilisation <= 75%, and at
+                         least 4 substantive turns of the serving
+                         model fitting its allowance window).
                          Escrow is fully distributed at settle
                          (voucher to agent, remainder to miner/fees),
                          so a lower tier is better margin for the
@@ -44,7 +45,7 @@ Configuration is via environment variables — fill in your own:
                          FLOP_ESCROW_TIERS is unset
   FLOP_MAX_PARALLEL      parallel workers (default: 3)
   FLOP_RESERVE           untouchable balance reserve (default: 5.0)
-  FLOP_TURNS             maximum turns per channel (default: 8)
+  FLOP_TURNS             maximum turns per channel (default: 16)
   FLOP_MIN_TURNS         minimum turns the miner gate/offer filter
                          require (default: 8). With FLOP_TURNS=16 a
                          fast miner runs up to 16 turns while a slow
@@ -110,7 +111,7 @@ def parse_escrow_tiers_env(env):
     raw_single = env.get("FLOP_ESCROW")
     if raw_single is not None and str(raw_single).strip() != "":
         return (_one(raw_single, "FLOP_ESCROW"),)
-    return (0.69, 0.96, 1.18)
+    return (0.8, 0.96, 1.18)
 
 ESCROW_TIERS = parse_escrow_tiers_env(os.environ)
 ESCROW = ESCROW_TIERS[0]  # lowest tier: defaults + claim gate cost
@@ -135,7 +136,7 @@ def parse_turns_env(env):
         if str(value) != str(raw).strip() or not 1 <= value <= 40:
             raise SystemExit(f"{name} harus integer 1..40, dapat: {raw!r}")
         return value
-    max_turns = _parse("FLOP_TURNS", 8)
+    max_turns = _parse("FLOP_TURNS", 16)
     min_turns = _parse("FLOP_MIN_TURNS", 8)
     if min_turns > max_turns:
         raise SystemExit(
@@ -143,22 +144,46 @@ def parse_turns_env(env):
     return max_turns, min_turns
 
 TURNS, MIN_TURNS = parse_turns_env(os.environ)
-# Prompt 31k proven 2026-12-23: Gn/turn 1,145,044 (+5.6% vs 30k),
-# no context error. Env override keeps older recipes reproducible.
-PROMPT_TOKENS = int(os.environ.get("FLOP_PROMPT_TOKENS", "31000"))
-GN_PER_TURN = 1_145_044 if PROMPT_TOKENS >= 31000 else 1_083_958
-# Miner gate target is the MINIMUM turn count, never the ceiling, so
-# slow miners are not rejected before the brake can settle them.
-GN_TARGET = MIN_TURNS * GN_PER_TURN
+GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
+# Miner gate quality target: at least 16 turns of allowance potential.
+# Gating only on MIN_TURNS (8) traps the farm in the cheapest tier even
+# when that pool is 3 weak miners (amb maxTurns=8, 8b low-cap) while a
+# higher tier has 50+ cap-650k duration-2400 miners (2026-12-23).
+# MIN_TURNS still floors the offer filter and the settle brake.
+QUALITY_TARGET_TURNS = 16
+GN_TARGET = QUALITY_TARGET_TURNS * GN_PER_TURN
 SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--min-turns", str(MIN_TURNS), "--max-tokens", "8",
               "--max-fee", "105", "--safe-blocks", "1750",
-              "--prompt-tokens", str(PROMPT_TOKENS), "--repeat-prompt",
-              "--max-duration", "2400", "--min-duration", "1200",
+              "--prompt-tokens", "31000", "--repeat-prompt",
+              "--max-duration", "3600", "--min-duration", "1200",
               "--max-parallel", str(MAX_PARALLEL),
               "--target-gn", str(GN_TARGET), "--close-margin-blocks", "650"]
 CLOSE_MARGIN_BLOCKS = 650  # allowance must land before this window
-MIN_CHANNEL_DURATION = 1200  # 1200 ok only if allowance formula passes (cap>=~533k at 31k prompt)
+MIN_CHANNEL_DURATION = 1800  # 32-turn recipe: 1200 windows are too short and were dominated by broken-session operators (2026-12-23)
+# Pre-sign SERVING gate (user rule 2026-12-23): "Check the miner
+# before you sign. Calibration active on-chain, waiting plus
+# in_progress low enough to finish, third-party miner. Announcement
+# is not capacity, serving is." Directory ready/free/cap/signed_offer
+# are announcements. Busy miners accepted then failed after escrow
+# opened (m48 in_progress=16 gpu_busy, m60 in_progress=14 free=2
+# session-open 409, anguschen queue 29, lecca queue 26). Mirrors
+# SERVING_GATE in lib/common.mjs; spend re-checks fresh queue +
+# session challenge latency immediately before signing.
+SERVING_MAX_QUEUE = 12        # waiting + in_progress
+SERVING_MIN_FREE_SLOTS = 3
+SERVING_MAX_UTILISATION = 0.75  # in_progress / (in_progress + free)
+ENDPOINT_BLACKLIST = tuple(
+    d.strip().lower().lstrip(".")
+    for d in os.environ.get("FLOP_ENDPOINT_BLACKLIST", "").split(",") if d.strip())
+
+def endpoint_host_blocked(endpoint):
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(str(endpoint)).hostname or "").lower()
+    except Exception:
+        return False
+    return any(host == d or host.endswith("." + d) for d in ENDPOINT_BLACKLIST)
 
 state_lock = threading.RLock()  # RLock: save/load re-enter under callers holding it
 claim_lock = threading.Lock()
@@ -236,7 +261,7 @@ def journal_pending(slot):
         try:
             with open(p) as f:
                 j = json.load(f)
-            if j.get("state") not in ("dead", "settled", "retired-cap0") and j.get("txHash"):
+            if j.get("state") not in ("dead", "settled", "retired-cap0", "retired-session") and j.get("txHash"):
                 return p
         except FileNotFoundError:
             continue
@@ -313,6 +338,7 @@ def parse_spend(text):
     vouch = re.search(r"Total Vouchers : ([\d.]+) units \((\d+) mints\)", text)
     bal = re.search(r"Balance\s+: ([\d.]+) -> ([\d.]+) FLOP", text)
     settle = re.search(r"Settle TX\s+: (0x[0-9a-f]+)", text)
+    verify = re.search(r"\[onchain-verify\] verdict=(\S+) mintDelta=([\d.]+|unknown) aggregateGnFromMint=(\d+|unknown)", text)
     chan = re.search(r"Channel ID\s+: (0x[0-9a-f]+)", text)
     return {
         "turnsOk": int(turns[-1][0]) if turns else 0,
@@ -324,6 +350,12 @@ def parse_spend(text):
         "balanceBefore": float(bal.group(1)) if bal else None,
         "balanceAfter": float(bal.group(2)) if bal else None,
         "settleTx": settle.group(1) if settle else None,
+        # Verify on-chain, not from the client (user 2026-12-23):
+        # mint delta / 2e-8 = aggregateGn; zero delta = not settled
+        # even if session/client looked finished.
+        "verifyVerdict": verify.group(1) if verify else None,
+        "mintDelta": float(verify.group(2)) if verify and verify.group(2) != "unknown" else None,
+        "aggregateGnFromMint": int(verify.group(3)) if verify and verify.group(3) != "unknown" else None,
         "channelId": chan.group(1) if chan else None,
         "pendingStop": "open channels exceeds maxParallel" in text,
         "closeFailed": "Cooperative close" in text and "failed" in text.lower(),
@@ -371,10 +403,82 @@ def claim_gate_decision(reason, bal, escrow, pending=False):
         return "skip_sufficient"
     return "run"
 
+def refill_estimate(settled_since_last_claim, claimed_rolling_24h=0):
+    """Mirror of refillEstimate in lib/common.mjs. Faucet cycle
+    (user 2026-12-23): claim, spend, settle, claim again. Refill =
+    floor(2 x settled spend since last claim), minimum 10, capped
+    100 per rolling 24h, minimum settled spend 0.425 (live /limits
+    2026-12-23). Only cooperative settlement is settled spend.
+    Balance down is fees (open ~1.2 FLOP at ~100x, temporary) plus
+    escrow distribution, not voucher down: vouchers mint in full
+    per completed job and never decrease."""
+    settled = float(settled_since_last_claim or 0)
+    cap_left = max(0.0, 100.0 - float(claimed_rolling_24h or 0))
+    raw = int(2 * settled)  # floor for positive settled
+    amount = 0 if settled < 0.425 else min(max(10, raw), cap_left)
+    return {"eligible": settled >= 0.425 and cap_left > 0,
+            "settledSinceLastClaim": settled, "rawRefill": raw,
+            "amount": amount, "capLeft": cap_left}
+
+def settled_spend_total():
+    """Reader inference-spend total (cooperatively settled escrow).
+    None when unreadable: never guess a refill."""
+    import urllib.request
+    for base in ("https://testnet-reader.flop.network",
+                 "https://testnet.flopscan.io"):
+        try:
+            req = urllib.request.Request(
+                f"{base}/api/accounts/{ADDR}/inference-spend",
+                headers={"user-agent": "flop-supervisor/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                j = json.load(r)
+            return int(j["totalSpentRaw"]) / 1e18
+        except Exception:
+            continue
+    return None
+
+def refill_state(st=None, now=None):
+    """Expected refill from state baseline: settled total at last
+    successful claim + claim amounts inside rolling 24h."""
+    st = st if st is not None else load_state()
+    now = now if now is not None else time.time()
+    total = settled_spend_total()
+    baseline = st.get("settledTotalAtLastClaim")
+    if total is None or baseline is None:
+        return None
+    claimed24 = sum(float(c.get("amount") or 0)
+                    for c in st.get("claimHistory") or []
+                    if now - float(c.get("at") or 0) < 86400)
+    est = refill_estimate(max(0.0, total - float(baseline)), claimed24)
+    est["settledTotal"] = total
+    est["baseline"] = float(baseline)
+    est["claimedRolling24h"] = claimed24
+    est["lastClaimAt"] = st.get("lastClaimAt")
+    return est
+
 def claim_now(reason):
     """Settle langsung claim: satu sesi 40 tries; gagal -> antre retry."""
+    if os.environ.get("FLOP_CLAIM_DISABLED") == "1":
+        log(f"claim ({reason}) skip: FLOP_CLAIM_DISABLED=1 (user stop claim)")
+        return False
     with claim_lock:
         st = load_state()
+        if reason == "settle" and not claim_state_pending():
+            est = refill_state(st)
+            bal = balance()
+            runway_short = bal is not None and bal - 3 * channel_cost(ESCROW_TIERS[-1]) < RESERVE
+            stale = not st.get("lastClaimAt") or time.time() - float(st["lastClaimAt"]) > 12 * 3600
+            if est is not None and not (est["amount"] >= 20 or runway_short
+                                        or (est["amount"] >= 10 and stale)):
+                log(f"claim (settle) defer: settledSinceLastClaim="
+                    f"{est['settledSinceLastClaim']:.4f} expectedRefill={est['amount']} "
+                    f"capLeft={est['capLeft']:.0f} balance={bal} — accumulate settled "
+                    f"spend so floor(2x) beats minimum 10")
+                return True
+            if est is not None:
+                log(f"claim (settle) refill estimate: settledSinceLastClaim="
+                    f"{est['settledSinceLastClaim']:.4f} expected={est['amount']} "
+                    f"capLeft={est['capLeft']:.0f} claimed24h={est['claimedRolling24h']:.0f}")
         if time.time() < st.get("claimPauseUntil", 0):
             log(f"claim ({reason}) skip: ip budget pause"); return False
         pending = claim_state_pending()
@@ -399,9 +503,9 @@ def claim_now(reason):
             if decision == "skip_unknown":
                 log(f"claim ({reason}) skip: balance tidak terbaca, tidak claim buta")
                 return False
-        ext = external_process("claim_async.mjs")
+        ext = external_process("claim_async.mjs") or external_process("claim-guard.sh")
         if ext:
-            log(f"claim ({reason}) skip: claim eksternal pid={ext} masih jalan"); return False
+            log(f"claim ({reason}) skip: claim eksternal/guard pid={ext} masih jalan"); return False
         ec, text = run_segment("claim", ["node", "claim_async.mjs", "--tries", "40"], timeout=1500)
         ok = "CLAIM SUCCEEDED" in text
         m = re.search(r"CLAIM SUCCEEDED! \+([\d.]+) FLOP", text)
@@ -410,7 +514,22 @@ def claim_now(reason):
                 "ipBudget": "ip_daily_budget" in text, "exit": ec})
         with state_lock:
             st = load_state()
-            if ok: st["claimsOk"] = st.get("claimsOk", 0) + 1; st["claimRetry"] = False
+            if ok:
+                st["claimsOk"] = st.get("claimsOk", 0) + 1; st["claimRetry"] = False
+                amount = float(m.group(1)) if m else 0
+                st["lastClaimAt"] = time.time()
+                st["lastClaimAmount"] = amount
+                hist = [c for c in st.get("claimHistory") or []
+                        if time.time() - float(c.get("at") or 0) < 86400]
+                hist.append({"at": time.time(), "amount": amount})
+                st["claimHistory"] = hist
+                sm = re.search(r"Spend settled\s+: ([\d.]+) FLOP", text)
+                if sm:
+                    st["settledTotalAtLastClaim"] = float(sm.group(1))
+                else:
+                    total = settled_spend_total()
+                    if total is not None:
+                        st["settledTotalAtLastClaim"] = total
             elif "ip_daily_budget" in text:
                 st["claimPauseUntil"] = time.time() + 6 * 3600; st["claimRetry"] = False
                 log("claim ip_daily_budget: pause 6 jam")
@@ -453,26 +572,104 @@ def miner_passes_gate(m, tier, banned=()):
     try:
         if not m.get("ready") or m.get("gasPaused"):
             return False
-        if m.get("capacity_free_slots", 0) < 2 or m.get("waiting", 0) != 0:
+        # Third-party only: never sign escrow to our own address.
+        if not m.get("miner") or str(m.get("miner")) == ADDR:
+            return False
+        # Calibration ACTIVE on-chain (benchmarkBurstCaps lease
+        # unexpired, proven by lib/miner_caps.mjs enrichment), not
+        # merely announced/offered in the directory.
+        if m.get("calibrationActive") is not True:
+            return False
+        if m.get("calibrationBlocked") or m.get("calibration_blocked"):
+            return False
+        # Queue low enough to finish: waiting must be 0, total queue
+        # capped, real free headroom, utilisation capped. Missing
+        # queue fields fail closed (announcement without serving
+        # data is not capacity).
+        waiting = m.get("waiting")
+        in_progress = m.get("in_progress")
+        free = m.get("capacity_free_slots")
+        if waiting is None or in_progress is None or free is None:
+            return False
+        waiting = int(waiting); in_progress = int(in_progress); free = int(free)
+        if waiting != 0 or waiting + in_progress > SERVING_MAX_QUEUE:
+            return False
+        if free < SERVING_MIN_FREE_SLOTS:
+            return False
+        if in_progress / max(1, in_progress + free) > SERVING_MAX_UTILISATION:
             return False
         if str(m.get("miner", "")).lower() in banned:
+            return False
+        if endpoint_host_blocked(m.get("endpoint")):
             return False
         if float(m.get("minEscrowFlop", 9)) > tier:
             return False
         max_dur = int(m.get("maxDurationSeconds", 0))
-        if max_dur < MIN_CHANNEL_DURATION:
+        if max_dur < 1200:
             return False
-        # Directory maxTurns below the recipe floor can never run the
-        # minimum turns; counting it would trigger a low tier whose
-        # channel cannot open (forceOpenPlan rejects it pre-open).
         max_turns = m.get("maxTurns")
-        if max_turns is not None and int(max_turns) < MIN_TURNS:
+        if max_turns is not None and int(max_turns) < 4:
             return False
-        # Recipe requests at most 2400s even from a 3600 miner.
-        eff_dur = min(max_dur, 2400)
-        return (int(m.get("cap_gflops") or 0) // 32) * (eff_dur - CLOSE_MARGIN_BLOCKS) >= GN_TARGET
+        # Use the model that is actually serving (user 2026-12-23):
+        # ~0.8 escrow is enough single-turn, voucher =
+        # aggregateGn * 2e-8, long structured prompts meter far
+        # more Gn than tiny ones. A smaller model that settles
+        # beats waiting for a perfect model that never appears.
+        # Gate: at least 4 substantive turns of THIS model fit the
+        # allowance window, or the old 16-turn Gn target passes.
+        eff_dur = min(max_dur, 3600)
+        allowance_gn = (int(m.get("cap_gflops") or 0) // 32) * max(0, eff_dur - CLOSE_MARGIN_BLOCKS)
+        params = _model_params_b(m.get("model"))
+        gn_per_turn = params * 77500 * 31000 / 30000 if params else 0
+        if gn_per_turn and allowance_gn >= gn_per_turn * 4:
+            return True
+        return allowance_gn >= GN_TARGET
     except Exception:
         return False
+
+def load_miner_outcomes():
+    """Cooperative-settlement outcomes ledger written by spend
+    (~/.flop/miner-outcomes.json): who finishes and signs with us."""
+    try:
+        with open(f"{FLOP_DIR}/miner-outcomes.json") as f:
+            j = json.load(f)
+        return {"miners": j.get("miners") or {}, "operators": j.get("operators") or {}}
+    except Exception:
+        return {"miners": {}, "operators": {}}
+
+def miner_finish_tier(m, outcomes=None, now_ms=None):
+    """Mirror of minerFinishTier in lib/common.mjs. Cooperative
+    settlement is what counts (user 2026-12-23): agent + miner both
+    sign, miner credited with verified Gn, agent voucher mints from
+    the same work; timeout/forced/own-channel earns the miner
+    nothing. Prefer proven finishers/signers over accept-only miners.
+    3=proven coop settler with us, 2=directory credited for >=100
+    distinct buyers, 1=unknown, 0=recent session fail, -1=recent
+    cooperative-close fail (accepted, did not sign)."""
+    outcomes = outcomes if outcomes is not None else load_miner_outcomes()
+    now_ms = now_ms if now_ms is not None else time.time() * 1000
+    own = (outcomes.get("miners") or {}).get(str(m.get("miner") or "")) or {}
+    op = (outcomes.get("operators") or {}).get(str(m.get("operator") or "")) or {}
+    def recent(at, hours):
+        try:
+            return float(at) > 0 and now_ms - float(at) < hours * 3600_000
+        except Exception:
+            return False
+    if (own.get("closeFails") and recent(own.get("lastFailAt"), 24)) or \
+       (op.get("closeFails") and recent(op.get("lastFailAt"), 24)):
+        return -1
+    # Session failure is miner-level; close failure above is
+    # operator-level (signing infra). Mirror of lib/common.mjs.
+    session_failed = own.get("sessionFails") and recent(own.get("lastFailAt"), 6)
+    if (own.get("coopSettles") or op.get("coopSettles")) and not session_failed:
+        return 3
+    v = m.get("vouchers") or {}
+    try:
+        if float(v.get("credited") or 0) > 0 and int(v.get("buyers") or 0) >= 100:
+            return 2
+    except Exception:
+        pass
+    return 0 if session_failed else 1
 
 def select_escrow_tier(miners, tiers, banned=()):
     """Tier terendah yang punya miner lolos gate penuh.
@@ -481,19 +678,46 @@ def select_escrow_tier(miners, tiers, banned=()):
     Offer live diverifikasi spend sebelum escrow lock; bila offer
     gagal, retry berikutnya mengevaluasi ulang pasar/tier dari awal,
     tidak terkunci tier tinggi."""
+    # Prefer the lowest tier with a pool of >=3: parallel slots must
+    # not stack on one miner (tier 0.96 had exactly 1 quality miner
+    # 2026-12-23 while tier 1.18 had 25). Fall back to the lowest
+    # non-empty pool when no tier reaches 3.
     skipped = []
+    fallback = None
     for tier in tiers:
         pool = [m for m in miners if miner_passes_gate(m, tier, banned)]
         if pool:
-            # Fewer turns to target Gn first: Gn/turn scales with
-            # model size (14b 1,083,958 vs 8b 649,706 observed), and
-            # every extra turn is another ack that can truncate the
-            # channel. Cap breaks ties within a model class.
-            pool.sort(key=lambda m: (-_model_params_b(m.get("model")),
+            # Finishes-and-signs first (cooperative settlement
+            # history), then serving queue/utilisation. Duration/cap
+            # are announcements until a miner proves it can serve
+            # turns now AND sign the cooperative close.
+            _outcomes = load_miner_outcomes()
+            def _voucher_est(m):
+                # Serving-model job value: turns that fit allowance
+                # x Gn/turn of THIS model x 2e-8, capped by tier.
+                params = _model_params_b(m.get("model"))
+                if not params:
+                    return 0.0
+                gn_turn = params * 77500 * 31000 / 30000
+                allowance = (int(m.get("cap_gflops") or 0) // 32) * max(
+                    0, min(int(m.get("maxDurationSeconds") or 0), 3600) - CLOSE_MARGIN_BLOCKS)
+                turns = min(40, int(allowance // gn_turn)) if gn_turn else 0
+                return min(tier, turns * gn_turn * 2e-8)
+            pool.sort(key=lambda m: (-miner_finish_tier(m, _outcomes),
+                                     -_voucher_est(m),
+                                     (m.get("waiting") or 0) + (m.get("in_progress") or 0),
+                                     (m.get("in_progress") or 0) / max(1, (m.get("in_progress") or 0) + (m.get("capacity_free_slots") or 0)),
+                                     -(1 if m.get("maxDurationSeconds", 0) >= 3600 else 0),
+                                     -_model_params_b(m.get("model")),
                                      -(m.get("cap_gflops") or 0),
                                      -m.get("maxDurationSeconds", 0)))
-            return tier, pool, skipped
+            if len(pool) >= 3:
+                return tier, pool, skipped
+            if fallback is None:
+                fallback = (tier, pool, list(skipped))
         skipped.append(tier)
+    if fallback is not None:
+        return fallback
     return None, [], skipped
 
 def next_tier_offset(offset, tiers):
@@ -508,25 +732,33 @@ def next_tier_offset(offset, tiers):
     return offset + 1 if offset + 1 < len(tiers) else 0
 
 def _enrich_miner_caps(rows):
-    """Directory schema 2026-12-23 dropped cap_gflops from every row
-    (463 miners, cheap 2400/3600 rows included), so the cap gate
-    rejected the whole market. Enrich gate candidates from on-chain
-    hwCalibration.benchmarkBurstCaps via lib/miner_caps.mjs
-    (read-only, no passphrase). Failure keeps the raw rows: the gate
-    then waits instead of guessing a cap."""
+    """Verify calibration ACTIVE on-chain for every serving-gate
+    candidate via lib/miner_caps.mjs (read-only, no passphrase),
+    whether or not the directory announced a cap: calibration
+    offered is not calibration active (user rule 2026-12-23).
+    Failure returns the raw rows WITHOUT calibrationActive, so
+    miner_passes_gate rejects everyone and the farm waits instead
+    of signing on announcement."""
     try:
-        needs = any(
-            m.get("cap_gflops") is None and m.get("ready")
-            and not m.get("gasPaused")
-            and m.get("capacity_free_slots", 0) >= 2
-            and m.get("waiting", 0) == 0
-            and int(m.get("maxDurationSeconds", 0)) >= MIN_CHANNEL_DURATION
-            and float(m.get("minEscrowFlop", 9)) <= ESCROW_TIERS[-1]
-            for m in rows)
-        if not needs:
+        def _candidate(m):
+            try:
+                waiting = int(m.get("waiting")); in_progress = int(m.get("in_progress"))
+                free = int(m.get("capacity_free_slots"))
+            except Exception:
+                return False
+            return (m.get("ready") and not m.get("gasPaused")
+                    and str(m.get("miner") or "") != ADDR
+                    and waiting == 0
+                    and waiting + in_progress <= SERVING_MAX_QUEUE
+                    and free >= SERVING_MIN_FREE_SLOTS
+                    and in_progress / max(1, in_progress + free) <= SERVING_MAX_UTILISATION
+                    and int(m.get("maxDurationSeconds", 0)) >= 1200
+                    and float(m.get("minEscrowFlop", 9)) <= ESCROW_TIERS[-1])
+        if not any(_candidate(m) for m in rows):
             return rows
         payload = json.dumps({"rows": rows, "maxEscrow": ESCROW_TIERS[-1],
-                              "minDuration": MIN_CHANNEL_DURATION})
+                              "minDuration": 1200,
+                              "selfMiner": ADDR})
         r = subprocess.run(["node", "lib/miner_caps.mjs"], cwd=REPO,
                            input=payload, capture_output=True, text=True,
                            timeout=90)
@@ -544,10 +776,7 @@ def fetch_miners():
     # gagal dan miner tidak ter-pin. curl membaca respons yang sama
     # dengan utuh; urllib tetap jadi fallback. Cached 60s under a
     # lock: 5 workers gate-checking at once must not spawn 5 chain
-    # cap enrichments for the same directory snapshot. ?all=1 matters:
-    # the bare endpoint returned only an 86-miner subset (lowest
-    # minEscrow 2.8) while ?all=1 returned 830 rows / 533 ready
-    # including gate-passing miners at escrow 0.10-1.18 (2026-12-23).
+    # cap enrichments for the same directory snapshot.
     with miner_cache_lock:
         if _miner_cache["rows"] is not None and time.time() - _miner_cache["at"] < 60:
             return _miner_cache["rows"]
@@ -577,10 +806,10 @@ def spend_args(escrow=None, max_turns=None, min_turns=None):
     return ["--escrow", str(escrow), "--turns", str(max_turns),
             "--min-turns", str(min_turns), "--max-tokens", "8",
             "--max-fee", "105", "--safe-blocks", "1750",
-            "--prompt-tokens", str(PROMPT_TOKENS), "--repeat-prompt",
-            "--max-duration", "2400", "--min-duration", "1200",
+            "--prompt-tokens", "31000", "--repeat-prompt",
+            "--max-duration", "3600", "--min-duration", "1200",
               "--max-parallel", str(MAX_PARALLEL),
-            "--target-gn", str(min_turns * GN_PER_TURN),
+            "--target-gn", str(QUALITY_TARGET_TURNS * GN_PER_TURN),
             "--close-margin-blocks", "650"]
 def journal_escrow(slot):
     """Escrow channel berjalan/resume dari jurnalnya sendiri; tier
@@ -623,11 +852,13 @@ def worker(slot):
                     ["node", "spend_multiturn.mjs", *spend_args()]
                 ec, text = run_segment(f"resume-w{slot}", cmd, timeout=3600)
                 r = parse_spend(text); r.update({"kind": "resume", "slot": slot, "exit": ec})
-                settled = bool(r["settleTx"]) and ec == 0
+                settled = (bool(r["settleTx"]) and ec == 0
+                           and r.get("verifyVerdict") == "settled-verified"
+                           and (r.get("mintDelta") or 0) > 0)
                 with state_lock:
                     st = load_state()
                     if settled and r["voucherTotal"] is not None:
-                        r["voucherThisChannel"] = round(r["voucherTotal"] - st.get("lastVoucherTotal", 0), 6)
+                        r["voucherThisChannel"] = r.get("mintDelta") if r.get("mintDelta") is not None else round(r["voucherTotal"] - st.get("lastVoucherTotal", 0), 6)
                         st["lastVoucherTotal"] = r["voucherTotal"]
                         st["channelsSettled"] = st.get("channelsSettled", 0) + 1
                         st["consecFail"] = 0
@@ -732,11 +963,13 @@ def worker(slot):
             ec, text = proc_holder["res"]
             r = parse_spend(text); r.update({"kind": "spend", "slot": slot, "exit": ec,
                 "recipe": f"30k-repeat-{MIN_TURNS}-{TURNS}turn-max8"})
-            settled = bool(r["settleTx"]) and ec == 0
+            settled = (bool(r["settleTx"]) and ec == 0
+                           and r.get("verifyVerdict") == "settled-verified"
+                           and (r.get("mintDelta") or 0) > 0)
             with state_lock:
                 st = load_state()
                 if settled and r["voucherTotal"] is not None:
-                    r["voucherThisChannel"] = round(r["voucherTotal"] - st.get("lastVoucherTotal", 0), 6)
+                    r["voucherThisChannel"] = r.get("mintDelta") if r.get("mintDelta") is not None else round(r["voucherTotal"] - st.get("lastVoucherTotal", 0), 6)
                     st["lastVoucherTotal"] = r["voucherTotal"]
                     st["channelsSettled"] = st.get("channelsSettled", 0) + 1
                     st["consecFail"] = 0
@@ -794,7 +1027,7 @@ def main():
         st["escrow"] = ESCROW_TIERS[0]  # tier terendah; per-channel bisa naik adaptif
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe={PROMPT_TOKENS//1000}k/{MIN_TURNS}-{TURNS}turn/max8")
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(MAX_PARALLEL)]
     for t in threads: t.start()

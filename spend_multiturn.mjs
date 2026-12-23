@@ -17,12 +17,12 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
+  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
-import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision } from './lib/journal.mjs';
+import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
@@ -78,6 +78,50 @@ function banMiner(addr, minutes = 60) {
   } catch (e) { debugLog('miner-bans', e); }
 }
 
+
+// Cooperative-settlement outcomes ledger: who actually FINISHES AND
+// SIGNS with us (user, 2026-12-23). Cooperative settlement is what
+// counts: agent + miner both sign, miner credited with verified Gn,
+// agent voucher mints from the same work. Timeout/forced/own-channel
+// earns the miner nothing and earns us nothing, so a miner who only
+// accepts is a liability. Recorded per miner and per operator;
+// minerFinishTier (lib/common.mjs) ranks proven signers first and
+// recent close/session failures last. Machine restarts and RPC
+// failures are NOT recorded as miner failures.
+const OUTCOMES_PATH = path.join(os.homedir(), '.flop', 'miner-outcomes.json');
+function loadMinerOutcomes() {
+  try {
+    const j = JSON.parse(fs.readFileSync(OUTCOMES_PATH, 'utf8'));
+    return { miners: j?.miners || {}, operators: j?.operators || {} };
+  } catch { return { miners: {}, operators: {} }; }
+}
+function recordMinerOutcome(target, kind, totalGn = 0) {
+  try {
+    const outcomes = loadMinerOutcomes();
+    const now = Date.now();
+    const bump = (bucket, key) => {
+      if (!key) return;
+      const e = bucket[key] || (bucket[key] = {});
+      if (kind === 'coop-settle') {
+        e.coopSettles = (e.coopSettles || 0) + 1;
+        e.coopGn = (e.coopGn || 0) + Number(totalGn || 0);
+        e.lastCoopAt = now;
+      } else if (kind === 'close-fail') {
+        e.closeFails = (e.closeFails || 0) + 1; e.lastFailAt = now;
+      } else if (kind === 'session-fail') {
+        e.sessionFails = (e.sessionFails || 0) + 1; e.lastFailAt = now;
+      }
+      e.endpoint = target?.endpoint || e.endpoint;
+      e.updatedAt = now;
+    };
+    bump(outcomes.miners, target?.miner);
+    bump(outcomes.operators, target?.operator);
+    fs.mkdirSync(path.dirname(OUTCOMES_PATH), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(OUTCOMES_PATH, JSON.stringify(outcomes, null, 2) + '\n', { mode: 0o600 });
+    console.log(`[outcome] ${kind} miner=${target?.miner} operator=${target?.operator || '?'} totalGn=${totalGn}`);
+  } catch (e) { debugLog('miner-outcomes', e); }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Stage instrumentation + retry budget. SDK 0.17.2 hardcodes 60s aborts in
@@ -121,17 +165,72 @@ async function fetchJson(url, timeoutMs = 20_000) {
   }
 }
 
-async function discoverMiners(opts, api = null) {
+// Pre-open session gate (0 FLOP): a miner whose /session/info does not
+// advertise X-Flop-Session-Challenge can never start a session, so
+// escrow must not be locked there (thefmdev Cloudflare 403, 2026-12-23:
+// two escrow-0.69 channels opened, 0 turns, session-info failed).
+async function sessionChallengeCheck(endpoint, timeoutMs = 8_000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  const started = Date.now();
+  try {
+    const r = await fetch(`${String(endpoint).replace(/\/$/, '')}/session/info`, {
+      headers: { accept: 'application/json', 'user-agent': 'technocore-multiturn/1.0' },
+      signal: ctrl.signal,
+    });
+    // Serving, not announcement: challenge must exist AND answer
+    // fast. Live 2026-12-23: serving pool 561-1477ms, busy m60
+    // 2974ms, anguschen (queue 29) 3323ms.
+    const ms = Date.now() - started;
+    return {
+      ok: hasSessionChallenge(r.headers) && ms <= SERVING_GATE.maxChallengeMs,
+      challenge: hasSessionChallenge(r.headers),
+      status: r.status, ms,
+    };
+  } catch (e) {
+    return { ok: false, challenge: false, status: 0, ms: Date.now() - started, error: String(e?.message || e).slice(0, 80) };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// Fresh queue re-check immediately before signing: the directory
+// snapshot used for ranking can be minutes old by the time offers /
+// calibration / challenge checks finish, and a miner that filled up
+// meanwhile is exactly the accept-then-fail pattern. Calibration
+// proof (lease measured in days) carries over from discovery; queue
+// fields must still pass on a fresh row. Any fetch failure or a
+// vanished row fails closed: no fresh proof, no signature.
+async function freshServingCheck(target, selfMiner) {
+  try {
+    const j = await fetchJson(FLOPMESH_MINERS);
+    const row = (j.data || []).find((m) => m.miner === target.miner);
+    if (!row) return { ok: false, reasons: ['miner vanished from fresh directory'] };
+    const gate = minerServingGate(
+      { ...row, calibrationActive: target.calibrationActive },
+      { selfMiner, requireCalibration: true },
+    );
+    return { ...gate, row };
+  } catch (e) {
+    return { ok: false, reasons: [`fresh directory fetch failed: ${String(e?.message || e).slice(0, 80)}`] };
+  }
+}
+
+async function discoverMiners(opts, api = null, selfMiner = null) {
   const j = await fetchJson(FLOPMESH_MINERS);
-  // Directory schema 2026-12-23 dropped cap_gflops; enrich gate
-  // candidates from on-chain calibration caps before filtering.
-  const rows = api
-    ? await enrichMinerCaps(j.data || [], api, {
-      maxEscrow: opts.escrow, minDuration: opts.minDuration,
-    }).catch((e) => { debugLog('miner-caps', e); return j.data || []; })
-    : (j.data || []);
+  // Calibration active on-chain for EVERY serving candidate, not
+  // just rows missing a directory cap. Fail closed: if the chain
+  // check cannot run, no candidate is proven, so none may be signed
+  // (announcement is not capacity). Resume never reaches here.
+  if (!api) throw new Error('No chain API: cannot prove miner calibration active; refusing to sign escrow');
+  const rows = await enrichMinerCaps(j.data || [], api, {
+    maxEscrow: opts.escrow, minDuration: opts.minDuration, selfMiner,
+  });
   return filterAndRankMiners(rows, {
     maxEscrow: opts.escrow, blacklist: BLACKLIST, banned: loadBannedMiners(),
+    endpointBlacklist: config.endpointBlacklist,
+    preferredMiner: opts.miner || null,
+    selfMiner, requireCalibration: true, outcomes: loadMinerOutcomes(),
     targetGn: opts.targetGn, maxDuration: opts.maxDuration,
     minDuration: opts.minDuration, closeMarginBlocks: opts.closeMarginBlocks,
   });
@@ -470,6 +569,31 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       err.retiredCap0 = true;
       throw err;
     }
+    // Positive-cap channel retired by miner after a killed session:
+    // count separate 409 resume attempts in the journal; retire on
+    // the 3rd so the slot frees instead of looping until expiry.
+    const sd = retiredSessionDecision({
+      sessionOpenError: String(e?.message || e), turnsOk: 0, hasCheckpoint: false,
+      priorAttempts: journalAtOpen.retirement409Attempts || 0,
+      channelId: u8aToHex(channelId), escrow: String(opts.escrow),
+      openedAt: opened.openedAt, maxDuration: opened.maxDuration,
+    });
+    if (sd.attempts > (journalAtOpen.retirement409Attempts || 0)) {
+      const j = readJsonSafe(JOURNAL_PATH) || {};
+      if (sd.retire) {
+        atomicWriteJson(JOURNAL_PATH, { ...j, state: 'retired-session',
+          retirement409Attempts: sd.attempts,
+          retired: { channelId: sd.channelId, escrow: sd.escrow, openedAt: Number(opened.openedAt),
+            maxDuration: Number(opened.maxDuration), expiryBlock: sd.expiryBlock,
+            snapshotCap: String(opened.snapshotCap), reason: sd.reason, at: new Date().toISOString() } });
+        console.log(`[retired-session] channel ${sd.channelId} escrow ${sd.escrow} expiryBlock=${sd.expiryBlock} — slot freed, escrow tracked for refund/recover after expiry`);
+        const err = new Error(`channel retired-session ${sd.channelId} (${sd.reason})`);
+        err.retiredSession = true;
+        throw err;
+      }
+      atomicWriteJson(JOURNAL_PATH, { ...j, retirement409Attempts: sd.attempts });
+      console.log(`[retirement-409] attempt ${sd.attempts}/3 for channel ${sd.channelId}; resume will retry`);
+    }
     throw e;
   }
 
@@ -693,6 +817,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       // Miner settled after a previous close attempt whose response was
       // lost (e.g. WSS 1006): that is a settle, not a failure loop.
       console.log('   Channel already closed on-chain — settled by miner.');
+      if (Number(totalGn) > 0) recordMinerOutcome(target, 'coop-settle', totalGn);
       return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: '(settled-by-miner)' };
     }
     if (decision.status === 'impossible') {
@@ -766,8 +891,12 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         break;
       }
       if (shouldBanMinerForCloseFailure(coopErr.message)) {
-        banMiner(target.miner, 60);
-        throw new Error('Cooperative close did not finalize within 600s — miner banned 60m, skipping force-settle (cooperative-only mode)');
+        // Accepted the escrow, did not finish/sign cooperative
+        // settlement: the exact failure that earns nobody anything.
+        // 24h ban (was 60m) + outcomes ledger, never force-settle.
+        recordMinerOutcome(target, 'close-fail', totalGn);
+        banMiner(target.miner, 24 * 60);
+        throw new Error('Cooperative close did not finalize within 600s — miner banned 24h, skipping force-settle (cooperative-only mode)');
       }
       if (closeAttempt >= 5) {
         throw new Error(`Cooperative close interrupted by RPC failure (${String(coopErr.message).slice(0, 90)}) — miner not banned, resume will retry close`);
@@ -778,6 +907,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   }
 
   if (httpsApi) await Promise.race([httpsApi.disconnect().catch(() => {}), sleep(2000)]);
+  // Cooperative settlement proven: both signed, miner credited with
+  // the verified Gn, voucher mints from the same work.
+  if (Number(totalGn) > 0) recordMinerOutcome(target, 'coop-settle', totalGn);
   return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: settlement.txHash };
   } catch (afterOpenErr) {
     afterOpenErr.channelOpened = true;
@@ -788,7 +920,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 async function main() {
   const opts = parseSpendArgs(process.argv.slice(2), { defaultMaxDuration: DEFAULT_MAX_DURATION_SECONDS });
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--min-turns N] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
+    console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--min-turns N] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
     process.exit(0);
   }
   opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);
@@ -922,18 +1054,31 @@ async function main() {
       process.exit(1);
     }
 
+    // On-chain settlement proof baseline: Agent voucher total BEFORE
+    // the job. Client/session success means nothing if mint delta
+    // is zero afterwards (user, 2026-12-23).
+    let voucherBefore = null;
+    if (!opts.dryRun) {
+      voucherBefore = await fetchVoucherTotals({
+        readers: READERS, address, fetchJson, sleep,
+      }).catch((e) => { debugLog('spend-voucher-before', e); return null; });
+      if (voucherBefore) {
+        console.log(`Voucher before : ${formatFlop(voucherBefore.unitsRaw, 6)} units (${voucherBefore.mints} mints)`);
+      }
+    }
     let result = null;
     if (resume) {
       const target = { miner: resume.miner, model: resume.model, endpoint: resume.endpoint };
       result = await runMultiTurnChannel(api, pair, target, opts, resume);
     }
-    const miners = result ? [] : await discoverMiners(opts, api);
+    const miners = result ? [] : await discoverMiners(opts, api, address);
     if (!result && !miners.length) throw new Error(`No ready miners pass escrow/cap gate (targetGn=${opts.targetGn}, maxDuration=${opts.maxDuration}, closeMarginBlocks=${opts.closeMarginBlocks})`);
 
-    const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 2400 ? 2
+    const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 3600 ? 3
+      : Number(m.maxDurationSeconds || 0) >= 2400 ? 2
       : Number(m.maxDurationSeconds || 0) >= opts.minDuration ? 1 : 0;
     const ranked = [...miners].sort((a, b) => durTier(b) - durTier(a));
-    const candidates = result ? [] : candidateOrder(ranked, opts.miner || null, 12, opts.slot || 0);
+    const candidates = result ? [] : candidateOrder(ranked, opts.miner || null, 12, opts.slot || 0, !!opts.strictMiner);
   for (const target of candidates) {
       // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
       try {
@@ -948,7 +1093,28 @@ async function main() {
         console.log(`   Skip miner ${target.miner.slice(0, 14)}… (endpoint unreachable: ${String(pe.message).slice(0, 50)})`);
         continue;
       }
-      console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${target.in_progress} | free=${target.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
+      // Session challenge gate BEFORE escrow: no challenge header =
+      // session can never start. Ban 60m so parallel slots and the
+      // next retry do not burn escrow on the same broken operator.
+      const challenge = await sessionChallengeCheck(target.endpoint);
+      if (!challenge.ok) {
+        console.log(`   Skip miner ${target.miner.slice(0, 14)}… ${target.endpoint} (${challenge.challenge ? `session challenge slow ${challenge.ms}ms > ${SERVING_GATE.maxChallengeMs}ms` : `no session challenge, /session/info HTTP ${challenge.status}`}${challenge.error ? ` ${challenge.error}` : ''}); banned 60m, no escrow opened`);
+        banMiner(target.miner, 60);
+        continue;
+      }
+      // Last check before any signature: fresh queue + third-party +
+      // calibration proof, on a directory row fetched seconds ago.
+      const fresh = await freshServingCheck(target, address);
+      if (!fresh.ok) {
+        console.log(`   Skip miner ${target.miner.slice(0, 14)}… ${target.endpoint} (pre-sign serving gate: ${fresh.reasons.join('; ')}); no escrow opened`);
+        continue;
+      }
+      const fr = fresh.row;
+      target.operator = fr.operator || target.operator;
+      console.log(`[pre-sign] miner=${target.miner} operator=${fr.operator || target.operator || '?'} finishTier=${minerFinishTier({ ...fr, miner: target.miner }, loadMinerOutcomes())} third-party=yes calibration=ACTIVE on-chain cap=${target.cap_gflops} leaseLeft=${target.calibrationLeaseLeftBlocks} blocks queue waiting=${fr.waiting} in_progress=${fr.in_progress} free=${fr.capacity_free_slots} challenge=${challenge.ms}ms endpoint=${target.endpoint}`);
+      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000 });
+      if (plan) console.log(`[job-plan] model=${plan.model} escrow~${plan.escrow} turnsFit=${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} singleTurnVoucher~${plan.singleTurnVoucher.toFixed(4)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
+      console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${fr.in_progress} | free=${fr.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
       if (opts.dryRun) {
         console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | allowanceCapEst=${target.allowanceCapGnPerBlock || Math.floor(Number(target.cap_gflops || 0) / 32)} Gn/block | model=${target.model}`);
         console.log('[dry-run] OK — no channel opened, no transaction sent.');
@@ -960,6 +1126,15 @@ async function main() {
       } catch (e) {
         const msg = String(e?.message || e);
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
+        if (e?.channelOpened &&
+            /409|401|gpu_busy|session\/(open|info|turn)|retirement|ack/i.test(msg) &&
+            !/fetch failed|RPC|502|503|504|disconnect/i.test(msg)) {
+          // Escrow opened, miner then failed to serve/sign: record
+          // it so ranking stops picking accept-only miners. Our own
+          // RPC/machine failures are excluded above.
+          recordMinerOutcome(target, 'session-fail');
+          banMiner(target.miner, 6 * 60);
+        }
         if (e?.channelOpened || /Channel dibuka|not ready|tidak kunjung/i.test(msg)) {
           console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
           process.exit(e?.unreconciledOpen ? EXIT_UNKNOWN : 1);
@@ -967,16 +1142,52 @@ async function main() {
       }
     }
 
+    if (!result && opts.strictMiner && opts.miner && !candidates.length) {
+      throw new Error(`Strict miner ${opts.miner} did not pass the pre-sign serving gate (third-party + calibration active on-chain + waiting=0 + queue<=${SERVING_GATE.maxQueue} + free>=${SERVING_GATE.minFreeSlots} + utilisation<=${SERVING_GATE.maxUtilisation}); no escrow opened, no fallthrough`);
+    }
     if (!result) throw new Error('All candidate miners failed before opening a channel');
-    const jDone = readJsonSafe(JOURNAL_PATH);
-    if (jDone?.txHash) atomicWriteJson(JOURNAL_PATH, { ...jDone, state: 'settled', channelId: result.channelId });
-
     await sleep(6000);
     const balEnd = await getFreeBalanceRaw(api, address).catch((e) => { debugLog('spend-balance', e); return balStart; });
     let vou = null; let vouError = null;
-    try {
-      vou = await fetchVoucherTotals({ readers: READERS, address, fetchJson, sleep });
-    } catch (e) { vouError = e; debugLog('spend-vouchers', e); }
+    // Poll through reader lag: mint delta is the proof, and a lagging
+    // reader must not read as zero. Still zero after polling means
+    // NOT settled, whatever the session/client claimed.
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      try {
+        vou = await fetchVoucherTotals({ readers: READERS, address, fetchJson, sleep });
+        vouError = null;
+      } catch (e) { vouError = e; debugLog('spend-vouchers', e); }
+      const delta = vou && voucherBefore ? vou.unitsRaw - voucherBefore.unitsRaw : null;
+      if (delta !== null && delta > 0n) break;
+      if (attempt < 6) await sleep(10_000);
+    }
+    const verification = settlementVerification({
+      voucherBeforeRaw: voucherBefore?.unitsRaw ?? null,
+      voucherAfterRaw: vou?.unitsRaw ?? null,
+      escrowRaw: parseFlopToRaw(String(opts.escrow)),
+      clientGn: result.totalGn,
+    });
+    console.log(`[onchain-verify] verdict=${verification.verdict} mintDelta=${verification.mintDelta ?? 'unknown'} aggregateGnFromMint=${verification.aggregateGnFromMint ?? 'unknown'} clientGn=${result.totalGn} cappedByEscrow=${verification.cappedByEscrow ?? false}`);
+    const jDone = readJsonSafe(JOURNAL_PATH);
+    if (jDone?.txHash) {
+      // Journal is terminal 'settled' ONLY on mint-delta proof.
+      // Zero/unknown delta leaves it reconcilable: next run checks
+      // channel state on-chain before any recover, and recovery
+      // fee can exceed escrow (anti-loss guard in recover.mjs).
+      atomicWriteJson(JOURNAL_PATH, {
+        ...jDone,
+        state: verification.verdict === 'settled-verified' ? 'settled' : 'close-unverified',
+        channelId: result.channelId,
+        mintDelta: verification.mintDelta ?? null,
+        aggregateGnFromMint: verification.aggregateGnFromMint ?? null,
+      });
+    }
+    if (verification.verdict !== 'settled-verified') {
+      console.error('STOP: session finished but Agent voucher mint delta is ' +
+        `${verification.mintDelta ?? 'unknown'} — NOT settled on-chain. ` +
+        'Journal left close-unverified for state check/reconcile; do not claim refill, do not recover blind.');
+      process.exitCode = EXIT_UNKNOWN;
+    }
 
     console.log('\n================ MULTI-TURN SUMMARY ================');
     console.log(`SS58 Address   : ${address}`);

@@ -102,3 +102,24 @@ test('journal: retired evidence for another channel or with checkpoint is not te
   assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc' }, checkpoint: { stage: 'allowance_close' } }), false);
   assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xcc' }), false);
 });
+
+import { retiredSessionDecision } from '../lib/journal.mjs';
+test('session-open 409 retirement x3 + 0 turns -> retired-session', () => {
+  const base = {
+    sessionOpenError: 'https://miner.example/session/open → 409 {"error":"channel retirement requires reconciliation"}',
+    turnsOk: 0, hasCheckpoint: false,
+    channelId: '0x' + '22'.repeat(32), escrow: '1.18', openedAt: 1875109, maxDuration: 2400,
+  };
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 0 }).retire, false);
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 0 }).attempts, 1);
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 1 }).retire, false);
+  const d = retiredSessionDecision({ ...base, priorAttempts: 2 });
+  assert.equal(d.retire, true);
+  assert.equal(d.state, 'retired-session');
+  assert.equal(d.expiryBlock, 1877509);
+  // Verified turns/checkpoint never retire; other errors never count.
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 2, turnsOk: 1 }).retire, false);
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 2, hasCheckpoint: true }).retire, false);
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 2, sessionOpenError: '503 unavailable' }).attempts, 2);
+  assert.equal(isTerminalJournal({ state: 'retired-session', channelId: base.channelId }), true);
+});

@@ -94,7 +94,7 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn("chmod 600", str(ctx.exception))
 
     def test_turns_env_defaults_and_adaptive(self):
-        self.assertEqual(self.sup.parse_turns_env({}), (8, 8))
+        self.assertEqual(self.sup.parse_turns_env({}), (16, 8))
         self.assertEqual(
             self.sup.parse_turns_env({"FLOP_TURNS": "16"}), (16, 8))
         self.assertEqual(
@@ -115,13 +115,17 @@ class SupervisorStateTest(unittest.TestCase):
         return {"name": name, "miner": "5" + name.ljust(47, "A"),
                 "endpoint": f"https://{name}.example", "ready": True,
                 "gasPaused": False, "capacity_free_slots": free,
-                "waiting": 0, "cap_gflops": cap,
+                "waiting": 0, "in_progress": 2,
+                "calibrationActive": True,
+                "model": "qwen/qwen3-14b", "maxTurns": 1024,
+                "operator": "test-op",
+                "cap_gflops": cap,
                 "minEscrowFlop": str(min_escrow),
                 "maxDurationSeconds": max_dur}
 
     def test_escrow_tiers_env_defaults_and_legacy_single(self):
         p = self.sup.parse_escrow_tiers_env
-        self.assertEqual(p({}), (0.69, 0.96, 1.18))
+        self.assertEqual(p({}), (0.8, 0.96, 1.18))
         self.assertEqual(p({"FLOP_ESCROW_TIERS": "0.69,0.96,1.18"}),
                          (0.69, 0.96, 1.18))
         self.assertEqual(p({"FLOP_ESCROW_TIERS": "0.5, 1.0"}), (0.5, 1.0))
@@ -179,8 +183,9 @@ class SupervisorStateTest(unittest.TestCase):
     def test_tier_gate_cap_free_and_banned(self):
         sel = self.sup.select_escrow_tier
         tiers = (0.69, 0.96, 1.18)
-        # Cap too small: floor(80000/32)*(3600-650) = 7,375,000 < 8,671,664.
-        tier, _, _ = sel([self._miner("mCap", 0.45, cap=80000)], tiers)
+        # Cap too small for 4 substantive turns of the serving model:
+        # floor(30000/32)*(3600-650) = 2,765,625 Gn < 4 x 1.12M.
+        tier, _, _ = sel([self._miner("mCap", 0.45, cap=30000)], tiers)
         self.assertIsNone(tier)
         # No free slots.
         tier, _, _ = sel([self._miner("mFull", 0.45, free=1)], tiers)
@@ -207,20 +212,24 @@ class SupervisorStateTest(unittest.TestCase):
         gate = self.sup.miner_passes_gate
         # 1800 high-cap: floor(570000/32)=17812; 17812*1150 >= target.
         self.assertTrue(gate(self._miner("m1800hi", 0.45, cap=570000, max_dur=1800), 0.69))
-        # 1800 m56-class cap 211286: 6602*1150=7,592,300 < 8,671,664.
-        self.assertFalse(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
+        # 1800 m56-class cap 211286: allowance 7,592,300 Gn fits
+        # 6 turns of the serving 14b model (>= 4): passes. The gate
+        # is sized to the model actually serving, not a fixed
+        # 16-turn Gn target.
+        self.assertTrue(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
         # Same cap at 2400 passes (margin unchanged at 650).
         self.assertTrue(gate(self._miner("m2400lo", 0.45, cap=211286, max_dur=2400), 0.69))
         # 1200 passes only with huge cap: floor(660175/32)*550 >= target.
         self.assertTrue(gate(self._miner("m1200", 0.45, cap=660175, max_dur=1200), 0.69))
         self.assertFalse(gate(self._miner("m1200lo", 0.45, cap=200000, max_dur=1200), 0.69))
 
-    def test_gate_duration_capped_at_recipe_2400(self):
+    def test_gate_duration_capped_at_recipe_3600(self):
         gate = self.sup.miner_passes_gate
-        # 3600 miner, recipe requests 2400: floor(120000/32)=3750;
-        # 3750*(2400-650)=6,562,500 < target, must not pass on the
-        # miner's longer window the channel will not use.
-        self.assertFalse(gate(self._miner("m3600", 0.45, cap=120000, max_dur=3600), 0.69))
+        # 3600 window: floor(120000/32)=3750; 3750*(3600-650) =
+        # 11,062,500 Gn fits 9 turns of the serving model.
+        self.assertTrue(gate(self._miner("m3600", 0.45, cap=120000, max_dur=3600), 0.69))
+        # Same cap in a 1200 window fits only 1 turn: rejected.
+        self.assertFalse(gate(self._miner("m1200cap", 0.45, cap=120000, max_dur=1200), 0.69))
         # Missing cap (directory schema 2026-12-23) never passes raw.
         m = self._miner("mNoCap", 0.10, max_dur=2400)
         m["cap_gflops"] = None
@@ -228,8 +237,14 @@ class SupervisorStateTest(unittest.TestCase):
         m["cap_gflops"] = 452985  # on-chain enriched cap
         self.assertTrue(gate(m, 0.69))
 
-    def test_enrich_caps_noop_when_cap_present_or_out_of_tier(self):
-        rows = [self._miner("mHasCap", 0.45)]
+    def test_enrich_caps_noop_when_no_serving_candidate(self):
+        # Calibration is verified on-chain for EVERY serving
+        # candidate, even when the directory announced a cap, so a
+        # gate-passing row is enriched (network) rather than passed
+        # through. No candidate (busy queue) -> rows untouched.
+        busy = self._miner("mBusy", 0.45)
+        busy["in_progress"] = 29
+        rows = [busy]
         self.assertIs(self.sup._enrich_miner_caps(rows), rows)
         pricey = self._miner("mPricey", 5.90, max_dur=2400)
         pricey["cap_gflops"] = None
@@ -253,16 +268,16 @@ class SupervisorStateTest(unittest.TestCase):
         # minimum turns (forceOpenPlan rejects it pre-open); the gate
         # must not count it as a tier pool member.
         m = self._miner("mFewTurns", 0.10, cap=203703, max_dur=2400)
-        m["maxTurns"] = 4
+        m["maxTurns"] = 3
         self.assertFalse(gate(m, 0.69))
-        m["maxTurns"] = 8
+        m["maxTurns"] = 4
         self.assertTrue(gate(m, 0.69))
         # Pool order: 14b (8 turns to target Gn) before 8b (14 turns)
         # even when the 8b cap_gflops is higher (m31 vs amb-m19,
         # 2026-12-23 ack failures).
         small = self._miner("m8b", 0.55, cap=168417, max_dur=2400)
         small.update({"model": "qwen/qwen3-8b", "maxTurns": 1024})
-        big = self._miner("m14b", 0.10, cap=170000, max_dur=2400)
+        big = self._miner("m14b", 0.10, cap=220000, max_dur=2400)
         big.update({"model": "qwen/qwen3-14b", "maxTurns": 8})
         tier, pool, _ = self.sup.select_escrow_tier([small, big], (0.69,))
         self.assertEqual(tier, 0.69)
@@ -289,10 +304,60 @@ class SupervisorStateTest(unittest.TestCase):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
         self.assertEqual(args[args.index("--turns") + 1], "16")
         self.assertEqual(args[args.index("--min-turns") + 1], "8")
-        # Miner gate target stays the min-turn target, not 16 turns.
-        self.assertEqual(args[args.index("--target-gn") + 1], "9160352")  # 8 turns x 1,145,044 Gn (31k prompt)
-        self.assertEqual(args[args.index("--max-duration") + 1], "2400")
+        # Target Gn is the 16-turn ceiling; spend caps it per
+        # serving model at 8 turns of that model.
+        self.assertEqual(args[args.index("--target-gn") + 1], "18320704")
+        self.assertEqual(args[args.index("--max-duration") + 1], "3600")
         self.assertEqual(args[args.index("--min-duration") + 1], "1200")
+
+
+    def test_serving_gate_queue_calibration_third_party(self):
+        gate = self.sup.miner_passes_gate
+        self.assertTrue(gate(self._miner("mServe", 0.55), 0.8))
+        busy = self._miner("mBusyQ", 0.55); busy["in_progress"] = 29
+        self.assertFalse(gate(busy, 0.8))  # accept-then-fail queue
+        waiting = self._miner("mWait", 0.55); waiting["waiting"] = 1
+        self.assertFalse(gate(waiting, 0.8))
+        announced = self._miner("mAnnounced", 0.55)
+        announced["calibrationActive"] = False
+        self.assertFalse(gate(announced, 0.8))  # offered != active
+        own = self._miner("mOwn", 0.55); own["miner"] = self.sup.ADDR
+        self.assertFalse(gate(own, 0.8))  # third-party only
+
+    def test_finish_tier_and_refill_estimate(self):
+        outcomes = {"miners": {"5Signer": {"coopSettles": 2}},
+                    "operators": {"op-proven": {"coopSettles": 3}}}
+        row = self._miner("mSign", 0.55); row["miner"] = "5Signer"
+        self.assertEqual(self.sup.miner_finish_tier(row, outcomes), 3)
+        row2 = self._miner("mCred", 0.55)
+        row2["vouchers"] = {"credited": 40, "excluded": 160,
+                            "buyers": 4000, "sessions": 4300}
+        self.assertEqual(self.sup.miner_finish_tier(row2, outcomes), 2)
+        row3 = self._miner("mOwnChan", 0.55)
+        row3["vouchers"] = {"credited": 40, "excluded": 0,
+                            "buyers": 2, "sessions": 900}
+        self.assertEqual(self.sup.miner_finish_tier(row3, outcomes), 1)
+        # Refill: floor(2 x settled), minimum 10, cap 100/24h.
+        self.assertEqual(self.sup.refill_estimate(1.18)["amount"], 10)
+        self.assertEqual(self.sup.refill_estimate(19.0485, 10)["amount"], 38)
+        self.assertEqual(self.sup.refill_estimate(60, 10)["amount"], 90)
+        self.assertEqual(self.sup.refill_estimate(0.4)["amount"], 0)
+
+    def test_parse_spend_onchain_verify(self):
+        text = ("Settle TX      : 0x" + "ab" * 32 + "\n"
+                "[onchain-verify] verdict=settled-verified "
+                "mintDelta=0.068703 aggregateGnFromMint=3435132 "
+                "clientGn=3435132 cappedByEscrow=false\n"
+                "Total Vouchers : 2.467917 units (24 mints)\n")
+        r = self.sup.parse_spend(text)
+        self.assertEqual(r["verifyVerdict"], "settled-verified")
+        self.assertAlmostEqual(r["mintDelta"], 0.068703)
+        self.assertEqual(r["aggregateGnFromMint"], 3435132)
+        zero = self.sup.parse_spend(
+            "[onchain-verify] verdict=not-settled mintDelta=0 "
+            "aggregateGnFromMint=0 clientGn=18320704")
+        self.assertEqual(zero["verifyVerdict"], "not-settled")
+        self.assertEqual(zero["mintDelta"], 0)
 
 
 if __name__ == "__main__":

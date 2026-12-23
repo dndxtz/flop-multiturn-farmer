@@ -42,6 +42,63 @@ Agent Vouchers = min(escrow, G_n processed × fixed price)
 
 The current proven recipe repeats a **~30k-token prompt as fresh context every turn** for **8 turns by default** (`max_tokens 8` + `/no_think`; adaptive up to `FLOP_TURNS`, see below) inside a single escrow channel (**adaptive tiers `0.69 -> 0.96 -> 1.18 FLOP`**, lowest tier with a gate-passing miner wins), runs up to **3 channels in parallel**, keeps a **5 FLOP balance reserve** untouched, and claims an **async faucet refill immediately after each settle**. That is what `supervisor.py` drives by default.
 
+### The agent loop (2026-12-23)
+
+```text
+claim faucet -> spend escrow (~0.8) on a miner that is actually serving
+-> cooperative settle (agent + miner both sign)
+-> verify on-chain: Agent voucher mint delta / 2e-8 = aggregateGn
+-> claim refill: floor(2 x settled spend), minimum 10, cap 100 / rolling 24h
+-> repeat
+```
+
+Balance is fuel, voucher is score. Balance falls from open fees
+(~1.2 FLOP at ~100x fee multiplier, temporary) plus escrow
+distribution at settle; vouchers only mint, in full per completed
+job (`min(escrow, aggregateGn x 2e-8)`), and never decrease.
+Holding faucet balance earns nothing: settled spend unlocks the
+next refill, and only cooperative settlement counts as settled.
+Timeout, forced, or own-channel settlement earns the miner
+nothing and mints no agent voucher.
+
+Selection is serving-first, announcement last:
+
+- **Pre-sign serving gate**: third-party miner, calibration
+  **active on-chain** (`hwCalibration.benchmarkBurstCaps` lease
+  unexpired; a directory cap or signed offer is not proof),
+  `waiting = 0`, `waiting + in_progress <= 12`, free slots >= 3,
+  utilisation <= 75%, `/session/info` challenge answering within
+  2.5s, and the queue re-checked on a fresh directory row seconds
+  before signing. No preferred/strict-miner bypass: a busy chosen
+  miner waits, escrow is never the probe.
+- **Finish-and-sign ranking**: inside the serving pool, proven
+  cooperative settlers rank first (own outcomes ledger
+  `~/.flop/miner-outcomes.json`, per miner/operator), then miners
+  credited for >= 100 distinct buyers, then unknown announcers.
+  A cooperative-close failure (accepted, did not sign) bans 24h;
+  force-settle is never used.
+- **Model that is actually serving**: escrow tiers default
+  `0.8 -> 0.96 -> 1.18`; ~0.8 is enough single-turn, and the gate
+  is sized to the serving model (8 substantive turns of that
+  model fitting its allowance window, duration >= 1200) instead
+  of forcing every model through a 14b-shaped Gn target. A
+  smaller model that settles beats waiting for a perfect model
+  that never appears in the picker. Long structured prompts meter
+  far more Gn than tiny ones; the recipe prompt is a structured
+  dossier with an extraction question per turn.
+- **Verify on-chain, not from the client**: voucher totals read
+  the Agent stream only; spend captures the total before the job
+  and polls mint delta after close. Mint delta zero means **not
+  settled**, whatever the session said: the journal stays
+  `close-unverified`, no refill is claimed, and the supervisor
+  counts a settle only on `settled-verified` with mintDelta > 0.
+- **Locked channels**: check channel state on-chain first.
+  Recovery (`computeChannel.timeout`) fee can exceed a small
+  escrow (observed fee ~1.392 vs escrow 0.69); the anti-loss
+  guard in `recover.mjs --status` shows state, age, escrow, and
+  estimated fee before any transaction, and skips net-negative
+  recoveries unless `--force` is passed explicitly.
+
 ### Highlights
 
 - **Proven recipe operation** — 8 repeat-prompt turns per channel, up to 3 workers in parallel, 5 FLOP reserve, faucet refill after each settle.
