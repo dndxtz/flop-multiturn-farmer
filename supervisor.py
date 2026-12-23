@@ -561,6 +561,63 @@ def _model_params_b(model):
     return float(m.group(1)) if m else 0.0
 
 
+# Observed Gn/turn at 31,000 prompt tokens (31k repeat prompt).
+# Mirror of OBSERVED_GN_PER_TURN_31K in lib/common.mjs. The
+# params-linear proxy underestimated qwen3-4b badly: proof
+# channel 2026-12-23 metered 455,018 Gn/turn vs 320,333
+# estimated. qwen3-8b 649,706 at ~30k scaled to 31k = 671,363;
+# qwen3-14b 1,145,044 at 31k.
+OBSERVED_GN_PER_TURN_31K = {
+    "qwen3-4b": 455_018,
+    "qwen3-8b": 671_363,
+    "qwen3-14b": 1_145_044,
+}
+BLOCK_SECONDS_EST = 1.5  # common yardstick, mirror of JS
+
+def _gn_per_turn(model, prompt_tokens=31000):
+    tokens = prompt_tokens if prompt_tokens and prompt_tokens > 0 else 31000
+    name = str(model or "").lower()
+    for key, observed in OBSERVED_GN_PER_TURN_31K.items():
+        if key in name:
+            return observed * tokens / 31000
+    params = _model_params_b(model)
+    return params * 77500 * tokens / 30000 if params else 0.0
+
+def _job_efficiency(m, tier):
+    """Expected voucher per (escrow+open fee) per allowance-hour
+    for one miner at one escrow tier. Mirror of servingJobPlan
+    efficiencyScore in lib/common.mjs. Respects offer maxTurns
+    (the old _voucher_est ignored it and overvalued maxTurns=12
+    low-cap 4b pools). Allowance blocks = aggregateGn /
+    snapshotCapEst (cap_gflops/32)."""
+    try:
+        gn_turn = _gn_per_turn(m.get("model"))
+        cap_est = int(m.get("cap_gflops") or 0) // 32
+        eff_dur = min(int(m.get("maxDurationSeconds") or 0), 3600)
+        if not gn_turn or cap_est <= 0 or eff_dur < 1200:
+            return {"score": 0.0, "voucher": 0.0, "turns": 0,
+                    "allowanceBlocks": 0}
+        allowance_gn = cap_est * max(0, eff_dur - CLOSE_MARGIN_BLOCKS)
+        # Recipe turn ceiling (FLOP_TURNS; live wrapper sets 40)
+        # caps the job just like offer maxTurns does.
+        turns = min(TURNS, int(allowance_gn // gn_turn))
+        max_turns = m.get("maxTurns")
+        if max_turns is not None and int(max_turns) > 0:
+            turns = min(turns, int(max_turns))
+        if turns < 1:
+            return {"score": 0.0, "voucher": 0.0, "turns": 0,
+                    "allowanceBlocks": 0}
+        aggregate = turns * gn_turn
+        voucher = min(float(tier), aggregate * 2e-8)
+        allowance_blocks = -(-int(aggregate) // cap_est)
+        hours = max(allowance_blocks, 1) * BLOCK_SECONDS_EST / 3600
+        score = voucher / ((float(tier) + OPEN_FEE_EST) * hours)
+        return {"score": score, "voucher": voucher, "turns": turns,
+                "allowanceBlocks": allowance_blocks}
+    except Exception:
+        return {"score": 0.0, "voucher": 0.0, "turns": 0,
+                "allowanceBlocks": 0}
+
 def miner_passes_gate(m, tier, banned=()):
     """Gate penuh satu miner untuk satu tier escrow: ready, slot
     bebas, tidak diban, minEscrow <= tier, window maxDuration >= 1800
@@ -619,8 +676,7 @@ def miner_passes_gate(m, tier, banned=()):
         # allowance window, or the old 16-turn Gn target passes.
         eff_dur = min(max_dur, 3600)
         allowance_gn = (int(m.get("cap_gflops") or 0) // 32) * max(0, eff_dur - CLOSE_MARGIN_BLOCKS)
-        params = _model_params_b(m.get("model"))
-        gn_per_turn = params * 77500 * 31000 / 30000 if params else 0
+        gn_per_turn = _gn_per_turn(m.get("model"))
         if gn_per_turn and allowance_gn >= gn_per_turn * 4:
             return True
         return allowance_gn >= GN_TARGET
@@ -672,53 +728,65 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     return 0 if session_failed else 1
 
 def select_escrow_tier(miners, tiers, banned=()):
-    """Tier terendah yang punya miner lolos gate penuh.
-    Return (tier, pool_terurut_cap, tier_lebih_rendah_yang_dilewati).
+    """Pilih tier+pool berdasarkan efisiensi lintas tier.
+
+    Return (tier, pool_terurut, tier_kosong_di_bawah_tier_pilihan).
     Tidak ada yang lolos -> (None, [], semua tier): tunggu pasar.
-    Offer live diverifikasi spend sebelum escrow lock; bila offer
-    gagal, retry berikutnya mengevaluasi ulang pasar/tier dari awal,
-    tidak terkunci tier tinggi."""
-    # Prefer the lowest tier with a pool of >=3: parallel slots must
-    # not stack on one miner (tier 0.96 had exactly 1 quality miner
-    # 2026-12-23 while tier 1.18 had 25). Fall back to the lowest
-    # non-empty pool when no tier reaches 3.
-    skipped = []
-    fallback = None
+
+    Dulu tier terendah yang punya pool >=3 selalu menang; itu
+    menjebak farm di pool amb 4b maxTurns=12 cap rendah
+    (proof 2026-12-23: voucher 0.0455, slot ~50 menit) padahal
+    tier 1.18 14b bisa ~0.35 voucher dalam allowance wait mirip.
+    Sekarang semua tier dievaluasi: skor = voucher harapan per
+    (escrow+open fee) per allowance-hour (_job_efficiency,
+    menghormati maxTurns). Finish tier tetap primer secara grup:
+    proven signer (3/2) mengalahkan unknown (1) mengalahkan
+    recent-fail (<=0) berapa pun skornya; di dalam grup yang
+    sama efisiensi yang menentukan, jadi tier murah hanya menang
+    kalau job-nya memang sebagus tier mahal. Guard pool: pool
+    >=3 lebih dipilih bila skornya >= separuh skor terbaik di
+    grup sama, supaya slot paralel tidak menumpuk di satu miner.
+    Offer live tetap diverifikasi spend sebelum escrow lock;
+    serving gate tidak berubah.
+    """
+    outcomes = load_miner_outcomes()
+    def _finish_group(ft):
+        return 2 if ft >= 2 else (1 if ft == 1 else 0)
+    candidates = []
+    empty = []
     for tier in tiers:
         pool = [m for m in miners if miner_passes_gate(m, tier, banned)]
-        if pool:
-            # Finishes-and-signs first (cooperative settlement
-            # history), then serving queue/utilisation. Duration/cap
-            # are announcements until a miner proves it can serve
-            # turns now AND sign the cooperative close.
-            _outcomes = load_miner_outcomes()
-            def _voucher_est(m):
-                # Serving-model job value: turns that fit allowance
-                # x Gn/turn of THIS model x 2e-8, capped by tier.
-                params = _model_params_b(m.get("model"))
-                if not params:
-                    return 0.0
-                gn_turn = params * 77500 * 31000 / 30000
-                allowance = (int(m.get("cap_gflops") or 0) // 32) * max(
-                    0, min(int(m.get("maxDurationSeconds") or 0), 3600) - CLOSE_MARGIN_BLOCKS)
-                turns = min(40, int(allowance // gn_turn)) if gn_turn else 0
-                return min(tier, turns * gn_turn * 2e-8)
-            pool.sort(key=lambda m: (-miner_finish_tier(m, _outcomes),
-                                     -_voucher_est(m),
-                                     (m.get("waiting") or 0) + (m.get("in_progress") or 0),
-                                     (m.get("in_progress") or 0) / max(1, (m.get("in_progress") or 0) + (m.get("capacity_free_slots") or 0)),
-                                     -(1 if m.get("maxDurationSeconds", 0) >= 3600 else 0),
-                                     -_model_params_b(m.get("model")),
-                                     -(m.get("cap_gflops") or 0),
-                                     -m.get("maxDurationSeconds", 0)))
-            if len(pool) >= 3:
-                return tier, pool, skipped
-            if fallback is None:
-                fallback = (tier, pool, list(skipped))
-        skipped.append(tier)
-    if fallback is not None:
-        return fallback
-    return None, [], skipped
+        if not pool:
+            empty.append(tier)
+            continue
+        pool.sort(key=lambda m: (-miner_finish_tier(m, outcomes),
+                                 -_job_efficiency(m, tier)["score"],
+                                 (m.get("waiting") or 0) + (m.get("in_progress") or 0),
+                                 (m.get("in_progress") or 0) / max(1, (m.get("in_progress") or 0) + (m.get("capacity_free_slots") or 0)),
+                                 -(1 if m.get("maxDurationSeconds", 0) >= 3600 else 0),
+                                 -_model_params_b(m.get("model")),
+                                 -(m.get("cap_gflops") or 0),
+                                 -m.get("maxDurationSeconds", 0)))
+        best = pool[0]
+        candidates.append({
+            "group": _finish_group(miner_finish_tier(best, outcomes)),
+            "score": _job_efficiency(best, tier)["score"],
+            "tier": tier, "pool": pool,
+        })
+    if not candidates:
+        return None, [], list(tiers)
+    candidates.sort(key=lambda c: (-c["group"], -c["score"], c["tier"]))
+    chosen = candidates[0]
+    if len(chosen["pool"]) < 3:
+        roomy = [c for c in candidates
+                 if c["group"] == chosen["group"]
+                 and len(c["pool"]) >= 3
+                 and c["score"] >= 0.5 * chosen["score"]]
+        if roomy:
+            chosen = roomy[0]
+    tier, pool = chosen["tier"], chosen["pool"]
+    skipped = [t for t in tiers if t < tier and t in empty]
+    return tier, pool, skipped
 
 def next_tier_offset(offset, tiers):
     """Offer-failure tier escalation: a gate-passing pool whose miners
@@ -914,6 +982,8 @@ def worker(slot):
                 log(f"w{slot} escrow tier {escrow} dipilih; {skip_note}"
                     f"miner {pick.get('endpoint')} minEscrow={pick.get('minEscrowFlop')} "
                     f"cap={pick.get('cap_gflops')} maxDur={pick.get('maxDurationSeconds')} "
+                    f"eff={_job_efficiency(pick, escrow)['score']:.4f} "
+                    f"voucherEst={_job_efficiency(pick, escrow)['voucher']:.4f} "
                     f"({len(pool)} miner lolos gate tier {escrow})")
             except Exception as e:
                 # Pasar tak terbaca: coba tier terendah tanpa pin miner;

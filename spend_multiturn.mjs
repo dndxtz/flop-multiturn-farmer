@@ -20,7 +20,7 @@ import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -233,6 +233,7 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
     selfMiner, requireCalibration: true, outcomes: loadMinerOutcomes(),
     targetGn: opts.targetGn, maxDuration: opts.maxDuration,
     minDuration: opts.minDuration, closeMarginBlocks: opts.closeMarginBlocks,
+    maxTurns: opts.turns, promptTokens: opts.promptTokens || 31000,
   });
 }
 
@@ -500,8 +501,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   });
   const effectiveMaxTurns = turnPlan.effectiveMaxTurns;
   const allowanceCap = effectiveAllowanceCap(opened);
+  // Dynamic budget: window minus close margin when age is known
+  // (proof channel: 3600-650=2950 blocks, not fixed safe 1750);
+  // safe-blocks remains the fail-closed fallback for unknown age.
+  const budgetAtOpen = allowanceBudgetBlocks({
+    safeBlocks: BigInt(opts.safeBlocks),
+    openedAt: opened.openedAt, maxDuration: opened.maxDuration,
+    currentBlock: openedBlock, closeMarginBlocks: BigInt(opts.closeMarginBlocks),
+  });
   if (allowanceCap > 0n) {
-    console.log(`[allowance-budget] cap=${allowanceCap} Gn/block x ${opts.safeBlocks} safe blocks = ${allowanceCap * BigInt(opts.safeBlocks)} Gn target (turns brake here)`);
+    console.log(`[allowance-budget] cap=${allowanceCap} Gn/block x ${budgetAtOpen.budgetBlocks} ${budgetAtOpen.budgetSource} blocks = ${allowanceCap * budgetAtOpen.budgetBlocks} Gn target (turns brake here; safe-blocks fallback=${opts.safeBlocks})`);
   }
 
   let turnsOk = 0;
@@ -737,13 +746,23 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
       break;
     }
-    const postBrake = preTurnCapDecision({ turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap, safeBlocks: BigInt(opts.safeBlocks) });
+    // Post-turn brake must carry the same window data as the
+    // pre-turn brake: without it the budget fell back to fixed
+    // safe-blocks and stopped the proof channel at 5 turns.
+    const postBlockEst = BigInt(openedBlock) + BigInt(Math.floor((Date.now() - turnsStartedAt) / 1000));
+    const postBrake = preTurnCapDecision({
+      turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap,
+      safeBlocks: BigInt(opts.safeBlocks),
+      openedAt: opened.openedAt, authoredOpenedAt: opened.authoredOpenedAt,
+      maxDuration: opened.maxDuration, currentBlock: postBlockEst,
+      closeMarginBlocks: BigInt(opts.closeMarginBlocks),
+    });
     if (postBrake.capGnPerBlock > 0n && totalGn >= postBrake.targetGn) {
-      console.log(`  -> total_Gn (${totalGn}) reached allowance-safe cap target (${postBrake.capGnPerBlock}/block x ${opts.safeBlocks} blocks) — proceeding to settle!`);
+      console.log(`  -> total_Gn (${totalGn}) reached allowance budget target (${postBrake.capGnPerBlock}/block x ${postBrake.budgetBlocks} ${postBrake.budgetSource} blocks) — proceeding to settle!`);
       break;
     }
     if (turnsOk === 1 && allowanceCap > 0n) {
-      console.log(`[allowance-budget] effective turn target ~${effectiveTurnTarget({ requestedTurns: effectiveMaxTurns, capGnPerBlock: allowanceCap, avgGnPerTurn: totalGn, safeBlocks: BigInt(opts.safeBlocks) })} of ${effectiveMaxTurns} requested (min ${opts.minTurns}) at cap=${allowanceCap}`);
+      console.log(`[allowance-budget] effective turn target ~${effectiveTurnTarget({ requestedTurns: effectiveMaxTurns, capGnPerBlock: allowanceCap, avgGnPerTurn: totalGn, budgetBlocks: postBrake.budgetBlocks })} of ${effectiveMaxTurns} requested (min ${opts.minTurns}) at cap=${allowanceCap} budget=${postBrake.budgetBlocks} ${postBrake.budgetSource} blocks`);
     }
     await sleep(1500);
   }

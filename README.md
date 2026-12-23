@@ -86,6 +86,19 @@ Selection is serving-first, announcement last:
   that never appears in the picker. Long structured prompts meter
   far more Gn than tiny ones; the recipe prompt is a structured
   dossier with an extraction question per turn.
+- **Efficiency ranking**: inside the proven-signer group, miners
+  and escrow tiers are scored by expected voucher per
+  (escrow + open fee) per allowance-hour, using observed
+  per-model Gn/turn at the 31k recipe prompt (qwen3-4b 455,018;
+  qwen3-8b 671,363; qwen3-14b 1,145,044) and respecting offer
+  `maxTurns`. The cheapest tier no longer wins by default when
+  its pool is low-cap small models: a 1.18-tier 14b channel can
+  be ~2x more voucher-efficient per fee-hour than a 0.8-tier 4b
+  channel, and its refill unlock is 2x the larger escrow. The
+  allowance brake budget is dynamic (`maxDuration - closeMargin`
+  blocks when the window is known, fail-closed to safe-blocks
+  otherwise) instead of a fixed 1750-block cap that truncated
+  settleable turns.
 - **Verify on-chain, not from the client**: voucher totals read
   the Agent stream only; spend captures the total before the job
   and polls mint delta after close. Mint delta zero means **not

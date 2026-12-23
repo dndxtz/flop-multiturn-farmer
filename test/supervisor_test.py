@@ -153,7 +153,12 @@ class SupervisorStateTest(unittest.TestCase):
     def test_tier_selection_lowest_gate_passing(self):
         sel = self.sup.select_escrow_tier
         tiers = (0.69, 0.96, 1.18)
-        # 0.69 miner passes full gate -> lowest tier.
+        # One miner passes every tier: at the default 16-turn
+        # ceiling the job voucher is ~0.366, uncapped at every
+        # tier, so the lowest escrow is most efficient here.
+        # (Cross-tier efficiency only escalates when the higher
+        # tier's job actually mints more per fee/hour; see
+        # test_cross_tier_efficiency_beats_lowest_tier_trap.)
         tier, pool, skipped = sel([self._miner("mA", 0.45)], tiers)
         self.assertEqual(tier, 0.69); self.assertEqual(len(pool), 1)
         self.assertEqual(skipped, [])
@@ -359,6 +364,58 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(zero["verifyVerdict"], "not-settled")
         self.assertEqual(zero["mintDelta"], 0)
 
+
+    def test_gn_per_turn_calibration_and_job_efficiency(self):
+        # Observed at 31k prompt; proof 4b metered 455,018/turn.
+        self.assertEqual(self.sup._gn_per_turn("qwen/qwen3-4b"), 455018)
+        self.assertEqual(self.sup._gn_per_turn("qwen/qwen3-8b"), 671363)
+        self.assertEqual(self.sup._gn_per_turn("qwen/qwen3-14b"), 1145044)
+        self.assertGreater(self.sup._gn_per_turn("qwen/qwen3-32b-fp8"), 2000000)
+        amb = self._miner("ambM11", 0.25, cap=44054, max_dur=5400)
+        amb.update({"model": "qwen/qwen3-4b", "maxTurns": 12})
+        eff = self.sup._job_efficiency(amb, 0.8)
+        # maxTurns respected and allowance window caps turns at 8:
+        # voucher 0.0728 over 2646 allowance blocks.
+        self.assertEqual(eff["turns"], 8)
+        self.assertAlmostEqual(eff["voucher"], 0.07280288, places=8)
+        self.assertEqual(eff["allowanceBlocks"], 2646)
+        big = self._miner("big14b", 1.15, cap=648699, max_dur=3600)
+        self.assertGreater(self.sup._job_efficiency(big, 1.18)["score"],
+                           5 * eff["score"])
+
+    def test_cross_tier_efficiency_beats_lowest_tier_trap(self):
+        # Tier 0.8 pool = low-cap 4b maxTurns=12 (proof trap);
+        # tier 1.18 has a 14b minting ~5x voucher in similar
+        # allowance time. Lowest tier must not win automatically.
+        cheap = self._miner("ambCheap", 0.25, cap=44054, max_dur=3600)
+        cheap.update({"model": "qwen/qwen3-4b", "maxTurns": 12,
+                      "operator": "amb-op"})
+        dear = self._miner("bigDear", 1.15, cap=648699, max_dur=3600)
+        dear.update({"operator": "dear-op"})
+        tier, pool, skipped = self.sup.select_escrow_tier(
+            [cheap, dear], (0.8, 0.96, 1.18))
+        self.assertEqual(tier, 1.18)
+        self.assertEqual(pool[0]["name"], "bigDear")
+        self.assertEqual(skipped, [])
+
+    def test_finish_group_beats_efficiency_across_tiers(self):
+        # Proven cooperative signer (finishTier 3 via outcomes
+        # ledger) at the cheap tier beats an unknown efficient
+        # miner at 1.18: finish group is primary, efficiency
+        # only decides inside the same group.
+        import json as _json, os as _os
+        with open(_os.path.join(self.tmp, "miner-outcomes.json"), "w") as f:
+            _json.dump({"miners": {},
+                        "operators": {"amb-op": {"coopSettles": 3}}}, f)
+        cheap = self._miner("ambCheap", 0.25, cap=44054, max_dur=3600)
+        cheap.update({"model": "qwen/qwen3-4b", "maxTurns": 12,
+                      "operator": "amb-op"})
+        dear = self._miner("bigDear", 1.15, cap=648699, max_dur=3600)
+        dear.update({"operator": "dear-op"})
+        tier, pool, _ = self.sup.select_escrow_tier(
+            [cheap, dear], (0.8, 0.96, 1.18))
+        self.assertEqual(tier, 0.8)
+        self.assertEqual(pool[0]["name"], "ambCheap")
 
 if __name__ == "__main__":
     unittest.main()

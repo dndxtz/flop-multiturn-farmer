@@ -8,7 +8,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isSafeEndpoint, minerFinishTier, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, shouldClearClaimState, TESTNET_GENESIS_HASH,
+  gnPerTurnEstimate, jobEfficiencyScore, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -761,11 +761,64 @@ test('journal decision resumes PendingAck force-open channel', async () => {
     accountNonceNow: 27, finalizedBlock: 200 }).outcome, 'resume');
 });
 
-test('miner ranking prefers fewer turns to target Gn (model size)', () => {
+test('miner ranking by voucher per fee per allowance-hour', () => {
+  // Supersedes the fewer-turns-to-target ranking (2026-12-23
+  // efficiency patch): with observed Gn/turn, this 8b fits
+  // 13 turns / 8.73M Gn / voucher 0.1745 in 1658 allowance
+  // blocks, the 14b fits 7 turns / 8.02M Gn / voucher 0.1603
+  // in 1603 blocks. Same escrow+fee, similar slot time, more
+  // voucher from the 8b, so efficiency ranks it first despite
+  // more ack chances (checkpoint settle still mints partial).
   const rows = [
     miner({ miner: '5EightB', model: 'qwen/qwen3-8b', cap_gflops: 168417, maxDurationSeconds: 2400 }),
     miner({ miner: '5FourteenB', model: 'qwen/qwen3-14b', cap_gflops: 160000, maxDurationSeconds: 2400, endpoint: 'https://14b.example.com' }),
   ];
+  assert.ok(jobEfficiencyScore(rows[0], { escrow: 0.69 }) >
+    jobEfficiencyScore(rows[1], { escrow: 0.69 }));
   const ranked = filterAndRankMiners(rows, { maxEscrow: 0.69, targetGn: 8671664 });
-  assert.deepEqual(ranked.map((m) => m.miner), ['5FourteenB', '5EightB']);
+  assert.deepEqual(ranked.map((m) => m.miner), ['5EightB', '5FourteenB']);
+});
+
+test('Gn/turn calibration: observed per-model values at 31k prompt', () => {
+  // Proof channel 2026-12-23 amb-m11 qwen3-4b metered exactly
+  // 455,018 Gn/turn; old params proxy estimated 320,333.
+  assert.equal(gnPerTurnEstimate('qwen/qwen3-4b'), 455_018);
+  assert.equal(gnPerTurnEstimate('qwen/qwen3-8b'), 671_363);
+  assert.equal(gnPerTurnEstimate('qwen/qwen3-14b'), 1_145_044);
+  // Scales with prompt length; unknown models keep params proxy.
+  assert.equal(gnPerTurnEstimate('qwen/qwen3-4b', 62_000), 910_036);
+  assert.ok(gnPerTurnEstimate('qwen/qwen3-32b-fp8') > 2_000_000);
+  assert.equal(gnPerTurnEstimate('mystery-model'), 0);
+  // amb-m11 job plan now fits 8 turns in its allowance window
+  // (cap 1376 x 2950 blocks), voucher 0.0728 not 0.0455-at-5.
+  const amb = servingJobPlan(miner({
+    model: 'qwen/qwen3-4b', minEscrowFlop: 0.25, maxDurationSeconds: 5400,
+    cap_gflops: 44054, maxTurns: 12,
+  }));
+  assert.equal(amb.turns, 8);
+  assert.ok(Math.abs(amb.voucherEstimate - 0.07280288) < 1e-9);
+  assert.equal(amb.allowanceBlocks, 2646);
+});
+
+test('efficiency ranking: 14b job beats low-cap maxTurns=12 4b job', () => {
+  const amb = miner({
+    miner: '5Amb4b', model: 'qwen/qwen3-4b', minEscrowFlop: 0.25,
+    maxDurationSeconds: 3600, cap_gflops: 44054, maxTurns: 12,
+    endpoint: 'https://amb.example.com', in_progress: 1,
+    capacity_free_slots: 15, calibrationActive: true,
+  });
+  const big = miner({
+    miner: '5Big14b', model: 'qwen/qwen3-14b', minEscrowFlop: 0.55,
+    maxDurationSeconds: 3600, cap_gflops: 648699, maxTurns: 40,
+    endpoint: 'https://big.example.com', in_progress: 7,
+    capacity_free_slots: 9, calibrationActive: true,
+  });
+  // Voucher per (escrow+fee) per allowance-hour: 14b ~12x the 4b.
+  assert.ok(jobEfficiencyScore(big, { escrow: 1.18 }) >
+    5 * jobEfficiencyScore(amb, { escrow: 0.8 }));
+  const ranked = filterAndRankMiners([amb, big], {
+    maxEscrow: 0.8, targetGn: 18_320_704, maxDuration: 3600,
+    minDuration: 1200, closeMarginBlocks: 650, requireCalibration: true,
+  });
+  assert.deepEqual(ranked.map((m) => m.miner), ['5Big14b', '5Amb4b']);
 });

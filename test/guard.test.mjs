@@ -223,9 +223,9 @@ test('farm state persists pendingOpen + stopReason; resume must reconcile first'
 });
 
 import {
-  ALLOWANCE_SAFE_BLOCKS, allowanceCapTargetGn, allowanceDecision,
-  effectiveTurnTarget, formatChannelWindow, preTurnCapDecision,
-  shouldBanMinerForCloseFailure,
+  ALLOWANCE_SAFE_BLOCKS, allowanceBudgetBlocks, allowanceCapTargetGn,
+  allowanceDecision, effectiveTurnTarget, formatChannelWindow,
+  preTurnCapDecision, shouldBanMinerForCloseFailure,
 } from '../lib/guard.mjs';
 
 test('close failure bans miner only when miner is the problem', () => {
@@ -396,4 +396,69 @@ test('adaptive turns: snapshotCap 0 healthy channel falls back to currentCap/32'
   });
   assert.equal(d.capGnPerBlock, 5244n);
   assert.equal(d.stop, true);
+});
+
+test('dynamic allowance brake: proof channel fits 8 turns, not 5', () => {
+  // amb-m11 proof 2026-12-23: snapshotCap 1376, duration 3600,
+  // Gn/turn 455,018. Fixed safe-blocks 1750 stopped at 5 turns;
+  // window budget 3600-650=2950 blocks fits 8 turns
+  // (3,640,144 Gn, allowance 2646 blocks) with margin to spare.
+  const avg = 455_018n;
+  const base = {
+    snapshotCap: 1376n, currentCap: 44054n, safeBlocks: 1750n,
+    openedAt: 1880335n, authoredOpenedAt: 1880340n,
+    maxDuration: 3600n, currentBlock: 1880400n, closeMarginBlocks: 650n,
+  };
+  assert.deepEqual(allowanceBudgetBlocks(base),
+    { budgetBlocks: 2950n, budgetSource: 'window' });
+  for (const done of [5, 6, 7]) {
+    const d = preTurnCapDecision({ ...base, turnsOk: done, totalGn: avg * BigInt(done) });
+    assert.equal(d.stop, false, `turn ${done + 1} must be allowed`);
+    assert.equal(d.budgetBlocks, 2950n);
+  }
+  // 9th turn: allowance 2977 blocks + 650 margin exceeds window.
+  const stop = preTurnCapDecision({ ...base, turnsOk: 8, totalGn: avg * 8n });
+  assert.equal(stop.stop, true);
+  assert.equal(effectiveTurnTarget({
+    requestedTurns: 12, capGnPerBlock: 1376n, avgGnPerTurn: avg,
+    budgetBlocks: 2950n,
+  }), 8);
+});
+
+test('dynamic allowance brake: unknown age falls back to safe-blocks', () => {
+  assert.deepEqual(allowanceBudgetBlocks({ safeBlocks: 1750n }),
+    { budgetBlocks: 1750n, budgetSource: 'safe-blocks' });
+  assert.deepEqual(allowanceBudgetBlocks({
+    safeBlocks: 1750n, openedAt: 1000n, maxDuration: 3600n,
+  }), { budgetBlocks: 1750n, budgetSource: 'safe-blocks' });
+  // No window data: old fixed bound still brakes (fail closed).
+  const avg = 455_018n;
+  const d = preTurnCapDecision({
+    turnsOk: 5, totalGn: avg * 5n, snapshotCap: 1376n,
+    currentCap: 44054n, safeBlocks: 1750n,
+  });
+  assert.equal(d.stop, true);
+  assert.equal(d.stopReason, 'safe-blocks');
+  assert.equal(d.budgetBlocks, 1750n);
+});
+
+test('dynamic allowance brake: near-expiry and short window brake earlier', () => {
+  const avg = 455_018n;
+  const base = {
+    snapshotCap: 1376n, currentCap: 44054n, safeBlocks: 1750n,
+    openedAt: 1880335n, authoredOpenedAt: 1880340n,
+    maxDuration: 3600n, closeMarginBlocks: 650n,
+  };
+  // Age 3065/3600: remaining 535 < close margin, no more turns
+  // even though total budget (2950) still looks roomy.
+  const old = preTurnCapDecision({
+    ...base, turnsOk: 5, totalGn: avg * 5n, currentBlock: 1883400n,
+  });
+  assert.equal(old.stop, true);
+  assert.equal(old.stopReason, 'window');
+  // Short window is stricter than safe-blocks: 1800-650=1150.
+  assert.deepEqual(allowanceBudgetBlocks({
+    safeBlocks: 1750n, openedAt: 1000n, maxDuration: 1800n,
+    currentBlock: 1100n, closeMarginBlocks: 650n,
+  }), { budgetBlocks: 1150n, budgetSource: 'window' });
 });
