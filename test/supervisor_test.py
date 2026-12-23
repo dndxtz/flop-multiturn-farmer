@@ -333,7 +333,12 @@ class SupervisorStateTest(unittest.TestCase):
         outcomes = {"miners": {"5Signer": {"coopSettles": 2}},
                     "operators": {"op-proven": {"coopSettles": 3}}}
         row = self._miner("mSign", 0.55); row["miner"] = "5Signer"
-        self.assertEqual(self.sup.miner_finish_tier(row, outcomes), 3)
+        # Miner-level ack+settle proven = 4; operator-only = 3
+        # (proof3 surfai miner never acked force-open).
+        self.assertEqual(self.sup.miner_finish_tier(row, outcomes), 4)
+        row_op = self._miner("mNewNode", 0.55)
+        row_op["operator"] = "op-proven"
+        self.assertEqual(self.sup.miner_finish_tier(row_op, outcomes), 3)
         row2 = self._miner("mCred", 0.55)
         row2["vouchers"] = {"credited": 40, "excluded": 160,
                             "buyers": 4000, "sessions": 4300}

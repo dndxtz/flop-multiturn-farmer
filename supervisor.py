@@ -714,7 +714,10 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     sign, miner credited with verified Gn, agent voucher mints from
     the same work; timeout/forced/own-channel earns the miner
     nothing. Prefer proven finishers/signers over accept-only miners.
-    3=proven coop settler with us, 2=directory credited for >=100
+    4=THIS miner acked+coop-settled with us (miner-level ledger;
+    proof3 2026-12-24 operator-proven surfai miner never acked),
+    3=operator-level coop settler, specific miner unproven,
+    2=directory credited for >=100
     distinct buyers, 1=unknown, 0=recent session fail, -1=recent
     cooperative-close fail (accepted, did not sign)."""
     outcomes = outcomes if outcomes is not None else load_miner_outcomes()
@@ -732,7 +735,9 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     # Session failure is miner-level; close failure above is
     # operator-level (signing infra). Mirror of lib/common.mjs.
     session_failed = own.get("sessionFails") and recent(own.get("lastFailAt"), 6)
-    if (own.get("coopSettles") or op.get("coopSettles")) and not session_failed:
+    if own.get("coopSettles") and not session_failed:
+        return 4
+    if op.get("coopSettles") and not session_failed:
         return 3
     v = m.get("vouchers") or {}
     try:
@@ -766,7 +771,12 @@ def select_escrow_tier(miners, tiers, banned=()):
     """
     outcomes = load_miner_outcomes()
     def _finish_group(ft):
-        return 2 if ft >= 2 else (1 if ft == 1 else 0)
+        # Miner-level proven (4) outranks operator-only (3)
+        # outranks directory-proven (2) outranks unknown (1)
+        # outranks recent fail (<=0), across tiers too: a tier
+        # whose best is only operator-proven must not beat a
+        # tier with a miner-level proven settler on efficiency.
+        return ft if ft >= 1 else 0
     candidates = []
     empty = []
     for tier in tiers:

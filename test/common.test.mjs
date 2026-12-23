@@ -192,7 +192,9 @@ test('finish-and-sign tier: cooperative settlement history ranks first', () => {
     },
   };
   const row = (over) => miner({ calibrationActive: true, ...over });
-  assert.equal(minerFinishTier(row({ miner: '5Signer' }), outcomes, now), 3);
+  // Miner-level ack+settle proven is tier 4; operator-only proof
+  // is tier 3 (proof3 surfai: operator proven, miner never acked).
+  assert.equal(minerFinishTier(row({ miner: '5Signer' }), outcomes, now), 4);
   assert.equal(minerFinishTier(row({ miner: '5NewNode', operator: 'op-proven' }), outcomes, now), 3);
   assert.equal(minerFinishTier(row({
     miner: '5Credited', vouchers: { credited: 40, excluded: 160, buyers: 4000, sessions: 4300 },
@@ -209,9 +211,13 @@ test('finish-and-sign tier: cooperative settlement history ranks first', () => {
   // Ranking: proven signer beats lower-queue unknown announcement.
   const ranked = filterAndRankMiners([
     row({ miner: '5UnknownFast', endpoint: 'https://u.example.com', in_progress: 1 }),
+    row({ miner: '5NewNode', operator: 'op-proven', endpoint: 'https://n.example.com', in_progress: 1, capacity_free_slots: 15 }),
     row({ miner: '5Signer', endpoint: 'https://s.example.com', in_progress: 11, capacity_free_slots: 5 }),
   ], { maxEscrow: 0.55, requireCalibration: true, outcomes });
-  assert.deepEqual(ranked.map((m) => m.miner), ['5Signer', '5UnknownFast']);
+  // Miner-level proven beats operator-only low-queue (proof3),
+  // which beats unknown announcement.
+  assert.deepEqual(ranked.map((m) => m.miner),
+    ['5Signer', '5NewNode', '5UnknownFast']);
 });
 
 test('faucet refill: floor(2x settled), minimum 10, cap 100/24h', () => {

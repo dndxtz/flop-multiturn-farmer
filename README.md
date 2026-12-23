@@ -99,6 +99,15 @@ Selection is serving-first, announcement last:
   blocks when the window is known, fail-closed to safe-blocks
   otherwise) instead of a fixed 1750-block cap that truncated
   settleable turns.
+- **Miner-level proven first**: finish tier 4 is a miner that
+  itself acked and cooperatively settled with us (miner-level
+  outcomes ledger); tier 3 is only operator-level proof, the
+  specific miner unproven. Observed 2026-12-24: an
+  operator-proven surfai miner at queue 1/free 15 never acked
+  force-open, escrow locked to expiry. Ranking and cross-tier
+  selection put tier 4 above tier 3 regardless of efficiency,
+  so open fees are not spent testing unproven nodes when a
+  proven settler is serving.
 - **Signer health and queue headroom**: efficiency is multiplied
   by serving headroom `free/(in_progress+free)` (force-open
   miners without a signed offer take a further 0.85), so a
