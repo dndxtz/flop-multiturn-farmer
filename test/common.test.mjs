@@ -6,9 +6,9 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
-  createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isSafeEndpoint, minerFinishTier, minerServingGate,
+  createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  gnPerTurnEstimate, jobEfficiencyScore, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, shouldClearClaimState, TESTNET_GENESIS_HASH,
+  gnPerTurnEstimate, jobEfficiencyScore, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -821,4 +821,39 @@ test('efficiency ranking: 14b job beats low-cap maxTurns=12 4b job', () => {
     minDuration: 1200, closeMarginBlocks: 650, requireCalibration: true,
   });
   assert.deepEqual(ranked.map((m) => m.miner), ['5Big14b', '5Amb4b']);
+});
+
+test('signer-fenced 503 is a miner session failure, generic 503 is not', () => {
+  // Boarders proof2 2026-12-24: escrow opened, then 42x
+  // session-open 503 signer fenced/nonce gap, 0 turns. The old
+  // classifier excluded every 503 as our RPC fault, so no
+  // session-fail/ban was recorded.
+  assert.equal(isMinerSessionFailure(
+    'session/open → 503 {"error":"miner takes no new session now: its signer is fenced"}'), true);
+  assert.equal(isMinerSessionFailure(
+    'session/open → 503 {"error":"its signer has a nonce gap open: lane 0"}'), true);
+  assert.equal(isMinerSessionFailure('503 gpu_busy'), true);
+  assert.equal(isMinerSessionFailure('503 Service Unavailable'), false);
+  assert.equal(isMinerSessionFailure('fetch failed'), false);
+  assert.equal(isMinerSessionFailure('RPC disconnect 502'), false);
+  assert.equal(isMinerSessionFailure('409 channel retirement'), true);
+});
+
+test('serving risk: headroom beats raw cap at the queue limit', () => {
+  // Boarders-h100-16 (cap 646831, queue 12/free 4) vs m55
+  // Outcrop (cap 419400, queue 9/free 23), both 14b dur 2400.
+  const boarders = miner({ miner: '5Boarders', model: 'qwen/qwen3-14b',
+    cap_gflops: 646831, maxDurationSeconds: 2400, in_progress: 12,
+    capacity_free_slots: 4, minEscrowFlop: 1.0, offerOnly: false });
+  const m55 = miner({ miner: '5M55', model: 'qwen/qwen3-14b',
+    cap_gflops: 419400, maxDurationSeconds: 2400, in_progress: 9,
+    capacity_free_slots: 23, minEscrowFlop: 1.15, offerOnly: false,
+    endpoint: 'https://m55.example.com' });
+  assert.ok(Math.abs(servingRiskFactor(boarders) - 0.25 * 0.85) < 1e-9);
+  assert.ok(Math.abs(servingRiskFactor(m55) - (23 / 32) * 0.85) < 1e-9);
+  const ranked = filterAndRankMiners([boarders, m55], {
+    maxEscrow: 1.18, targetGn: 18320704, maxDuration: 3600,
+    minDuration: 1200, closeMarginBlocks: 650,
+  });
+  assert.deepEqual(ranked.map((m) => m.miner), ['5M55', '5Boarders']);
 });

@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
+  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
@@ -1145,9 +1145,7 @@ async function main() {
       } catch (e) {
         const msg = String(e?.message || e);
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
-        if (e?.channelOpened &&
-            /409|401|gpu_busy|session\/(open|info|turn)|retirement|ack/i.test(msg) &&
-            !/fetch failed|RPC|502|503|504|disconnect/i.test(msg)) {
+        if (e?.channelOpened && isMinerSessionFailure(msg)) {
           // Escrow opened, miner then failed to serve/sign: record
           // it so ranking stops picking accept-only miners. Our own
           // RPC/machine failures are excluded above.

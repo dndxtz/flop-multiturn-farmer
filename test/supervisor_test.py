@@ -417,5 +417,17 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(tier, 0.8)
         self.assertEqual(pool[0]["name"], "ambCheap")
 
+    def test_serving_risk_headroom_beats_raw_cap(self):
+        # Boarders proof2: cap 646831 queue 12/free 4 signer
+        # fenced vs m55 cap 419400 queue 9/free 23.
+        boarders = self._miner("boarders", 1.0, cap=646831, max_dur=2400, free=4)
+        boarders.update({"in_progress": 12, "offerOnly": False})
+        m55 = self._miner("m55", 1.15, cap=419400, max_dur=2400, free=23)
+        m55.update({"in_progress": 9, "offerOnly": False})
+        self.assertAlmostEqual(self.sup._serving_risk_factor(boarders), 0.25 * 0.85)
+        self.assertAlmostEqual(self.sup._serving_risk_factor(m55), 23 / 32 * 0.85)
+        self.assertGreater(self.sup._job_efficiency(m55, 1.18)["score"],
+                           self.sup._job_efficiency(boarders, 1.18)["score"])
+
 if __name__ == "__main__":
     unittest.main()

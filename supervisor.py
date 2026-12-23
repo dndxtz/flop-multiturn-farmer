@@ -583,6 +583,21 @@ def _gn_per_turn(model, prompt_tokens=31000):
     params = _model_params_b(model)
     return params * 77500 * tokens / 30000 if params else 0.0
 
+def _serving_risk_factor(m):
+    """Mirror of servingRiskFactor in lib/common.mjs (proof2
+    2026-12-24: queue 12/free 4 cap winner had a fenced signer,
+    42x session-open 503, 0 turns). Headroom
+    free/(in_progress+free) multiplies efficiency; force-open
+    miners (offerOnly=false) take 0.85. Missing queue = 0.5."""
+    try:
+        in_progress = float(m.get("in_progress"))
+        free = float(m.get("capacity_free_slots"))
+        headroom = min(1.0, max(0.05, free / (in_progress + free))) \
+            if in_progress + free > 0 else 0.5
+    except (TypeError, ValueError):
+        headroom = 0.5
+    return headroom * (0.85 if m.get("offerOnly") is False else 1.0)
+
 def _job_efficiency(m, tier):
     """Expected voucher per (escrow+open fee) per allowance-hour
     for one miner at one escrow tier. Mirror of servingJobPlan
@@ -611,7 +626,7 @@ def _job_efficiency(m, tier):
         voucher = min(float(tier), aggregate * 2e-8)
         allowance_blocks = -(-int(aggregate) // cap_est)
         hours = max(allowance_blocks, 1) * BLOCK_SECONDS_EST / 3600
-        score = voucher / ((float(tier) + OPEN_FEE_EST) * hours)
+        score = _serving_risk_factor(m) * voucher / ((float(tier) + OPEN_FEE_EST) * hours)
         return {"score": score, "voucher": voucher, "turns": turns,
                 "allowanceBlocks": allowance_blocks}
     except Exception:

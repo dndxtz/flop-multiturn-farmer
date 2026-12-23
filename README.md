@@ -99,6 +99,17 @@ Selection is serving-first, announcement last:
   blocks when the window is known, fail-closed to safe-blocks
   otherwise) instead of a fixed 1750-block cap that truncated
   settleable turns.
+- **Signer health and queue headroom**: efficiency is multiplied
+  by serving headroom `free/(in_progress+free)` (force-open
+  miners without a signed offer take a further 0.85), so a
+  maxed-out queue-12/free-4 miner no longer wins on raw cap
+  alone. A session-open 503 whose body says the miner signer is
+  fenced / has a nonce gap / takes no new session is classified
+  as a miner session failure (recorded + banned), not as our
+  RPC fault; generic 502/503/504 and fetch failures stay
+  excluded. Observed 2026-12-24: the cap winner's signer was
+  fenced, 42 session-open attempts 503'd, 0 turns, escrow
+  locked to expiry while `/session/info` challenge passed.
 - **Verify on-chain, not from the client**: voucher totals read
   the Agent stream only; spend captures the total before the job
   and polls mint delta after close. Mint delta zero means **not
