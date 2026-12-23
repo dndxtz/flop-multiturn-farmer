@@ -213,6 +213,23 @@ class SupervisorStateTest(unittest.TestCase):
         # Claim gate uses lowest tier: large balance never claims.
         self.assertEqual(d("reserve", 161.4, 0.69), "skip_sufficient")
 
+
+    def test_finality_lag_precheck(self):
+        import inspect
+        self.assertTrue(callable(self.sup.finality_lag_blocks))
+        src = inspect.getsource(self.sup.worker)
+        self.assertIn("lag = finality_lag_blocks()", src)
+        self.assertIn("lag > 7", src)
+        # Unreadable RPC must fail open to the SDK guard, not block.
+        orig = self.sup.urllib.request.urlopen
+        def boom(*a, **k):
+            raise OSError("rpc down")
+        self.sup.urllib.request.urlopen = boom
+        try:
+            self.assertIsNone(self.sup.finality_lag_blocks())
+        finally:
+            self.sup.urllib.request.urlopen = orig
+
     def test_claim_now_reserve_uses_selected_tier(self):
         # Audit 2026-12-24: balance between tier costs busy-spun the
         # worker because claim_now("reserve") checked the lowest tier

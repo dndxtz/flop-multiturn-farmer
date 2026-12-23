@@ -868,6 +868,36 @@ def _enrich_miner_caps(rows):
         pass
     return rows
 
+def finality_lag_blocks():
+    """Best-minus-finalized lag, or None when RPC is unreadable.
+
+    SDK 0.19 refuses to sign a spend when the finalized head is older
+    than 16s (a quarter of the 64-block mortal era at the runtime's
+    expectedBlockTime=1s). Real block time is ~2s, so a lag above
+    ~7 blocks almost always trips that guard. Checking here keeps a
+    worker from burning a launch/pre-sign cycle on a refusal that
+    costs no escrow but idles the slot; the SDK guard stays
+    authoritative, so an unreadable RPC returns None (fail open to
+    the guard) rather than blocking opens on a precheck outage.
+    Observed 2026-12-24: lag 97-100 blocks during a finality stall,
+    guard refused at 78.7s finalized age, zero tx/fee.
+    """
+    def rpc(method, params=None):
+        req = urllib.request.Request(
+            "https://testnet.flop.network",
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                             "params": params or []}).encode(),
+            headers={"content-type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)["result"]
+    try:
+        fin = rpc("chain_getFinalizedHead")
+        finalized = int(rpc("chain_getHeader", [fin])["number"], 16)
+        head = int(rpc("chain_getHeader")["number"], 16)
+        return head - finalized
+    except Exception:
+        return None
+
 def fetch_miners():
     # urllib berulang kena IncompleteRead dari flopmesh (teramati
     # 2026-12-22 tiap run watchdog) sehingga gate supervisor selalu
@@ -979,6 +1009,16 @@ def worker(slot):
                         save_state(st)
                     continue
                 log(f"w{slot} resume belum settle, retry 60s")
+                time.sleep(60); continue
+            # Finality precheck (new opens only; pending resume above
+            # is exempt so a live channel keeps closing): SDK 0.19
+            # guard refuses signing when finalized age >16s, which a
+            # lag >7 blocks at ~2s/block almost always means. Wait
+            # here instead of burning a launch on a certain refusal.
+            lag = finality_lag_blocks()
+            if lag is not None and lag > 7:
+                log(f"w{slot} finality lag {lag} blocks >7; tunggu 60s "
+                    f"(SDK guard would refuse to sign)")
                 time.sleep(60); continue
             # Escrow adaptif: tier terendah yang punya miner lolos
             # gate penuh. Offer gagal pre-open menaikkan tier satu

@@ -123,7 +123,7 @@ function recordMinerOutcome(target, kind, totalGn = 0) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Stage instrumentation + retry budget. SDK 0.17.2 hardcodes 60s aborts in
+// Stage instrumentation + retry budget. SDK 0.19.0 hardcodes 60s aborts in
 // its direct-session runtime (info/open/turn) with no config option; on
 // this machine those fire on slow-but-alive paths. Idempotent stages log
 // start/ok/fail with timestamps and retry transient timeout/network
@@ -533,7 +533,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     };
     console.log(`[checkpoint] resume allowance/close: ${turnsOk} verified turns, total_Gn=${totalGn} (no session-open)`);
   } else {
-  const info = await stage('session-info', () => rt.info(channelId, key));
+  const info = await stage('session-info', () => rt.info(channelId, key, opened.enclaveKey));
   if (!info.isReady || !info.modelIdentity) {
     throw new Error('Miner /session/info not ready after channel open');
   }
@@ -709,7 +709,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         if (isTransient && retry < 8 && Date.now() - turnStart < opts.sessionTimeoutMs) {
           console.log(`  [Turn #${t + 1} retry ${retry}] ${isUnknownChan ? 'Re-open /session/open...' : 'Miner momentarily busy'} — waiting 6s before retry...`);
           await sleep(6000);
-          if (isAuthExpired) { try { await rt.info(channelId, key); } catch (e) { debugLog('spend-turn', e); } }
+          if (isAuthExpired) { try { await rt.info(channelId, key, opened.enclaveKey); } catch (e) { debugLog('spend-turn', e); } }
           if (isUnknownChan) { try { await rt.open(channelId, key); } catch (e) { debugLog('spend-turn', e); } }
           continue;
         }
@@ -861,7 +861,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // allowance polling already proved the HTTPS leg.
   const closeRt = httpsRt || rt;
   try {
-    await closeRt.info(channelId, key);
+    await closeRt.info(channelId, key, opened.enclaveKey);
   } catch (reInfoErr) {
     console.log(`   Pre-close info refresh failed (${String(reInfoErr.message).slice(0, 80)}), continuing to close...`);
   }
