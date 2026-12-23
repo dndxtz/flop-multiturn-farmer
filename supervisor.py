@@ -143,19 +143,22 @@ def parse_turns_env(env):
     return max_turns, min_turns
 
 TURNS, MIN_TURNS = parse_turns_env(os.environ)
-GN_PER_TURN = 1_083_958  # observed Gn per ~30k repeat-prompt turn
+# Prompt 31k proven 2026-12-23: Gn/turn 1,145,044 (+5.6% vs 30k),
+# no context error. Env override keeps older recipes reproducible.
+PROMPT_TOKENS = int(os.environ.get("FLOP_PROMPT_TOKENS", "31000"))
+GN_PER_TURN = 1_145_044 if PROMPT_TOKENS >= 31000 else 1_083_958
 # Miner gate target is the MINIMUM turn count, never the ceiling, so
 # slow miners are not rejected before the brake can settle them.
 GN_TARGET = MIN_TURNS * GN_PER_TURN
 SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--min-turns", str(MIN_TURNS), "--max-tokens", "8",
               "--max-fee", "105", "--safe-blocks", "1750",
-              "--prompt-tokens", "30000", "--repeat-prompt",
-              "--max-duration", "2400", "--min-duration", "1800",
+              "--prompt-tokens", str(PROMPT_TOKENS), "--repeat-prompt",
+              "--max-duration", "2400", "--min-duration", "1200",
               "--max-parallel", str(MAX_PARALLEL),
               "--target-gn", str(GN_TARGET), "--close-margin-blocks", "650"]
 CLOSE_MARGIN_BLOCKS = 650  # allowance must land before this window
-MIN_CHANNEL_DURATION = 1800  # adaptive floor: 1800 ok only if gate formula passes
+MIN_CHANNEL_DURATION = 1200  # 1200 ok only if allowance formula passes (cap>=~533k at 31k prompt)
 
 state_lock = threading.RLock()  # RLock: save/load re-enter under callers holding it
 claim_lock = threading.Lock()
@@ -574,8 +577,8 @@ def spend_args(escrow=None, max_turns=None, min_turns=None):
     return ["--escrow", str(escrow), "--turns", str(max_turns),
             "--min-turns", str(min_turns), "--max-tokens", "8",
             "--max-fee", "105", "--safe-blocks", "1750",
-            "--prompt-tokens", "30000", "--repeat-prompt",
-            "--max-duration", "2400", "--min-duration", "1800",
+            "--prompt-tokens", str(PROMPT_TOKENS), "--repeat-prompt",
+            "--max-duration", "2400", "--min-duration", "1200",
               "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(min_turns * GN_PER_TURN),
             "--close-margin-blocks", "650"]
@@ -791,7 +794,7 @@ def main():
         st["escrow"] = ESCROW_TIERS[0]  # tier terendah; per-channel bisa naik adaptif
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8")
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe={PROMPT_TOKENS//1000}k/{MIN_TURNS}-{TURNS}turn/max8")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(MAX_PARALLEL)]
     for t in threads: t.start()

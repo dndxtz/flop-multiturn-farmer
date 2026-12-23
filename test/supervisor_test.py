@@ -167,7 +167,7 @@ class SupervisorStateTest(unittest.TestCase):
     def test_cheap_short_window_miner_does_not_trigger_low_tier(self):
         sel = self.sup.select_escrow_tier
         tiers = (0.69, 0.96, 1.18)
-        cheap_short = self._miner("mCheap", 0.45, max_dur=1200)
+        cheap_short = self._miner("mCheap", 0.45, cap=200000, max_dur=1200)
         tier, pool, skipped = sel([cheap_short], tiers)
         self.assertIsNone(tier)  # window pendek: bukan alasan tier rendah
         # Cheap short + 1.18 long: tier naik ke 1.18, bukan terkunci murah.
@@ -211,8 +211,9 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertFalse(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
         # Same cap at 2400 passes (margin unchanged at 650).
         self.assertTrue(gate(self._miner("m2400lo", 0.45, cap=211286, max_dur=2400), 0.69))
-        # 1200 rejected even with huge cap: window floor is 1800.
-        self.assertFalse(gate(self._miner("m1200", 0.45, cap=660175, max_dur=1200), 0.69))
+        # 1200 passes only with huge cap: floor(660175/32)*550 >= target.
+        self.assertTrue(gate(self._miner("m1200", 0.45, cap=660175, max_dur=1200), 0.69))
+        self.assertFalse(gate(self._miner("m1200lo", 0.45, cap=200000, max_dur=1200), 0.69))
 
     def test_gate_duration_capped_at_recipe_2400(self):
         gate = self.sup.miner_passes_gate
@@ -261,7 +262,7 @@ class SupervisorStateTest(unittest.TestCase):
         # 2026-12-23 ack failures).
         small = self._miner("m8b", 0.55, cap=168417, max_dur=2400)
         small.update({"model": "qwen/qwen3-8b", "maxTurns": 1024})
-        big = self._miner("m14b", 0.10, cap=160000, max_dur=2400)
+        big = self._miner("m14b", 0.10, cap=170000, max_dur=2400)
         big.update({"model": "qwen/qwen3-14b", "maxTurns": 8})
         tier, pool, _ = self.sup.select_escrow_tier([small, big], (0.69,))
         self.assertEqual(tier, 0.69)
@@ -289,9 +290,9 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(args[args.index("--turns") + 1], "16")
         self.assertEqual(args[args.index("--min-turns") + 1], "8")
         # Miner gate target stays the min-turn target, not 16 turns.
-        self.assertEqual(args[args.index("--target-gn") + 1], "8671664")
+        self.assertEqual(args[args.index("--target-gn") + 1], "9160352")  # 8 turns x 1,145,044 Gn (31k prompt)
         self.assertEqual(args[args.index("--max-duration") + 1], "2400")
-        self.assertEqual(args[args.index("--min-duration") + 1], "1800")
+        self.assertEqual(args[args.index("--min-duration") + 1], "1200")
 
 
 if __name__ == "__main__":
