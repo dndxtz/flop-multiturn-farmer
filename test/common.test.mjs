@@ -1,3 +1,4 @@
+import { enrichMinerCaps, minerCapCandidate } from '../lib/miner_caps.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
-  createLineReader, filterAndRankMiners, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
+  createLineReader, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, isSafeEndpoint,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, effectiveChannelDuration, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
@@ -495,4 +496,74 @@ test('adaptive duration gate: 1800 high-cap passes, low-cap and 1200 fail', () =
   const opts = parseSpendArgs(['--max-duration', '2400', '--min-duration', '1800']);
   assert.equal(opts.maxDuration, 2400);
   assert.equal(opts.minDuration, 1800);
+});
+
+test('directory without cap_gflops: on-chain cap enrichment feeds gate', async () => {
+  // 2026-12-23 schema change: cap_gflops removed, cheap 2400 rows.
+  const rows = [
+    miner({ miner: '5CheapNoCap', cap_gflops: undefined, minEscrowFlop: 0.10,
+      maxDurationSeconds: 2400, endpoint: 'https://cheap.example.com' }),
+    miner({ miner: '5ShortNoCap', cap_gflops: undefined, minEscrowFlop: 0.10,
+      maxDurationSeconds: 1200, endpoint: 'https://short.example.com' }),
+    miner({ miner: '5PriceyNoCap', cap_gflops: undefined, minEscrowFlop: 5.90,
+      maxDurationSeconds: 2400, endpoint: 'https://pricey.example.com' }),
+  ];
+  assert.equal(minerCapCandidate(rows[0], { maxEscrow: 0.69 }), true);
+  assert.equal(minerCapCandidate(rows[1], { maxEscrow: 0.69 }), false);
+  assert.equal(minerCapCandidate(rows[2], { maxEscrow: 0.69 }), false);
+  // Without enrichment the gate rejects the cheap miner (cap unknown).
+  assert.deepEqual(filterAndRankMiners(rows, {
+    maxEscrow: 0.69, targetGn: 8_671_664, maxDuration: 2400,
+    minDuration: 1800, closeMarginBlocks: 650,
+  }), []);
+  const fakeApi = {
+    rpc: { chain: { getHeader: async () => ({ number: { toString: () => '1000' } }) } },
+    consts: { hwCalibration: { calibrationLeaseBlocks: { toString: () => '604800' } } },
+    query: { hwCalibration: { benchmarkBurstCaps: {
+      multi: async (addrs) => addrs.map(() => ({
+        isSome: true,
+        unwrap: () => ({
+          capGflopsPerSec: { toString: () => '452985' },
+          acceptedAt: { toString: () => '900' },
+        }),
+      })),
+    } } },
+  };
+  const enriched = await enrichMinerCaps(rows, fakeApi, { maxEscrow: 0.69 });
+  assert.equal(enriched[0].cap_gflops, 452985);
+  assert.equal(enriched[1].cap_gflops, undefined);
+  assert.deepEqual(filterAndRankMiners(enriched, {
+    maxEscrow: 0.69, targetGn: 8_671_664, maxDuration: 2400,
+    minDuration: 1800, closeMarginBlocks: 650,
+  }).map((m) => m.miner), ['5CheapNoCap']);
+  // Expired calibration cap is not used.
+  const expiredApi = { ...fakeApi, consts: { hwCalibration: {} }, query: { hwCalibration: { benchmarkBurstCaps: {} } } };
+  expiredApi.query.hwCalibration.benchmarkBurstCaps.multi = async (addrs) =>
+    addrs.map(() => ({ isSome: true, unwrap: () => ({
+      capGflopsPerSec: { toString: () => '452985' },
+      acceptedAt: { toString: () => '1' },
+    }) }));
+  expiredApi.consts.hwCalibration.calibrationLeaseBlocks = { toString: () => '10' };
+  assert.equal((await enrichMinerCaps(rows, expiredApi, { maxEscrow: 0.69 }))[0].cap_gflops, undefined);
+});
+
+test('force-open fallback: offerOnly miners never force-opened', () => {
+  const opts = { turns: 16, minTurns: 8 };
+  // Cheap directory miner, no signed offers published: force-open.
+  assert.deepEqual(forceOpenPlan({ offerOnly: false, maxTurns: 1024 }, opts), { maxTurns: 16 });
+  assert.deepEqual(forceOpenPlan({ offerOnly: false, maxTurns: 8 }, opts), { maxTurns: 8 });
+  // Signed-terms-only miner: no force-open, offer required.
+  assert.equal(forceOpenPlan({ offerOnly: true, maxTurns: 1024 }, opts), null);
+  // Directory turn ceiling below the recipe floor: reject.
+  assert.equal(forceOpenPlan({ offerOnly: false, maxTurns: 2 }, opts), null);
+  assert.equal(forceOpenPlan({ offerOnly: false }, opts), null);
+  assert.equal(forceOpenPlan(null, opts), null);
+});
+
+test('journal decision resumes PendingAck force-open channel', async () => {
+  const { journalDecision } = await import('../lib/journal.mjs');
+  const journal = { state: 'prepared', channelId: null, accountNonce: '26', eraBirth: '100', eraPeriod: '64' };
+  assert.equal(journalDecision({ journal, txStatus: 'in_block',
+    channelId: '0x' + 'a'.repeat(64), channelState: 'pendingAck',
+    accountNonceNow: 27, finalizedBlock: 200 }).outcome, 'resume');
 });

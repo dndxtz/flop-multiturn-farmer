@@ -214,6 +214,38 @@ class SupervisorStateTest(unittest.TestCase):
         # 1200 rejected even with huge cap: window floor is 1800.
         self.assertFalse(gate(self._miner("m1200", 0.45, cap=660175, max_dur=1200), 0.69))
 
+    def test_gate_duration_capped_at_recipe_2400(self):
+        gate = self.sup.miner_passes_gate
+        # 3600 miner, recipe requests 2400: floor(120000/32)=3750;
+        # 3750*(2400-650)=6,562,500 < target, must not pass on the
+        # miner's longer window the channel will not use.
+        self.assertFalse(gate(self._miner("m3600", 0.45, cap=120000, max_dur=3600), 0.69))
+        # Missing cap (directory schema 2026-12-23) never passes raw.
+        m = self._miner("mNoCap", 0.10, max_dur=2400)
+        m["cap_gflops"] = None
+        self.assertFalse(gate(m, 0.69))
+        m["cap_gflops"] = 452985  # on-chain enriched cap
+        self.assertTrue(gate(m, 0.69))
+
+    def test_enrich_caps_noop_when_cap_present_or_out_of_tier(self):
+        rows = [self._miner("mHasCap", 0.45)]
+        self.assertIs(self.sup._enrich_miner_caps(rows), rows)
+        pricey = self._miner("mPricey", 5.90, max_dur=2400)
+        pricey["cap_gflops"] = None
+        rows = [pricey]
+        self.assertIs(self.sup._enrich_miner_caps(rows), rows)
+
+    def test_offer_failure_tier_escalation(self):
+        nxt = self.sup.next_tier_offset
+        tiers = (0.69, 0.96, 1.18)
+        self.assertEqual([nxt(0, tiers), nxt(1, tiers), nxt(2, tiers)], [1, 2, 0])
+        # Starting above the offerless cheap pool reaches 1.18 miners.
+        cheap = self._miner("mCheap", 0.10, cap=203703, max_dur=2400)
+        dear = self._miner("mDear", 1.15, cap=657665, max_dur=2400)
+        tier, pool, _ = self.sup.select_escrow_tier([cheap, dear], tiers[2:])
+        self.assertEqual(tier, 1.18)
+        self.assertEqual(len(pool), 2)
+
     def test_pending_claim_must_resume_despite_balance(self):
         import json as _json
         d = self.sup.claim_gate_decision

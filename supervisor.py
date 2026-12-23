@@ -161,6 +161,8 @@ state_lock = threading.RLock()  # RLock: save/load re-enter under callers holdin
 claim_lock = threading.Lock()
 open_lock = threading.Lock()  # stagger opens (account nonce)
 log_lock = threading.Lock()
+miner_cache_lock = threading.Lock()
+_miner_cache = {"at": 0.0, "rows": None}
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def log(msg):
@@ -449,7 +451,9 @@ def miner_passes_gate(m, tier, banned=()):
         max_dur = int(m.get("maxDurationSeconds", 0))
         if max_dur < MIN_CHANNEL_DURATION:
             return False
-        return (int(m.get("cap_gflops", 0)) // 32) * (max_dur - CLOSE_MARGIN_BLOCKS) >= GN_TARGET
+        # Recipe requests at most 2400s even from a 3600 miner.
+        eff_dur = min(max_dur, 2400)
+        return (int(m.get("cap_gflops") or 0) // 32) * (eff_dur - CLOSE_MARGIN_BLOCKS) >= GN_TARGET
     except Exception:
         return False
 
@@ -464,29 +468,84 @@ def select_escrow_tier(miners, tiers, banned=()):
     for tier in tiers:
         pool = [m for m in miners if miner_passes_gate(m, tier, banned)]
         if pool:
-            pool.sort(key=lambda m: (-m.get("cap_gflops", 0),
+            pool.sort(key=lambda m: (-(m.get("cap_gflops") or 0),
                                      -m.get("maxDurationSeconds", 0)))
             return tier, pool, skipped
         skipped.append(tier)
     return None, [], skipped
 
+def next_tier_offset(offset, tiers):
+    """Offer-failure tier escalation: a gate-passing pool whose miners
+    have no live signed offer (observed 2026-12-23: 2 miners at tier
+    0.69, both offerless, while 20 miners passed at 1.18) must not
+    trap the worker retrying the lowest tier forever. Each pre-open
+    offer failure moves one tier up; after the top tier it wraps back
+    to the lowest so a recovered cheap market is used again."""
+    if not tiers:
+        return 0
+    return offset + 1 if offset + 1 < len(tiers) else 0
+
+def _enrich_miner_caps(rows):
+    """Directory schema 2026-12-23 dropped cap_gflops from every row
+    (463 miners, cheap 2400/3600 rows included), so the cap gate
+    rejected the whole market. Enrich gate candidates from on-chain
+    hwCalibration.benchmarkBurstCaps via lib/miner_caps.mjs
+    (read-only, no passphrase). Failure keeps the raw rows: the gate
+    then waits instead of guessing a cap."""
+    try:
+        needs = any(
+            m.get("cap_gflops") is None and m.get("ready")
+            and not m.get("gasPaused")
+            and m.get("capacity_free_slots", 0) >= 2
+            and m.get("waiting", 0) == 0
+            and int(m.get("maxDurationSeconds", 0)) >= MIN_CHANNEL_DURATION
+            and float(m.get("minEscrowFlop", 9)) <= ESCROW_TIERS[-1]
+            for m in rows)
+        if not needs:
+            return rows
+        payload = json.dumps({"rows": rows, "maxEscrow": ESCROW_TIERS[-1],
+                              "minDuration": MIN_CHANNEL_DURATION})
+        r = subprocess.run(["node", "lib/miner_caps.mjs"], cwd=REPO,
+                           input=payload, capture_output=True, text=True,
+                           timeout=90)
+        if r.returncode == 0 and r.stdout.strip():
+            enriched = json.loads(r.stdout)
+            if isinstance(enriched, list) and enriched:
+                return enriched
+    except Exception:
+        pass
+    return rows
+
 def fetch_miners():
     # urllib berulang kena IncompleteRead dari flopmesh (teramati
     # 2026-12-22 tiap run watchdog) sehingga gate supervisor selalu
     # gagal dan miner tidak ter-pin. curl membaca respons yang sama
-    # dengan utuh; urllib tetap jadi fallback.
-    try:
-        r = subprocess.run(["curl", "-sS", "-m", "25", "--retry", "2",
-                            "-H", "user-agent: flop-supervisor/1.0",
-                            "https://flopmesh.com/api/miners"],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode == 0 and r.stdout.strip():
-            return json.loads(r.stdout).get("data", [])
-    except Exception:
-        pass
-    req = urllib.request.Request("https://flopmesh.com/api/miners",
-        headers={"user-agent": "flop-supervisor/1.0"})
-    return json.load(urllib.request.urlopen(req, timeout=20)).get("data", [])
+    # dengan utuh; urllib tetap jadi fallback. Cached 60s under a
+    # lock: 5 workers gate-checking at once must not spawn 5 chain
+    # cap enrichments for the same directory snapshot. ?all=1 matters:
+    # the bare endpoint returned only an 86-miner subset (lowest
+    # minEscrow 2.8) while ?all=1 returned 830 rows / 533 ready
+    # including gate-passing miners at escrow 0.10-1.18 (2026-12-23).
+    with miner_cache_lock:
+        if _miner_cache["rows"] is not None and time.time() - _miner_cache["at"] < 60:
+            return _miner_cache["rows"]
+        rows = None
+        try:
+            r = subprocess.run(["curl", "-sS", "-m", "25", "--retry", "2",
+                                "-H", "user-agent: flop-supervisor/1.0",
+                                "https://flopmesh.com/api/miners?all=1"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                rows = json.loads(r.stdout).get("data", [])
+        except Exception:
+            pass
+        if rows is None:
+            req = urllib.request.Request("https://flopmesh.com/api/miners?all=1",
+                headers={"user-agent": "flop-supervisor/1.0"})
+            rows = json.load(urllib.request.urlopen(req, timeout=20)).get("data", [])
+        rows = _enrich_miner_caps(rows)
+        _miner_cache.update({"at": time.time(), "rows": rows})
+        return rows
 
 def spend_args(escrow=None, max_turns=None, min_turns=None):
     if escrow is None:
@@ -519,6 +578,7 @@ def spend_cmd(slot, miner=None, escrow=None):
 
 def worker(slot):
     attempt = 0
+    tier_offset = 0  # offer-failure escalation, see next_tier_offset
     while True:
         attempt += 1
         try:
@@ -570,9 +630,9 @@ def worker(slot):
                 log(f"w{slot} resume belum settle, retry 60s")
                 time.sleep(60); continue
             # Escrow adaptif: tier terendah yang punya miner lolos
-            # gate penuh. Retry berikutnya (termasuk setelah offer
-            # gagal di spend) mengevaluasi ulang pasar dari tier
-            # terendah, tidak terkunci tier tinggi.
+            # gate penuh. Offer gagal pre-open menaikkan tier satu
+            # tingkat per retry (pool murah tanpa signed offer tidak
+            # boleh menjebak worker), lalu wrap ke tier terendah.
             escrow = ESCROW_TIERS[0]
             chosen_miner = None
             try:
@@ -584,7 +644,7 @@ def worker(slot):
                 now_ms = time.time() * 1000
                 banned = {k.lower() for k, v in bans.items()
                           if isinstance(v, (int, float)) and v > now_ms}
-                tier, pool, skipped = select_escrow_tier(data, ESCROW_TIERS, banned)
+                tier, pool, skipped = select_escrow_tier(data, ESCROW_TIERS[tier_offset:], banned)
                 ready = [m for m in data if m.get("ready") and not m.get("gasPaused")]
                 lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
                 if tier is None:
@@ -661,6 +721,7 @@ def worker(slot):
                 save_state(st)
             metric(r)
             if settled:
+                tier_offset = 0
                 log(f"w{slot} settle channel={r.get('channelId')} turns={r['turnsOk']} Gn={r['totalGn']} voucherThis={r.get('voucherThisChannel')} total={r['voucherTotal']} bal {r['balanceBefore']}->{r['balanceAfter']}")
                 claim_now("settle")
                 time.sleep(30); continue
@@ -668,7 +729,9 @@ def worker(slot):
                 log(f"w{slot} pending-channel guard (reader lag/paralel penuh), transient retry 180s")
                 time.sleep(180); continue
             if r["allMinersFailed"] or r["noMiners"]:
-                log(f"w{slot} pre-open gagal (offer/miner), transient retry 120s")
+                tier_offset = next_tier_offset(tier_offset, ESCROW_TIERS)
+                log(f"w{slot} pre-open gagal (offer/miner) escrow={escrow}; "
+                    f"retry 120s dari tier {ESCROW_TIERS[tier_offset]}")
                 time.sleep(120); continue
             if journal_pending(slot):
                 log(f"w{slot} spend gagal journal pending: loop resume"); continue

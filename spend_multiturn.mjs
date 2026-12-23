@@ -18,13 +18,14 @@ import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig,
-  adaptiveTurnPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, shouldBanMinerForCloseFailure, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
+import { enrichMinerCaps } from './lib/miner_caps.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
 // loaded through the pinned-version adapter in lib/sdk.mjs.
@@ -39,7 +40,7 @@ const { forceSettlePayable, receiptMessage } = cc.transcript;
 const { createDirectSessionRuntime } = cc.directSessionChain;
 const { renderDirectChat } = cc.directChat;
 const { assertFeeMultiplierWithin } = cc.feeGuard;
-const { offerOpenCall } = cc.chain;
+const { offerOpenCall, forceOpenCall } = cc.chain;
 const { FlopChainSubmitter } = cc.flopSubmitter;
 
 // Endpoint config: env defaults, CLI flags override in parseArgs/main.
@@ -120,9 +121,16 @@ async function fetchJson(url, timeoutMs = 20_000) {
   }
 }
 
-async function discoverMiners(opts) {
+async function discoverMiners(opts, api = null) {
   const j = await fetchJson(FLOPMESH_MINERS);
-  return filterAndRankMiners(j.data || [], {
+  // Directory schema 2026-12-23 dropped cap_gflops; enrich gate
+  // candidates from on-chain calibration caps before filtering.
+  const rows = api
+    ? await enrichMinerCaps(j.data || [], api, {
+      maxEscrow: opts.escrow, minDuration: opts.minDuration,
+    }).catch((e) => { debugLog('miner-caps', e); return j.data || []; })
+    : (j.data || []);
+  return filterAndRankMiners(rows, {
     maxEscrow: opts.escrow, blacklist: BLACKLIST, banned: loadBannedMiners(),
     targetGn: opts.targetGn, maxDuration: opts.maxDuration,
     minDuration: opts.minDuration, closeMarginBlocks: opts.closeMarginBlocks,
@@ -169,7 +177,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     maxFlop,
     maxTokens: opts.maxTokens,
     maxDurationSeconds: effDuration,
-    via: 'offer',
+    via: 'auto', // signed offer if published; force-open fallback below
     indexerUrl: INDEXER_URL,
     maxFeeMultiplierRaw: maxFeeRaw,
   });
@@ -208,23 +216,40 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     } catch (e) { debugLog('spend-offers', e); }
     if (!used) { signed = cand; break; }
   }
-  if (!signed) {
+  // No signed offer: cheap directory miners (offerOnly=false) publish
+  // none; they are opened permissionlessly via forceOpen + miner
+  // forceAck. offerOnly miners keep requiring a signed offer.
+  const forcePlan = signed ? null : forceOpenPlan(target, opts);
+  if (!signed && !forcePlan) {
     throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.minTurns} min turns`);
   }
+  const forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
+  if (forcePlan) {
+    console.log(`No signed offer; force-open fallback (maxTurns=${forcePlan.maxTurns}, duration=${effDuration}, escrow=${opts.escrow})`);
+  }
 
-  const accepted = {
-    agent: rt.agentAddress,
-    offer: signed.offer,
+  const openCall = signed ? (() => {
+    const accepted = {
+      agent: rt.agentAddress,
+      offer: signed.offer,
+      measuredRoot: identity.measuredRoot,
+      decodePolicyHash: identity.decodePolicyHash,
+      agentKey: key.publicKey,
+      escrow: maxFlop,
+    };
+    return offerOpenCall({
+      ...accepted,
+      minerSignature: signed.minerSignature,
+      agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key),
+    });
+  })() : forceOpenCall({
+    miner: target.miner, modelHash: identity.modelHash,
     measuredRoot: identity.measuredRoot,
     decodePolicyHash: identity.decodePolicyHash,
-    agentKey: key.publicKey,
-    escrow: maxFlop,
-  };
-  const openParams = {
-    ...accepted,
-    minerSignature: signed.minerSignature,
-    agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key),
-  };
+    precision: identity.precision, agentKey: key.publicKey,
+    escrow: maxFlop, maxTurns: forcePlan.maxTurns,
+    maxDuration: rt.maxDuration, reattestEvery: 1, nonce: forceNonce,
+  });
 
   // Check miner calibration on-chain first (free, 0 gas) — skip cap=0 / calibrationBlocked miners
   if (!await rt.minerCalibrated()) {
@@ -247,37 +272,45 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   let openedTx;
   try {
     const submitter = new FlopChainSubmitter(api, pair, true);
-    const [method, args] = offerOpenCall(openParams);
+    const [method, args] = openCall;
     const prepared = await submitter.prepare('computeChannel', method, args);
     // Write-ahead journal BEFORE broadcast: seed + tx identity + era.
     atomicWriteJson(JOURNAL_PATH, {
       state: 'prepared', address: rt.agentAddress, miner: target.miner,
       model: target.model, endpoint: target.endpoint,
-      escrow: String(opts.escrow), offerNonce: String(signed.offer.nonce),
-      offerMaxTurns: signed.offer.maxTurns, minTurns: opts.minTurns, maxTurns: opts.turns,
+      escrow: String(opts.escrow),
+      offerNonce: String(signed ? signed.offer.nonce : forceNonce),
+      offerMaxTurns: signed ? signed.offer.maxTurns : forcePlan.maxTurns,
+      openVia: signed ? 'offer' : 'force',
+      minTurns: opts.minTurns, maxTurns: opts.turns,
       seed: u8aToHex(seed), agentKey: u8aToHex(key.publicKey),
       txHash: prepared.txHash, accountNonce: String(prepared.accountNonce),
       eraBirth: String(prepared.eraBirth), eraPeriod: String(prepared.eraPeriod),
       channelId: null, at: new Date().toISOString(),
     });
     const result = await prepared.send();
-    const ev = (result.events || []).find((e) => e.section === 'computeChannel' && e.method === 'ChannelOpened');
-    if (!ev) throw new Error(`ChannelOpened event missing for tx ${prepared.txHash}`);
+    const ev = (result.events || []).find((e) => e.section === 'computeChannel' &&
+      (e.method === 'ChannelOpened' || e.method === 'ForceOpenRequested'));
+    if (!ev) throw new Error(`ChannelOpened/ForceOpenRequested event missing for tx ${prepared.txHash}`);
     const cid = ev.data.channelId;
     openedTx = { channelId: typeof cid === 'string' ? hexToU8a(cid) : cid, txHash: result.txHash };
     const j = readJsonSafe(JOURNAL_PATH) || {};
-    atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed', channelId: u8aToHex(openedTx.channelId) });
+    atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed', channelId: u8aToHex(openedTx.channelId),
+      ...(ev.data.ackDeadline !== undefined ? { ackDeadline: String(ev.data.ackDeadline) } : {}) });
   } catch (openErr) {
+    console.log(`   Open error: ${String(openErr?.message || openErr).slice(0, 300)}`);
     // Never abandon an unconfirmed open: poll tx inclusion over HTTPS,
     // reader, and chain storage until the outcome is proven. Only a
     // proven not-opened outcome may try another miner.
     const journal = readJsonSafe(JOURNAL_PATH);
     const txHash = journal?.txHash || extractTxHash(openErr?.message || openErr);
-    if (isTerminalJournal(journal)) {
-      // Prepare died before writing this attempt's journal; the file still
-      // holds a previous terminal channel. Reconciling it would resurrect
-      // that channel (2026-12-22 w1 retired-cap0 clobbered to confirmed).
-      // This attempt opened nothing: plain pre-open failure, retry miner.
+    if (!journal || isTerminalJournal(journal)) {
+      // Prepare died before writing this attempt's journal (absent file,
+      // or a previous terminal channel still on disk). Broadcast only
+      // happens after the journal write, so this attempt provably
+      // opened nothing: plain pre-open failure, retry miner. The old
+      // path reconciled for ~2min under the open lock (2026-12-23 w4
+      // force-open prepare failure, no journal file at all).
       throw openErr;
     }
     if (journal?.txHash) {
@@ -289,7 +322,8 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
         throw openErr;
       }
       if (jd.outcome === 'resume') {
-        atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'confirmed', channelId: jd.channelId });
+        atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'confirmed', channelId: jd.channelId,
+          ...(ev.ackDeadline ? { ackDeadline: String(ev.ackDeadline) } : {}) });
         return continueChannel(api, pair, target, opts, rt, identity, key, hexToU8a(jd.channelId), makeRt, liveApi, wireVersion, rendered);
       }
       const err = new Error(`open outcome UNKNOWN (tx ${txHash}); journal preserved at ${JOURNAL_PATH} — stopping total, no second value-moving tx`);
@@ -333,13 +367,24 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   let opened;
   let openedBlock;
   let remainingBlocks;
-  for (let w = 0; w < 40; w++) {
+  // Force-opened channels sit in PendingAck until the miner forceAcks
+  // (ackWindow 600 blocks); offer-opened channels are Open at once.
+  const ackDeadline = BigInt((readJsonSafe(JOURNAL_PATH) || {}).ackDeadline || 0);
+  for (let w = 0; w < 900; w++) {
     const { block, channel } = await stage('channel-snapshot', () => rt.snapshot(channelId));
     if (channel && channel.state === 'Open') {
       opened = channel;
       openedBlock = block;
       remainingBlocks = opened.openedAt + opened.maxDuration - block;
       break;
+    }
+    if (channel && channel.state === 'PendingAck') {
+      if (ackDeadline > 0n && block > ackDeadline) {
+        throw new Error(`miner ack timed out (PendingAck past ackDeadline ${ackDeadline}, block ${block}); escrow locked until expireForceOpen`);
+      }
+      if (w % 30 === 0) console.log(`[force-ack] PendingAck block=${block} ackDeadline=${ackDeadline || 'unknown'}; waiting miner ack...`);
+    } else if (channel && channel.state !== 'Open') {
+      throw new Error(`channel state ${channel.state} before Open`);
     }
     await rt.pause();
   }
@@ -881,7 +926,7 @@ async function main() {
       const target = { miner: resume.miner, model: resume.model, endpoint: resume.endpoint };
       result = await runMultiTurnChannel(api, pair, target, opts, resume);
     }
-    const miners = result ? [] : await discoverMiners(opts);
+    const miners = result ? [] : await discoverMiners(opts, api);
     if (!result && !miners.length) throw new Error(`No ready miners pass escrow/cap gate (targetGn=${opts.targetGn}, maxDuration=${opts.maxDuration}, closeMarginBlocks=${opts.closeMarginBlocks})`);
 
     const durTier = (m) => Number(m.maxDurationSeconds || 0) >= 2400 ? 2
