@@ -144,6 +144,28 @@ def parse_turns_env(env):
     return max_turns, min_turns
 
 TURNS, MIN_TURNS = parse_turns_env(os.environ)
+def parse_open_transport_env(env):
+    """Open era/tip for congested pools. Era 64/tip 0 died unincluded
+    repeatedly at ~5k pending extrinsics (2026-12-24); era 256 + tip
+    0.25 FLOP got a force-open included (block 232 of the era) and
+    mint-verified. Tip is paid only on inclusion. Invalid values
+    refuse to start rather than silently signing a bad era/tip."""
+    raw_era = str(env.get("FLOP_OPEN_ERA_PERIOD", "256")).strip()
+    try:
+        era = int(raw_era)
+    except ValueError:
+        raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
+    if era < 4 or era > 1024 or (era & (era - 1)) != 0:
+        raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
+    raw_tip = str(env.get("FLOP_OPEN_TIP_FLOP", "0.25")).strip()
+    try:
+        tip = float(raw_tip)
+    except ValueError:
+        raise SystemExit(f"FLOP_OPEN_TIP_FLOP harus angka 0..2, dapat: {raw_tip!r}")
+    if not 0 <= tip <= 2:
+        raise SystemExit(f"FLOP_OPEN_TIP_FLOP harus angka 0..2, dapat: {raw_tip!r}")
+    return era, ("%g" % tip)
+OPEN_ERA_PERIOD, OPEN_TIP_FLOP = parse_open_transport_env(os.environ)
 GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
 # Miner gate quality target: at least 16 turns of allowance potential.
 # Gating only on MIN_TURNS (8) traps the farm in the cheapest tier even
@@ -158,7 +180,9 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--prompt-tokens", "31000", "--repeat-prompt",
               "--max-duration", "3600", "--min-duration", "1200",
               "--max-parallel", str(MAX_PARALLEL),
-              "--target-gn", str(GN_TARGET), "--close-margin-blocks", "650"]
+              "--target-gn", str(GN_TARGET), "--close-margin-blocks", "650",
+              "--open-era-period", str(OPEN_ERA_PERIOD),
+              "--open-tip-flop", OPEN_TIP_FLOP]
 CLOSE_MARGIN_BLOCKS = 650  # allowance must land before this window
 MIN_CHANNEL_DURATION = 1800  # 32-turn recipe: 1200 windows are too short and were dominated by broken-session operators (2026-12-23)
 # Pre-sign SERVING gate (user rule 2026-12-23): "Check the miner
@@ -939,7 +963,9 @@ def spend_args(escrow=None, max_turns=None, min_turns=None):
             "--max-duration", "3600", "--min-duration", "1200",
               "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(QUALITY_TARGET_TURNS * GN_PER_TURN),
-            "--close-margin-blocks", "650"]
+            "--close-margin-blocks", "650",
+            "--open-era-period", str(OPEN_ERA_PERIOD),
+            "--open-tip-flop", OPEN_TIP_FLOP]
 def journal_escrow(slot):
     """Escrow channel berjalan/resume dari jurnalnya sendiri; tier
     adaptif hanya untuk channel BARU, tidak mengubah yang berjalan."""

@@ -354,6 +354,23 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertFalse(self.sup.claim_state_pending(path))
         self.assertFalse(self.sup.claim_state_pending(path + ".missing"))
 
+    def test_spend_args_carry_open_era_tip_defaults(self):
+        # Era 64/tip 0 died unincluded in a 5k+ pending pool;
+        # supervisor must pass era256+tip0.25 by default so staging
+        # users get the proven transport without manual flags.
+        for args in (self.sup.SPEND_ARGS, self.sup.spend_args(1.18)):
+            self.assertEqual(args[args.index("--open-era-period") + 1], "256")
+            self.assertEqual(args[args.index("--open-tip-flop") + 1], "0.25")
+        self.assertEqual(self.sup.parse_open_transport_env({}), (256, "0.25"))
+        self.assertEqual(
+            self.sup.parse_open_transport_env(
+                {"FLOP_OPEN_ERA_PERIOD": "64", "FLOP_OPEN_TIP_FLOP": "0"}),
+            (64, "0"))
+        with self.assertRaises(SystemExit):
+            self.sup.parse_open_transport_env({"FLOP_OPEN_ERA_PERIOD": "100"})
+        with self.assertRaises(SystemExit):
+            self.sup.parse_open_transport_env({"FLOP_OPEN_TIP_FLOP": "3"})
+
     def test_spend_args_carry_adaptive_turns_min_gate(self):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
         self.assertEqual(args[args.index("--turns") + 1], "16")
