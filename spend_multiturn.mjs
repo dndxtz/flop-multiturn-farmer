@@ -27,6 +27,7 @@ import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
+import { wrapAckTransport } from './lib/ack-retry.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
 // loaded through the pinned-version adapter in lib/sdk.mjs.
@@ -603,7 +604,12 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     throw new Error('Miner /session/info not ready after channel open');
   }
 
-  const transport = rt.transport(channelId, key, remainingBlocks);
+  // Ack/checkpoint 502 retry: boarders12+7 truncated at turn 8 on a
+  // single transient /session/ack 502. Same deterministic ack,
+  // fresh signed headers per attempt (see lib/ack-retry.mjs).
+  const transport = wrapAckTransport(rt.transport(channelId, key, remainingBlocks), {
+    log: (m) => console.log(m),
+  });
   session = ChannelSession.fromOpenChannel({
     chain: rt.chain,
     transport,
