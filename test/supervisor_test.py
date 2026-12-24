@@ -220,8 +220,27 @@ class SupervisorStateTest(unittest.TestCase):
         src = inspect.getsource(self.sup.worker)
         self.assertIn("lag = finality_lag_blocks()", src)
         self.assertIn("lag > 7", src)
-        # Unreadable RPC must fail open to the SDK guard, not block.
+        # RPC requests carry the same user-agent as fetch_miners /
+        # settled_spend_total (minor consistency audit, 2026-12-24).
         orig = self.sup.urllib.request.urlopen
+        seen_headers = []
+        results = iter(["0xabc", {"number": "0x64"}, {"number": "0x69"}])
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self):
+                import json as _json
+                return _json.dumps({"result": next(results)}).encode()
+        def fake_urlopen(req, timeout=None):
+            seen_headers.append(req.get_header("User-agent"))
+            return FakeResp()
+        self.sup.urllib.request.urlopen = fake_urlopen
+        try:
+            self.assertEqual(self.sup.finality_lag_blocks(), 5)
+            self.assertEqual(seen_headers, ["flop-supervisor/1.0"] * 3)
+        finally:
+            self.sup.urllib.request.urlopen = orig
+        # Unreadable RPC must fail open to the SDK guard, not block.
         def boom(*a, **k):
             raise OSError("rpc down")
         self.sup.urllib.request.urlopen = boom

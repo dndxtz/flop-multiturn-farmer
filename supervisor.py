@@ -887,7 +887,8 @@ def finality_lag_blocks():
             "https://testnet.flop.network",
             data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                              "params": params or []}).encode(),
-            headers={"content-type": "application/json"})
+            headers={"content-type": "application/json",
+                     "user-agent": "flop-supervisor/1.0"})
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.load(r)["result"]
     try:
