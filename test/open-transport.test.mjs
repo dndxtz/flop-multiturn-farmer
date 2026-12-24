@@ -248,3 +248,45 @@ test('prepareMortalOpen era256 + tip signs tip and rejects non-power era', async
     /not a power of two/,
   );
 });
+
+
+test('open transport: hanging evidence poll times out, loop reaches opened', async () => {
+  const clock = fakeClock();
+  let polls = 0;
+  const evidence = () => {
+    polls++;
+    if (polls === 1) return new Promise(() => {}); // RPC hang, no error
+    return Promise.resolve({ finalizedBlock: 1020, accountNonceNow: 71,
+      channelId: '0x' + 'cd'.repeat(32), txStatus: 'in_block' });
+  };
+  const logs = [];
+  const out = await broadcastSignedOpen({
+    prepared,
+    submitters: [{ name: 'https', submit: async () => prepared.txHash }],
+    evidence, ...clock, pollMs: 6_000, rebroadcastMs: 12_000,
+    evidenceTimeoutMs: 20, maxMs: 360_000, log: (m) => logs.push(m),
+  });
+  assert.equal(out.outcome, 'opened');
+  assert.ok(polls >= 2);
+  assert.ok(logs.some((m) => /evidence poll failed: evidence timeout 20ms/.test(m)));
+});
+
+test('open transport: hanging evidence forever still returns unknown at deadline', async () => {
+  const clock = fakeClock();
+  const out = await broadcastSignedOpen({
+    prepared,
+    submitters: [{ name: 'https', submit: async () => prepared.txHash }],
+    evidence: () => new Promise(() => {}),
+    ...clock, pollMs: 6_000, rebroadcastMs: 12_000,
+    evidenceTimeoutMs: 10, maxMs: 30_000,
+  });
+  assert.equal(out.outcome, 'unknown');
+});
+
+test('makeOpenEvidence: hung RPC leg rejects with timeout, not forever', async () => {
+  const api = { rpc: { chain: {
+    getFinalizedHead: () => new Promise(() => {}),
+  } }, query: { system: {} } };
+  const evidence = makeOpenEvidence({ api, address: '5Agent', prepared, rpcTimeoutMs: 20 });
+  await assert.rejects(evidence(), /evidence getFinalizedHead timeout 20ms/);
+});

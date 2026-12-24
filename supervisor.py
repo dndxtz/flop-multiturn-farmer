@@ -1140,8 +1140,25 @@ def worker(slot):
                     # berikutnya, tanpa batas waktu: melepas lock saat open
                     # outcome belum terbukti melanggar invariant nonce
                     # (observed 2026-12-22, open unknown >240s).
+                    lock_wait_start = time.time(); lock_wait_logged = 0
                     while True:
                         if not t.is_alive(): break
+                        # Heartbeat while holding open_lock: a hung
+                        # spend pre-confirm (evidence RPC hang,
+                        # 2026-12-24) starves every other worker
+                        # silently. Log state every 5 min; lock is
+                        # still held (nonce invariant), but the
+                        # stall is visible instead of silent.
+                        waited = time.time() - lock_wait_start
+                        if waited >= 300 and waited - lock_wait_logged >= 300:
+                            lock_wait_logged = waited
+                            try:
+                                with open(journal_path(slot)) as jf: jj = json.load(jf)
+                                jstate = jj.get("state")
+                            except Exception:
+                                jstate = "unreadable"
+                            log(f"w{slot} open_lock held {int(waited)}s journalState={jstate}; "
+                                f"open outcome unproven, other workers queued")
                         try:
                             with open(journal_path(slot)) as jf: j = json.load(jf)
                             if j.get("state") == "confirmed" and j.get("channelId"):
