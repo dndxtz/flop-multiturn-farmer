@@ -28,6 +28,7 @@ import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
+import { closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
 import { normalizeTurnRecords, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
@@ -1093,34 +1094,55 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // rescanned hundreds of blocks into RPC header errors).
   scanFrom = closeScanFromBlock({ allowanceBlock: scanFrom, freshBlock: preCloseSnap?.block });
   console.log(`   [close] scanFrom=${scanFrom} expiry=${expiryBlock}${preCloseSnap?.block !== undefined ? ` remainingBlocks=${expiryBlock - BigInt(preCloseSnap.block)}` : ''}`);
-  try {
-    await closeRt.info(channelId, key, opened.enclaveKey);
-  } catch (reInfoErr) {
-    console.log(`   Pre-close info refresh failed (${String(reInfoErr.message).slice(0, 80)}), continuing to close...`);
-  }
+  // Pre-delivery readiness + single-flight close (avocet audit
+  // 2026-12-24): never burn a bounded delivery on a miner that is
+  // not advertising the session challenge while lifetime is
+  // plentiful (backoff 60s, max 5, then submit anyway; near expiry
+  // submit immediately). Queue saturation alone does not block
+  // close. And never race SDK close() against a timeout that lets
+  // the retry loop resubmit while the underlying close still runs:
+  // createCloseDelivery starts one delivery, polls chain state
+  // while it is in flight, and only a proven rejection frees the
+  // next bounded resubmit.
+  const waitCloseReadiness = async () => {
+    for (let backoffAttempt = 0; ; backoffAttempt++) {
+      let infoOk = true;
+      try {
+        await closeRt.info(channelId, key, opened.enclaveKey);
+      } catch (reInfoErr) {
+        infoOk = false;
+        console.log(`   Pre-close info refresh failed (${String(reInfoErr.message).slice(0, 80)})`);
+      }
+      const challenge = await sessionChallengeCheck(target.endpoint);
+      const snap = await freshCloseSnapshot();
+      if (snap?.channel && snap.channel.state !== 'Open') return { closed: true, snap };
+      const remainingBlocks = snap?.block !== undefined
+        ? expiryBlock - BigInt(snap.block) : null;
+      if (snap?.block !== undefined) {
+        scanFrom = closeScanFromBlock({ allowanceBlock: scanFrom, freshBlock: snap.block });
+      }
+      const decision = closeReadinessDecision({
+        challengeOk: infoOk && challenge.challenge,
+        remainingBlocks, backoffAttempt,
+      });
+      console.log(`   [close] readiness infoOk=${infoOk} challenge=${challenge.challenge} status=${challenge.status} remainingBlocks=${remainingBlocks} -> ${decision.action} (${decision.reason})`);
+      if (decision.action === 'submit') return { closed: false, snap };
+      await sleep(decision.delayMs);
+    }
+  };
 
   console.log('Closing & settling channel (cooperative close)...');
   let settlement;
-  const submitClose = async (claim, fromBlock) => {
-      let timer;
-      try {
-        const res = await Promise.race([
-          closeRt.close(claim, key, fromBlock),
-          new Promise((_, rej) => {
-            timer = setTimeout(() => rej(new Error('cooperative close timeout 600s')), 600_000);
-            timer.unref?.();
-          }),
-        ]);
-        if (!res) throw new Error('miner has no cooperative submitter');
-        return res;
-      } catch (closeErr) {
-        const decision = closeFailureDecision(closeErr);
-        console.log(`   Close error detail [${decision.category}]: ${decision.text.slice(0, 300)}`);
-        throw closeErr;
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-  };
+  const submitClose = createCloseDelivery({
+    closeFn: () => checkpointClaim
+      ? closeRt.close(checkpointClaim, key, scanFrom)
+      : session.closeCooperative((claim) => closeRt.close(claim, key, scanFrom)),
+    pollClosed: async () => {
+      const snap = await freshCloseSnapshot();
+      return !!(snap?.channel && snap.channel.state !== 'Open');
+    },
+    log: (msg) => console.log(`   ${msg}`),
+  });
   // Close delivery/reconciliation policy (batch slot2, 2026-12-24):
   // SDK 0.19 bounds close() by remainingBlocks x 1s expectedBlockTime
   // + 60s, so RECONCILIATION_UNKNOWN can arrive well before real
@@ -1133,9 +1155,13 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // then journal close-unknown for manual fee-checked recover.
   for (let closeAttempt = 1; ; closeAttempt++) {
     try {
-      settlement = checkpointClaim
-        ? await submitClose(checkpointClaim, scanFrom)
-        : await session.closeCooperative((claim) => submitClose(claim, scanFrom));
+      const readiness = await waitCloseReadiness();
+      if (readiness.closed) {
+        console.log(`   Channel is already ${readiness.snap.channel.state} on-chain!`);
+        settlement = { txHash: '(settled-by-miner)' };
+        break;
+      }
+      settlement = await submitClose();
       break;
     } catch (coopErr) {
       const decision = closeFailureDecision(coopErr);
