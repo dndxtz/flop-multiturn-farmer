@@ -290,3 +290,43 @@ test('makeOpenEvidence: hung RPC leg rejects with timeout, not forever', async (
   const evidence = makeOpenEvidence({ api, address: '5Agent', prepared, rpcTimeoutMs: 20 });
   await assert.rejects(evidence(), /evidence getFinalizedHead timeout 20ms/);
 });
+
+
+test('makeOpenEvidence: unfinalized height is rescanned after reorg, events failure not cached', async () => {
+  const channelId = '0x' + 'cd'.repeat(32);
+  let finalized = 101; let best = 102; let txIn102 = false; let eventsFail = false;
+  const api = {
+    rpc: { chain: {
+      getFinalizedHead: async () => '0xfin',
+      getHeader: async (hash) => ({ number: { toNumber: () => (hash ? finalized : best) } }),
+      getBlockHash: async (n) => `0xhash${n}`,
+      getBlock: async (hash) => ({ block: { extrinsics:
+        (hash === '0xhash102' && txIn102)
+          ? [{ hash: { toHex: () => prepared.txHash } }]
+          : [{ hash: { toHex: () => '0x' + '00'.repeat(32) } }] } }),
+    } },
+    query: { system: {
+      account: async () => ({ nonce: { toNumber: () => 71 } }),
+      events: { at: async () => {
+        if (eventsFail) throw new Error('events timeout');
+        return [{ phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } },
+          event: { section: 'computeChannel', method: 'ForceOpenRequested',
+            data: Object.assign([{ toHex: () => channelId }, { toString: () => '1600' }],
+              { names: ['channelId', 'ackDeadline'] }) } }];
+      } },
+    } },
+  };
+  const evidence = makeOpenEvidence({ api, address: '5Agent',
+    prepared: { ...prepared, eraBirth: 100n } });
+  // Poll 1: height 102 unfinalized, tx not there yet (pre-reorg).
+  let out = await evidence();
+  assert.equal(out.channelId, null);
+  // Reorg: 102 now contains the tx, still unfinalized, events RPC fails.
+  txIn102 = true; eventsFail = true;
+  await assert.rejects(evidence(), /events timeout/);
+  // Poll 3: events recover; height 102 must be rescanned, not cached.
+  eventsFail = false;
+  out = await evidence();
+  assert.equal(out.channelId, channelId);
+  assert.equal(out.txStatus, 'in_block');
+});

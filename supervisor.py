@@ -150,14 +150,14 @@ def parse_open_transport_env(env):
     0.25 FLOP got a force-open included (block 232 of the era) and
     mint-verified. Tip is paid only on inclusion. Invalid values
     refuse to start rather than silently signing a bad era/tip."""
-    raw_era = str(env.get("FLOP_OPEN_ERA_PERIOD", "256")).strip()
+    raw_era = str(env.get("FLOP_OPEN_ERA_PERIOD") or "256").strip() or "256"
     try:
         era = int(raw_era)
     except ValueError:
         raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
     if era < 4 or era > 1024 or (era & (era - 1)) != 0:
         raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
-    raw_tip = str(env.get("FLOP_OPEN_TIP_FLOP", "0.25")).strip()
+    raw_tip = str(env.get("FLOP_OPEN_TIP_FLOP") or "0.25").strip() or "0.25"
     try:
         tip = float(raw_tip)
     except ValueError:

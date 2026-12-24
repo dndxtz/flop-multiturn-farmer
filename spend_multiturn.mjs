@@ -457,7 +457,6 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed', channelId: result.channelId,
       ...(result.ackDeadline ? { ackDeadline: String(result.ackDeadline) } : {}) });
   } catch (openErr) {
-    if (openHttpsApi) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
     console.log(`   Open error: ${String(openErr?.message || openErr).slice(0, 300)}`);
     // Never abandon an unconfirmed open: poll tx inclusion over HTTPS,
     // reader, and chain storage until the outcome is proven. Only a
@@ -513,8 +512,12 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     err.unreconciledOpen = true;
     err.pendingOpen = pending;
     throw err;
+  } finally {
+    // Success, dead, unknown, and reconcile-return paths all
+    // release the HTTPS open API; channel work continues on the
+    // main api/runtime, never on openHttpsApi.
+    if (openHttpsApi) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
   }
-  if (openHttpsApi) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
   const channelId = openedTx.channelId;
   console.log(`Channel opened : ${u8aToHex(channelId)}`);
   return continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi, wireVersion, rendered);

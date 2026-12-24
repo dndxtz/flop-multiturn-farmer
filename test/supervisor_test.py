@@ -362,6 +362,8 @@ class SupervisorStateTest(unittest.TestCase):
             self.assertEqual(args[args.index("--open-era-period") + 1], "256")
             self.assertEqual(args[args.index("--open-tip-flop") + 1], "0.25")
         self.assertEqual(self.sup.parse_open_transport_env({}), (256, "0.25"))
+        self.assertEqual(self.sup.parse_open_transport_env(
+            {"FLOP_OPEN_ERA_PERIOD": "", "FLOP_OPEN_TIP_FLOP": "  "}), (256, "0.25"))
         self.assertEqual(
             self.sup.parse_open_transport_env(
                 {"FLOP_OPEN_ERA_PERIOD": "64", "FLOP_OPEN_TIP_FLOP": "0"}),
