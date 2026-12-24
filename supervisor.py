@@ -662,8 +662,19 @@ def _miner_history_factor(m, outcomes=None, now_ms=None):
     history neutral 1 (tier already separates proven/unknown)."""
     outcomes = outcomes if outcomes is not None else {}
     own = (outcomes.get("miners") or {}).get(str(m.get("miner") or "")) or {}
+    op = (outcomes.get("operators") or {}).get(str(m.get("operator") or "")) or {}
+    now_ms = now_ms if now_ms is not None else time.time() * 1000
+    # Operator ack-fail penalty mirror of minerHistoryFactor:
+    # ambitiouslabs m17+m13 ack timeouts 2026-12-24 while the
+    # supervisor kept picking that operator on cap/efficiency.
+    op_fails = int(op.get("sessionFails") or 0)
+    op_penalty = 1.0
+    if op_fails > 0 and float(op.get("lastFailAt") or 0) > 0 \
+            and now_ms - float(op["lastFailAt"]) < 6 * 3600_000 \
+            and not float(op.get("lastCoopAt") or 0) > float(op["lastFailAt"]):
+        op_penalty = 0.25 if op_fails >= 2 else 0.5
     if not own.get("coopSettles"):
-        return 1.0
+        return op_penalty
     if float(own.get("lastCoopGn") or 0) > 0:
         gn_ref = float(own["lastCoopGn"])
     elif float(own.get("coopGn") or 0) > 0:
@@ -671,11 +682,10 @@ def _miner_history_factor(m, outcomes=None, now_ms=None):
     else:
         gn_ref = 0.0
     factor = 0.35 + 0.65 * min(1.0, gn_ref / 18_320_704) if gn_ref > 0 else 0.65
-    now_ms = now_ms if now_ms is not None else time.time() * 1000
     if own.get("ackTruncates") and float(own.get("lastAckTruncateAt") or 0) > 0 \
             and now_ms - float(own["lastAckTruncateAt"]) < 24 * 3600_000:
         factor *= 0.7
-    return max(0.25, min(1.0, factor))
+    return max(0.1, min(1.0, factor * op_penalty))
 
 def _job_efficiency(m, tier, outcomes=None):
     """Expected voucher per (escrow+open fee) per allowance-hour
@@ -819,13 +829,27 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     if (own.get("closeFails") and recent(own.get("lastFailAt"), 24)) or \
        (op.get("closeFails") and recent(op.get("lastFailAt"), 24)):
         return -1
-    # Session failure is miner-level; close failure above is
-    # operator-level (signing infra). Mirror of lib/common.mjs.
+    # Session failure starts miner-level, but ack reliability is
+    # operator infra at scale (ambitiouslabs m17+m13 PendingAck
+    # to deadline within ~1.5h, 2026-12-24, supervisor kept
+    # picking that family). >=2 operator session fails inside 6h
+    # with no coop settle after the last fail = operator cooldown
+    # tier 0, except a miner that coop-settled after that fail.
+    # One recent operator fail demotes operator-proven 3 -> 2.
+    # Mirror of lib/common.mjs minerFinishTier.
     session_failed = own.get("sessionFails") and recent(own.get("lastFailAt"), 6)
+    op_fails = int(op.get("sessionFails") or 0)
+    op_fail_recent = op_fails > 0 and recent(op.get("lastFailAt"), 6)
+    op_coop_after_fail = float(op.get("lastCoopAt") or 0) > float(op.get("lastFailAt") or 0)
+    own_coop_after_op_fail = bool(own.get("coopSettles")) and \
+        float(own.get("lastCoopAt") or 0) > float(op.get("lastFailAt") or 0)
+    if op_fail_recent and op_fails >= 2 and not op_coop_after_fail \
+            and not own_coop_after_op_fail:
+        return 0
     if own.get("coopSettles") and not session_failed:
         return 4
     if op.get("coopSettles") and not session_failed:
-        return 3
+        return 2 if op_fail_recent and not op_coop_after_fail else 3
     v = m.get("vouchers") or {}
     try:
         if float(v.get("credited") or 0) > 0 and int(v.get("buyers") or 0) >= 100:
@@ -868,6 +892,10 @@ def select_escrow_tier(miners, tiers, banned=()):
     empty = []
     for tier in tiers:
         pool = [m for m in miners if miner_passes_gate(m, tier, banned)]
+        # Recent session/close failure and operator ack cooldown
+        # (tier <= 0) never enter the pool, even if they are the
+        # only gate-passers: idle beats a proven non-acker.
+        pool = [m for m in pool if miner_finish_tier(m, outcomes) >= 1]
         if not ALLOW_UNKNOWN_HIGH_ESCROW and tier > UNKNOWN_MINER_MAX_ESCROW:
             # Unknown ack is a probe, not a 1.18 bet (2026-12-24:
             # ft1 flpfyi + mowan233 both PendingAck to deadline at

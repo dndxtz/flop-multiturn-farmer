@@ -911,3 +911,55 @@ test('safe defaults: spend args carry close margin 900 / safe-blocks 1500 / era2
   assert.equal(opts.openEraPeriod, 256);
   assert.equal(opts.openTipFlop, 0.25);
 });
+
+test('operator ack-fail penalty: cooldown, demotion, history factor', () => {
+  const now = 1_800_000_000_000;
+  const row = (over) => miner({ calibrationActive: true, ...over });
+  // ambitiouslabs pattern 2026-12-24: operator coop-settled long
+  // ago, then two miners PendingAck to deadline within ~1.5h.
+  const cooled = {
+    miners: {},
+    operators: { 'amb-like': { coopSettles: 3, sessionFails: 2,
+      lastCoopAt: now - 20 * 3600_000, lastFailAt: now - 1800_000 } },
+  };
+  assert.equal(minerFinishTier(
+    row({ miner: '5AmbNew', operator: 'amb-like' }), cooled, now), 0);
+  assert.equal(minerHistoryFactor(
+    row({ miner: '5AmbNew', operator: 'amb-like' }), cooled, now), 0.25);
+  // Cooldown expires after 6h without a new fail.
+  assert.equal(minerFinishTier(
+    row({ miner: '5AmbNew', operator: 'amb-like' }),
+    cooled, now + 7 * 3600_000), 3);
+  // A miner that itself coop-settled after the operator last
+  // fail keeps tier 4: proof beats operator taint.
+  const redeemed = {
+    miners: { '5AmbGood': { coopSettles: 1, lastCoopGn: 18_320_704,
+      lastCoopAt: now - 600_000 } },
+    operators: cooled.operators,
+  };
+  assert.equal(minerFinishTier(
+    row({ miner: '5AmbGood', operator: 'amb-like' }), redeemed, now), 4);
+  // One recent operator fail demotes operator-proven 3 -> 2 and
+  // halves history factor; coop after the fail clears both.
+  const oneFail = {
+    miners: {},
+    operators: { 'op-one': { coopSettles: 2, sessionFails: 1,
+      lastCoopAt: now - 20 * 3600_000, lastFailAt: now - 1800_000 } },
+  };
+  assert.equal(minerFinishTier(
+    row({ miner: '5OneNew', operator: 'op-one' }), oneFail, now), 2);
+  assert.equal(minerHistoryFactor(
+    row({ miner: '5OneNew', operator: 'op-one' }), oneFail, now), 0.5);
+  oneFail.operators['op-one'].lastCoopAt = now - 600_000;
+  assert.equal(minerFinishTier(
+    row({ miner: '5OneNew', operator: 'op-one' }), oneFail, now), 3);
+  assert.equal(minerHistoryFactor(
+    row({ miner: '5OneNew', operator: 'op-one' }), oneFail, now), 1);
+  // Cooldown miners never enter the ranked pool.
+  const ranked = filterAndRankMiners([
+    row({ miner: '5AmbNew', operator: 'amb-like',
+      endpoint: 'https://amb.example.com' }),
+    row({ miner: '5UnknownOk', endpoint: 'https://ok.example.com' }),
+  ], { maxEscrow: 0.8, requireCalibration: true, outcomes: cooled });
+  assert.deepEqual(ranked.map((m) => m.miner), ['5UnknownOk']);
+});

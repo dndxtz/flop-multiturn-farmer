@@ -630,6 +630,47 @@ class SupervisorStateTest(unittest.TestCase):
         tiny.update({"model": "qwen/qwen3-4b", "maxTurns": 8})
         self.assertFalse(self.sup.miner_passes_gate(tiny, 1.18))
 
+    def test_operator_ack_fail_cooldown_and_demotion(self):
+        # ambitiouslabs 2026-12-24: coop long ago, two miners
+        # PendingAck to deadline within ~1.5h, supervisor kept
+        # picking the family. >=2 operator session fails/6h with
+        # no coop after = tier 0 cooldown, excluded from pool.
+        import json as _json, time as _time
+        now = int(_time.time() * 1000)
+        with open(os.path.join(self.tmp, "miner-outcomes.json"), "w") as f:
+            _json.dump({"miners": {}, "operators": {
+                "amb-like": {"coopSettles": 3, "sessionFails": 2,
+                             "lastCoopAt": now - 20 * 3600_000,
+                             "lastFailAt": now - 1800_000},
+                "op-one": {"coopSettles": 2, "sessionFails": 1,
+                           "lastCoopAt": now - 20 * 3600_000,
+                           "lastFailAt": now - 1800_000}}}, f)
+        amb = self._miner("mAmb", 0.10, cap=648699, max_dur=3600)
+        amb.update({"operator": "amb-like"})
+        self.assertEqual(self.sup.miner_finish_tier(amb), 0)
+        self.assertEqual(
+            self.sup._miner_history_factor(amb, self.sup.load_miner_outcomes()),
+            0.25)
+        tier, pool, _ = self.sup.select_escrow_tier([amb], (0.8, 0.96, 1.18))
+        self.assertIsNone(tier)
+        self.assertEqual(pool, [])
+        one = self._miner("mOne", 0.10, cap=648699, max_dur=3600)
+        one.update({"operator": "op-one"})
+        self.assertEqual(self.sup.miner_finish_tier(one), 2)
+        self.assertEqual(
+            self.sup._miner_history_factor(one, self.sup.load_miner_outcomes()),
+            0.5)
+        # Miner that coop-settled after operator last fail keeps 4.
+        with open(os.path.join(self.tmp, "miner-outcomes.json"), "w") as f:
+            _json.dump({"miners": {amb["miner"]: {
+                            "coopSettles": 1, "lastCoopGn": 18320704,
+                            "lastCoopAt": now - 600_000}},
+                        "operators": {"amb-like": {
+                            "coopSettles": 3, "sessionFails": 2,
+                            "lastCoopAt": now - 20 * 3600_000,
+                            "lastFailAt": now - 1800_000}}}, f)
+        self.assertEqual(self.sup.miner_finish_tier(amb), 4)
+
     def test_history_factor_ack_truncated_below_full_settle(self):
         now = 1_800_000_000_000
         outcomes = {"miners": {
