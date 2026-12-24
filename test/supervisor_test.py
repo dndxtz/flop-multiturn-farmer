@@ -692,5 +692,50 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(self.sup._miner_history_factor(
             {"miner": "5Unknown"}, outcomes, now), 1.0)
 
+    def test_p0_scan_ratio_band_and_rejection_breakdown(self):
+        self.assertEqual(self.sup.SCAN_INTERVAL_SECONDS, 25)
+        self.assertEqual(self.sup.MINER_CACHE_TTL_SECONDS, 25)
+        row = self._miner("ratio14b", 1.0, cap=646950, max_dur=2400)
+        row.update({"operator": "ratio-op", "maxTurns": 40})
+        outcomes = {"miners": {row["miner"]: {
+            "allowanceRatios": [{"ratio": 16}, {"ratio": 16}, {"ratio": 60}]}},
+            "operators": {}}
+        self.assertEqual(self.sup.allowance_ratio_estimate(row, outcomes, "expected"), 16)
+        self.assertEqual(self.sup.allowance_ratio_estimate(row, outcomes, "conservative"), 60)
+        self.assertEqual(self.sup.allowance_cap_estimate(row, outcomes, "expected"), 40434)
+        eff = self.sup._job_efficiency(row, 1.18, outcomes)
+        self.assertEqual(eff["turns"], 40)
+        self.assertAlmostEqual(eff["voucher"], 0.9160352, places=7)
+        # Quality band is the exact offer-probe set; weak miner excluded.
+        best = self._miner("bandBest", 0.10, cap=648699, max_dur=3600)
+        near = self._miner("bandNear", 0.10, cap=600000, max_dur=3600)
+        weak = self._miner("bandWeak", 0.10, cap=130000, max_dur=2400)
+        band = self.sup.candidate_band_from_pool([best, near, weak], 0.8, 0, 0)
+        self.assertEqual({m["name"] for m in band}, {"bandBest", "bandNear"})
+        cmd = self.sup.spend_cmd(0, miner=band[0]["miner"], escrow=0.8,
+                                 candidates=[m["miner"] for m in band])
+        self.assertIn("--miner-candidates", cmd)
+        self.assertNotIn("--strict-miner", cmd)
+        # Idle scan explains itself: queue vs calibration first-blockers.
+        queued = self._miner("queued", 0.10, cap=648699, max_dur=3600)
+        queued.update({"in_progress": 16, "capacity_free_slots": 0})
+        uncal = self._miner("uncal", 0.10, cap=648699, max_dur=3600)
+        uncal["calibrationActive"] = False
+        # ft3 signed-offer probe extra joins behind ft4 band; ft1 weak does not.
+        ft4 = self._miner("probeFt4", 0.10, cap=648699, max_dur=3600)
+        ft4["operator"] = "probe-op4"
+        ft3 = self._miner("probeFt3", 0.10, cap=600000, max_dur=3600)
+        ft3["operator"] = "probe-op3"
+        probe_outcomes = {"miners": {ft4["miner"]: {"coopSettles": 1}},
+                          "operators": {"probe-op3": {"coopSettles": 1}}}
+        probe_band = self.sup.candidate_band_from_pool(
+            [ft4, ft3, weak], 0.8, 0, 0, outcomes=probe_outcomes)
+        self.assertEqual([m["name"] for m in probe_band], ["probeFt4", "probeFt3"])
+        breakdown = self.sup.gate_rejection_breakdown(
+            [queued, uncal], (0.8, 0.96, 1.18), outcomes={"miners": {}, "operators": {}})
+        self.assertEqual(breakdown.get("queue"), 1)
+        self.assertEqual(breakdown.get("calibration"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
+  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeDeliveryBudget, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
@@ -127,6 +127,42 @@ function recordMinerOutcome(target, kind, totalGn = 0) {
     atomicWriteJson(OUTCOMES_PATH, outcomes);
     console.log(`[outcome] ${kind} miner=${target?.miner} operator=${target?.operator || '?'} totalGn=${totalGn}`);
   } catch (e) { debugLog('miner-outcomes', e); }
+}
+
+// Learned allowance ratio (P0 audit 2026-12-24): snapshotCap is
+// currentCap divided by a miner/operator-specific ratio (live
+// 16/32/40/48/60), not a universal /32. Record the proven ratio once
+// per channelId at Open/resume so ranking/gating stop undervaluing
+// /16 miners and overvaluing /60 miners. Read-modify-write mirrors
+// recordMinerOutcome; dedupe by channelId makes resume idempotent.
+function recordAllowanceRatio(target, channelId, snapshotCap, currentCap) {
+  try {
+    const snap = Number(snapshotCap);
+    const cur = Number(currentCap);
+    if (!(snap > 0) || !(cur > 0) || !channelId) return;
+    const ratio = cur / snap;
+    if (!Number.isFinite(ratio) || ratio < 4 || ratio > 128) return;
+    const outcomes = loadMinerOutcomes();
+    const now = Date.now();
+    let changed = false;
+    const bump = (bucket, key) => {
+      if (!key) return;
+      const e = bucket[key] || (bucket[key] = {});
+      const rows = Array.isArray(e.allowanceRatios) ? e.allowanceRatios : [];
+      if (rows.some((r) => r?.channelId === channelId)) return;
+      rows.push({ ratio, snapshotCap: snap, currentCap: cur, channelId, at: now });
+      e.allowanceRatios = rows.slice(-8);
+      e.endpoint = target?.endpoint || e.endpoint;
+      e.updatedAt = now;
+      changed = true;
+    };
+    bump(outcomes.miners, target?.miner);
+    bump(outcomes.operators, target?.operator);
+    if (changed) {
+      atomicWriteJson(OUTCOMES_PATH, outcomes);
+      console.log(`[allowance-ratio] miner=${target?.miner} operator=${target?.operator || '?'} snapshotCap=${snap} currentCap=${cur} ratio=${ratio.toFixed(2)} channel=${channelId}`);
+    }
+  } catch (e) { debugLog('allowance-ratio', e); }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -348,6 +384,28 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const forcePlan = signed ? null : forceOpenPlan(target, opts);
   if (!signed && !forcePlan) {
     throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.minTurns} min turns`);
+  }
+  // Live-offer probe: directory signed_offer is only an announcement.
+  // If this candidate's mailbox has no matching live offer and later
+  // gated candidates remain unprobed, defer force-open (no escrow, no
+  // journal) and let the caller probe the next candidate for a signed
+  // open first. Deferred candidates stay as force-open fallback.
+  const offerDecision = liveOfferDecision({
+    hasSignedOffer: Boolean(signed),
+    strict: !opts.deferForceOpen,
+    probesUsed: opts.offerProbesUsed || 0,
+    candidatesRemaining: opts.offerCandidatesRemaining || 0,
+    maxProbes: 5,
+  });
+  if (offerDecision === 'defer-force') {
+    console.log(`[offers] defer force-open miner=${target.miner} endpoint=${target.endpoint}; probing next gated candidate for a live signed offer first (no escrow opened)`);
+    const err = new Error('force-open deferred for live signed-offer probe');
+    err.code = 'FORCE_OPEN_DEFERRED';
+    err.channelOpened = false;
+    throw err;
+  }
+  if (signed) {
+    console.log(`[offers] live signed offer miner=${target.miner} maxTurns=${signed.offer.maxTurns} maxDuration=${signed.offer.maxDuration} minEscrow=${signed.offer.minEscrow}`);
   }
   const forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
   if (forcePlan) {
@@ -603,6 +661,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     if (!j.snapshotCap) atomicWriteJson(JOURNAL_PATH, { ...j, snapshotCap: String(opened.snapshotCap) });
   }
   const journalAtOpen = readJsonSafe(JOURNAL_PATH) || {};
+  recordAllowanceRatio(
+    { ...target, operator: target.operator || journalAtOpen.operator || null },
+    u8aToHex(channelId), opened.snapshotCap, opened.currentCap);
   const turnPlan = adaptiveTurnPlan({
     maxTurns: opts.turns, minTurns: opts.minTurns,
     offerMaxTurns: journalAtOpen.offerMaxTurns,
@@ -1228,7 +1289,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 async function main() {
   const opts = parseSpendArgs(process.argv.slice(2), { defaultMaxDuration: DEFAULT_MAX_DURATION_SECONDS });
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs [--escrow 0.8] [--turns 40] [--min-turns 8] [--max-tokens 8] [--max-fee 105]  [--miner SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
+    console.log('Usage: node spend_multiturn.mjs [--escrow 0.8] [--turns 40] [--min-turns 8] [--max-tokens 8] [--max-fee 105]  [--miner SS58] [--miner-candidates SS58,SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
     process.exit(0);
   }
   opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);
@@ -1403,8 +1464,16 @@ async function main() {
     // (proven cooperative settler first) then job efficiency. Do NOT
     // re-sort by duration here: a 3600s close-fail miner must never
     // jump ahead of a proven 2400s settler (audit 2026-12-24).
-    const candidates = result ? [] : candidateOrder(miners, opts.miner || null, 12, opts.slot || 0, !!opts.strictMiner);
-  for (const target of candidates) {
+    const candidates = result ? [] : candidateOrder(miners,
+      opts.miner || null, 12, opts.slot || 0, !!opts.strictMiner,
+      opts.minerCandidates || []);
+    // Live-offer probe phase: probe at most 5 gated candidates for a
+    // mailbox signed offer before accepting any force-open. Deferred
+    // force-open candidates keep original order as fallback; strict
+    // single-miner never defers (remaining=0).
+    const deferredForce = [];
+    let offerProbesUsed = 0;
+    const tryCandidate = async (target, { allowForce, candidatesRemaining }) => {
       // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
       try {
         const pingCtrl = new AbortController();
@@ -1412,11 +1481,11 @@ async function main() {
         const pr = await fetch(target.endpoint, { method: 'GET', signal: pingCtrl.signal }).finally(() => clearTimeout(pt));
         if (pr.status >= 502 && pr.status <= 504) {
           console.log(`   Skip miner ${target.miner.slice(0, 14)}… (endpoint HTTP ${pr.status})`);
-          continue;
+          return null;
         }
       } catch (pe) {
         console.log(`   Skip miner ${target.miner.slice(0, 14)}… (endpoint unreachable: ${String(pe.message).slice(0, 50)})`);
-        continue;
+        return null;
       }
       // Session challenge gate BEFORE escrow: no challenge header =
       // session can never start. Ban 60m so parallel slots and the
@@ -1425,30 +1494,37 @@ async function main() {
       if (!challenge.ok) {
         console.log(`   Skip miner ${target.miner.slice(0, 14)}… ${target.endpoint} (${challenge.challenge ? `session challenge slow ${challenge.ms}ms > ${SERVING_GATE.maxChallengeMs}ms` : `no session challenge, /session/info HTTP ${challenge.status}`}${challenge.error ? ` ${challenge.error}` : ''}); banned 60m, no escrow opened`);
         banMiner(target.miner, 60);
-        continue;
+        return null;
       }
       // Last check before any signature: fresh queue + third-party +
       // calibration proof, on a directory row fetched seconds ago.
       const fresh = await freshServingCheck(target, address);
       if (!fresh.ok) {
         console.log(`   Skip miner ${target.miner.slice(0, 14)}… ${target.endpoint} (pre-sign serving gate: ${fresh.reasons.join('; ')}); no escrow opened`);
-        continue;
+        return null;
       }
       const fr = fresh.row;
       target.operator = fr.operator || target.operator;
       console.log(`[pre-sign] miner=${target.miner} operator=${fr.operator || target.operator || '?'} finishTier=${minerFinishTier({ ...fr, miner: target.miner }, loadMinerOutcomes())} third-party=yes calibration=ACTIVE on-chain cap=${target.cap_gflops} leaseLeft=${target.calibrationLeaseLeftBlocks} blocks queue waiting=${fr.waiting} in_progress=${fr.in_progress} free=${fr.capacity_free_slots} challenge=${challenge.ms}ms endpoint=${target.endpoint}`);
-      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000 });
-      if (plan) console.log(`[job-plan] model=${plan.model} escrow~${plan.escrow} turnsFit=${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} singleTurnVoucher~${plan.singleTurnVoucher.toFixed(4)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
+      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, outcomes: loadMinerOutcomes(), ratioMode: 'expected' });
+      if (plan) console.log(`[job-plan] model=${plan.model} escrow~${plan.escrow} turnsFit=${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} singleTurnVoucher~${plan.singleTurnVoucher.toFixed(4)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
       console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${fr.in_progress} | free=${fr.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
       if (opts.dryRun) {
-        console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | allowanceCapEst=${target.allowanceCapGnPerBlock || Math.floor(Number(target.cap_gflops || 0) / 32)} Gn/block | model=${target.model}`);
+        console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | allowanceCapEst=${plan?.allowanceCapEstimate ?? target.allowanceCapGnPerBlock ?? '?'} Gn/block ratio=${plan?.allowanceRatio?.toFixed(1) ?? '?'} | model=${target.model}`);
         console.log('[dry-run] OK — no channel opened, no transaction sent.');
-        return;
+        return { dryRun: true };
       }
       try {
-        result = await runMultiTurnChannel(api, pair, target, opts);
-        break;
+        if (!allowForce) offerProbesUsed++;
+        const opened = await runMultiTurnChannel(api, pair, target, {
+          ...opts,
+          deferForceOpen: !allowForce && !opts.strictMiner,
+          offerProbesUsed: Math.max(0, offerProbesUsed - (allowForce ? 0 : 1)),
+          offerCandidatesRemaining: candidatesRemaining,
+        });
+        return { result: opened };
       } catch (e) {
+        if (e?.code === 'FORCE_OPEN_DEFERRED') return { deferred: true };
         const msg = String(e?.message || e);
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
         if (e?.channelOpened && isMinerSessionFailure(msg)) {
@@ -1462,9 +1538,37 @@ async function main() {
           console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
           process.exit(e?.unreconciledOpen ? EXIT_UNKNOWN : 1);
         }
+        return null;
       }
+    };
+    const candidateQueue = [...candidates];
+    let signedPhaseAttempts = 0;
+    while (!result && candidateQueue.length && offerProbesUsed < 5 &&
+           signedPhaseAttempts < 8) {
+      const target = candidateQueue.shift();
+      signedPhaseAttempts++;
+      const outcome = await tryCandidate(target, {
+        allowForce: false,
+        candidatesRemaining: candidateQueue.length + (deferredForce.length ? 1 : 0),
+      });
+      if (outcome?.dryRun) return;
+      if (outcome?.deferred) { deferredForce.push(target); continue; }
+      if (outcome?.result) result = outcome.result;
+    }
+    // No live signed offer in the probe budget: force-open deferred
+    // candidates in original gated order, then any unprobed remainder.
+    for (const target of [...deferredForce, ...candidateQueue]) {
+      if (result) break;
+      const outcome = await tryCandidate(target, {
+        allowForce: true, candidatesRemaining: 0,
+      });
+      if (outcome?.dryRun) return;
+      if (outcome?.result) result = outcome.result;
     }
 
+    if (!result && (opts.minerCandidates || []).length && !candidates.length) {
+      throw new Error(`Candidate set ${(opts.minerCandidates || []).join(',')} did not pass the pre-sign serving gate; no escrow opened, no fallthrough`);
+    }
     if (!result && opts.strictMiner && opts.miner && !candidates.length) {
       throw new Error(`Strict miner ${opts.miner} did not pass the pre-sign serving gate (third-party + calibration active on-chain + waiting=0 + queue<=${SERVING_GATE.maxQueue} + free>=${SERVING_GATE.minFreeSlots} + utilisation<=${SERVING_GATE.maxUtilisation}); no escrow opened, no fallthrough`);
     }

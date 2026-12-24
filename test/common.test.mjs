@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
-  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
+  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  gnPerTurnEstimate, jobEfficiencyScore, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
+  gnPerTurnEstimate, jobEfficiencyScore, liveOfferDecision, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -522,6 +522,49 @@ test('candidateOrder prefers --miner but falls through to ranked miners', () => 
   // (observed 2026-12-22: forced banned miner gave zero candidates).
   assert.deepEqual(candidateOrder(ranked, '5Banned').map((m) => m.miner), ['5A', '5B', '5C']);
   assert.deepEqual(candidateOrder(ranked, null, 2).map((m) => m.miner), ['5A', '5B']);
+  // Supervisor quality-band set: exact ordered set only, preferred
+  // first, no fallthrough to ranked miners outside the set.
+  assert.deepEqual(
+    candidateOrder(ranked, '5C', 12, 0, false, ['5C', '5A']).map((m) => m.miner),
+    ['5C', '5A']);
+  assert.deepEqual(
+    candidateOrder(ranked, '5Banned', 12, 0, false, ['5Banned', '5B']).map((m) => m.miner),
+    ['5B']);
+  assert.deepEqual(parseSpendArgs(['--miner', '5A', '--miner-candidates', '5A,5B,5A']).minerCandidates,
+    ['5A', '5B']);
+});
+
+test('liveOfferDecision defers force-open only inside probe budget', () => {
+  assert.equal(liveOfferDecision({ hasSignedOffer: true }), 'open-signed');
+  assert.equal(liveOfferDecision({ probesUsed: 0, candidatesRemaining: 3 }), 'defer-force');
+  assert.equal(liveOfferDecision({ probesUsed: 4, candidatesRemaining: 1 }), 'defer-force');
+  assert.equal(liveOfferDecision({ probesUsed: 5, candidatesRemaining: 3 }), 'open-force');
+  assert.equal(liveOfferDecision({ probesUsed: 0, candidatesRemaining: 0 }), 'open-force');
+  assert.equal(liveOfferDecision({ strict: true, probesUsed: 0, candidatesRemaining: 3 }), 'open-force');
+});
+
+test('learned allowance ratio: median ranking, conservative gate, operator fallback', () => {
+  const row = miner({ miner: '5Ratio', operator: 'ratio-op', cap_gflops: 646950,
+    model: 'qwen/qwen3-14b', minEscrowFlop: 1.0, maxDurationSeconds: 2400,
+    maxTurns: 40, endpoint: 'https://ratio.example.com' });
+  const outcomes = { miners: { '5Ratio': { allowanceRatios: [
+    { ratio: 16 }, { ratio: 16 }, { ratio: 60 }] } }, operators: {} };
+  assert.equal(allowanceRatioEstimate(row, outcomes, 'expected'), 16);
+  assert.equal(allowanceRatioEstimate(row, outcomes, 'conservative'), 60);
+  assert.equal(allowanceCapEstimate(row, outcomes, 'expected'), 40434);
+  assert.equal(allowanceCapEstimate(row, outcomes, 'conservative'), 10782);
+  const plan = servingJobPlan(row, { escrowTarget: 1.18, escrowCap: 1.18,
+    outcomes: { miners: { '5Ratio': { allowanceRatios: [{ ratio: 16 }] } } },
+    ratioMode: 'expected' });
+  assert.equal(plan.turns, 40);
+  assert.ok(Math.abs(plan.voucherEstimate - 0.9160352) < 1e-9);
+  assert.equal(plan.allowanceCapEstimate, 40434);
+  // No miner observation: operator ratio is the prior; none at all = /32.
+  const opOutcomes = { miners: {}, operators: { 'ratio-op': {
+    allowanceRatios: [{ ratio: 48 }] } } };
+  assert.equal(allowanceRatioEstimate(row, opOutcomes), 48);
+  assert.equal(allowanceRatioEstimate(row, {}), 32);
+  assert.equal(allowanceCapEstimate({ cap_gflops: 167818 }), 5244);
 });
 
 test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () => {

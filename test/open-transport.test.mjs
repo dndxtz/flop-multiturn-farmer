@@ -17,7 +17,7 @@ function fakeClock() {
   return { now: () => t, sleep: async (ms) => { t += ms; } };
 }
 
-test('open transport: rebroadcasts identical bytes on both legs until channel proven', async () => {
+test('open transport: imported tx stops rebroadcast, polls evidence only', async () => {
   const clock = fakeClock();
   const submitted = [];
   const submitters = ['https', 'wss'].map((name) => ({
@@ -35,10 +35,11 @@ test('open transport: rebroadcasts identical bytes on both legs until channel pr
   });
   assert.equal(out.outcome, 'opened');
   assert.equal(out.channelId, '0x' + 'cd'.repeat(32));
-  assert.ok(out.broadcasts >= 2, `expected rebroadcast, got ${out.broadcasts}`);
-  // Every submission is the identical signed bytes object: same hash,
-  // same nonce, same era -- never a second value-moving transaction.
-  assert.ok(submitted.length >= 4);
+  // Both legs imported in round 1: identical rebroadcasts would not
+  // raise priority and can trigger 1012 bans, so exactly one round.
+  assert.equal(out.broadcasts, 1);
+  assert.equal(out.imported, true);
+  assert.equal(submitted.length, 2);
   assert.ok(submitted.every(([, bytes]) => bytes === prepared.bytes));
   assert.deepEqual([...new Set(submitted.map(([name]) => name))].sort(), ['https', 'wss']);
 });
@@ -55,7 +56,31 @@ test('open transport: already-imported / leg errors are observations, not failur
     : { finalizedBlock: 1012, accountNonceNow: 71, channelId: '0x' + 'ef'.repeat(32), txStatus: 'in_block' });
   const out = await broadcastSignedOpen({ prepared, submitters, evidence, ...clock });
   assert.equal(out.outcome, 'opened');
+  assert.equal(out.broadcasts, 1);
+  assert.equal(out.imported, true);
   assert.ok(out.broadcastErrors.length >= 2);
+});
+
+test('open transport: rebroadcasts only until a leg proves import', async () => {
+  const clock = fakeClock();
+  let submits = 0;
+  const submitters = [{ name: 'https', submit: async () => {
+    submits++;
+    if (submits < 3) throw new Error('connection reset');
+    return prepared.txHash;
+  } }];
+  let polls = 0;
+  const evidence = async () => (++polls < 8
+    ? { finalizedBlock: 1010 + polls, accountNonceNow: 70, channelId: null, txStatus: 'unknown' }
+    : { finalizedBlock: 1020, accountNonceNow: 71,
+        channelId: '0x' + 'cd'.repeat(32), txStatus: 'in_block' });
+  const out = await broadcastSignedOpen({
+    prepared, submitters, evidence, ...clock, pollMs: 6_000, rebroadcastMs: 12_000,
+  });
+  assert.equal(out.outcome, 'opened');
+  assert.equal(out.broadcasts, 3);
+  assert.equal(submits, 3);
+  assert.equal(out.imported, true);
 });
 
 test('open transport: dead only on nonce-unconsumed past era, rebroadcast stops at era end', async () => {
