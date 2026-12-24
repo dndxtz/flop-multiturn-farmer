@@ -35,3 +35,15 @@ test('audit: close-unverified + channel closed is terminal, not unknown loop', (
   // Still unknown while channel state is unproven: fail closed.
   assert.equal(journalDecision({ journal, channelId: journal.channelId, channelState: null }).outcome, 'unknown');
 });
+
+test('audit: coop-settle attribution only after mintDelta proof in main', () => {
+  // Exactly one coop-settle recording site, gated on settled-verified,
+  // using the result target returned by the channel runner. Channel
+  // leaving Open (Expired/ForceSettled) or close delivery returning
+  // must never raise a miner to finishTier 4 without a voucher mint.
+  const sites = [...spend.matchAll(/recordMinerOutcome\([^)]*'coop-settle'/g)];
+  assert.equal(sites.length, 1);
+  assert.doesNotMatch(spend, /recordMinerOutcome\(target, 'coop-settle'/);
+  assert.match(spend, /verification\.verdict === 'settled-verified' &&[\s\S]{0,200}recordMinerOutcome\(result\.target, 'coop-settle', result\.totalGn\)/);
+  assert.match(spend, /outcomeRecorded/);
+});

@@ -73,7 +73,10 @@ Selection is serving-first, announcement last:
   miner waits, escrow is never the probe.
 - **Finish-and-sign ranking**: inside the serving pool, proven
   cooperative settlers rank first (own outcomes ledger
-  `~/.flop/miner-outcomes.json`, per miner/operator), then miners
+  `~/.flop/miner-outcomes.json`, per miner/operator; a coop-settle
+  is recorded only in `main()` after on-chain mintDelta > 0 proof —
+  a channel leaving Open via Expired/ForceSettled, or close delivery
+  merely returning, never earns finishTier 4), then miners
   credited for >= 100 distinct buyers, then unknown announcers.
   Only an explicit cooperative-close refusal / no-submitter
   failure bans 24h; ambiguous SDK/RPC reconciliation failures and

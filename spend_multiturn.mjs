@@ -376,6 +376,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     // Write-ahead journal BEFORE broadcast: seed + tx identity + era.
     atomicWriteJson(JOURNAL_PATH, {
       state: 'prepared', address: rt.agentAddress, miner: target.miner,
+      operator: target.operator || null,
       model: target.model, endpoint: target.endpoint,
       escrow: String(opts.escrow),
       offerNonce: String(signed ? signed.offer.nonce : forceNonce),
@@ -834,11 +835,14 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     const journalCap = (readJsonSafe(JOURNAL_PATH) || {}).snapshotCap;
     const decision = allowanceDecision({ block, channel, totalGn, fallbackSnapshotCap: positiveCap(opened.snapshotCap) > 0n ? opened.snapshotCap : journalCap });
     if (decision.status === 'closed') {
-      // Miner settled after a previous close attempt whose response was
-      // lost (e.g. WSS 1006): that is a settle, not a failure loop.
-      console.log('   Channel already closed on-chain — settled by miner.');
-      if (Number(totalGn) > 0) recordMinerOutcome(target, 'coop-settle', totalGn);
-      return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: '(settled-by-miner)' };
+      // Channel left Open after a previous close attempt whose
+      // response was lost (e.g. WSS 1006). Non-Open alone is NOT
+      // cooperative-settle proof (Expired/ForceSettled also leave
+      // Open without minting): main() records coop-settle only
+      // after mintDelta > 0 verification (attribution hygiene
+      // audit, 2026-12-24).
+      console.log('   Channel already non-Open on-chain — mint verification in main decides settle attribution.');
+      return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: '(settled-by-miner)', target: { miner: target.miner, operator: target.operator || null, endpoint: target.endpoint, model: target.model } };
     }
     if (decision.status === 'impossible') {
       throw new Error(`Miner calibration allowance (cap=${decision.capGnPerBlock} * maxDur=${channel.maxDuration}) cannot cover total_Gn=${totalGn}`);
@@ -918,9 +922,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
   const preCloseSnap = await freshCloseSnapshot();
   if (preCloseSnap?.channel && preCloseSnap.channel.state !== 'Open') {
-    console.log(`   Channel already ${preCloseSnap.channel.state} on-chain before close — settled by miner.`);
-    if (Number(totalGn) > 0) recordMinerOutcome(target, 'coop-settle', totalGn);
-    return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: '(settled-by-miner)' };
+    console.log(`   Channel already ${preCloseSnap.channel.state} on-chain before close — mint verification in main decides settle attribution.`);
+    return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: '(settled-by-miner)', target: { miner: target.miner, operator: target.operator || null, endpoint: target.endpoint, model: target.model } };
   }
   // SDK close() rescans finalized events from fromBlock. A fresh Open
   // snapshot proves no settle event exists at/before that block, so
@@ -1022,10 +1025,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   }
 
   if (httpsApi) await Promise.race([httpsApi.disconnect().catch(() => {}), sleep(2000)]);
-  // Cooperative settlement proven: both signed, miner credited with
-  // the verified Gn, voucher mints from the same work.
-  if (Number(totalGn) > 0) recordMinerOutcome(target, 'coop-settle', totalGn);
-  return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: settlement.txHash };
+  // Close delivery returned, but cooperative-settle attribution is
+  // recorded in main() only after on-chain mintDelta > 0 proof:
+  // a channel can leave Open via Expired/ForceSettled without
+  // minting, and that must never raise a miner to finishTier 4.
+  return { channelId: u8aToHex(channelId), turnsOk, totalGn, settleTx: settlement.txHash, target: { miner: target.miner, operator: target.operator || null, endpoint: target.endpoint, model: target.model } };
   } catch (afterOpenErr) {
     afterOpenErr.channelOpened = true;
     throw afterOpenErr;
@@ -1101,7 +1105,7 @@ async function main() {
       process.exit(EXIT_UNKNOWN);
     } else if (jd.outcome === 'resume') {
       const cp = resumeCheckpointDecision(journal, jd.channelId);
-      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, model: journal.model, endpoint: journal.endpoint, checkpoint: cp.mode === 'allowance_close' ? cp : null };
+      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, operator: journal.operator || null, model: journal.model, endpoint: journal.endpoint, checkpoint: cp.mode === 'allowance_close' ? cp : null };
       console.log(`Channel ${jd.channelId} proven open — will resume ${resume.checkpoint ? 'allowance/close from checkpoint (no session-open)' : 'turns from journal seed'}.`);
     } else {
       console.error(`STOP [unknown]: previous open outcome unproven. Journal preserved at ${JOURNAL_PATH}; no new channel.`);
@@ -1192,7 +1196,7 @@ async function main() {
     }
     let result = null;
     if (resume) {
-      const target = { miner: resume.miner, model: resume.model, endpoint: resume.endpoint };
+      const target = { miner: resume.miner, operator: resume.operator || null, model: resume.model, endpoint: resume.endpoint };
       result = await runMultiTurnChannel(api, pair, target, opts, resume);
     }
     const miners = result ? [] : await discoverMiners(opts, api, address);
@@ -1291,6 +1295,16 @@ async function main() {
     });
     console.log(`[onchain-verify] verdict=${verification.verdict} mintDelta=${verification.mintDelta ?? 'unknown'} aggregateGnFromMint=${verification.aggregateGnFromMint ?? 'unknown'} clientGn=${result.totalGn} cappedByEscrow=${verification.cappedByEscrow ?? false}`);
     const jDone = readJsonSafe(JOURNAL_PATH);
+    // Attribution hygiene: coop-settle (finishTier 4 evidence) is
+    // recorded ONLY here, after mintDelta > 0 proof, never on
+    // channel.state !== 'Open' or close-delivery return alone.
+    // Recorded before the terminal journal write; a crash between
+    // the two resumes with a post-mint voucher baseline, reads
+    // mintDelta 0, and cannot double-count. outcomeRecorded in the
+    // journal additionally guards a same-journal rerun.
+    const outcomeRecorded = verification.verdict === 'settled-verified' &&
+      Number(result.totalGn) > 0 && !jDone?.outcomeRecorded;
+    if (outcomeRecorded) recordMinerOutcome(result.target, 'coop-settle', result.totalGn);
     if (jDone?.txHash) {
       // Journal is terminal 'settled' ONLY on mint-delta proof.
       // Zero/unknown delta leaves it reconcilable: next run checks
@@ -1302,6 +1316,7 @@ async function main() {
         channelId: result.channelId,
         mintDelta: verification.mintDelta ?? null,
         aggregateGnFromMint: verification.aggregateGnFromMint ?? null,
+        ...(outcomeRecorded || jDone.outcomeRecorded ? { outcomeRecorded: true } : {}),
       });
     }
     if (verification.verdict !== 'settled-verified') {
