@@ -8,7 +8,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  gnPerTurnEstimate, jobEfficiencyScore, liveOfferDecision, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
+  gnPerTurnEstimate, jobEfficiencyScore, liveOfferDecision, minerOutcomeRiskFactor, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -556,9 +556,21 @@ test('learned allowance ratio: median ranking, conservative gate, operator fallb
   const plan = servingJobPlan(row, { escrowTarget: 1.18, escrowCap: 1.18,
     outcomes: { miners: { '5Ratio': { allowanceRatios: [{ ratio: 16 }] } } },
     ratioMode: 'expected' });
-  assert.equal(plan.turns, 40);
-  assert.ok(Math.abs(plan.voucherEstimate - 0.9160352) < 1e-9);
+  // Escrow 1.18 plans with an 1800-block close margin: a 2400
+  // window fits 21 turns, not the old 900-margin 40-turn plan
+  // that expired unsettled on 2026-12-25.
+  assert.equal(plan.closeMarginBlocks, 1800);
+  assert.equal(plan.durationSeconds, 2400);
+  assert.equal(plan.turns, 21);
+  assert.ok(Math.abs(plan.voucherEstimate - 0.48091848) < 1e-9);
   assert.equal(plan.allowanceCapEstimate, 40434);
+  const plan3600 = servingJobPlan({ ...row, maxDurationSeconds: 3600 }, {
+    escrowTarget: 1.18, escrowCap: 1.18,
+    outcomes: { miners: { '5Ratio': { allowanceRatios: [{ ratio: 16 }] } } },
+    ratioMode: 'expected',
+  });
+  assert.equal(plan3600.turns, 40);
+  assert.ok(Math.abs(plan3600.voucherEstimate - 0.9160352) < 1e-9);
   // No miner observation: operator ratio is the prior; none at all = /32.
   const opOutcomes = { miners: {}, operators: { 'ratio-op': {
     allowanceRatios: [{ ratio: 48 }] } } };
@@ -671,7 +683,7 @@ test('miner allowance gate requires Gn target plus close margin', () => {
     miner({ miner: '5HighCap', cap_gflops: 167818, endpoint: 'https://high.example.com', minEscrowFlop: 1.18 }),
   ];
   assert.deepEqual(filterAndRankMiners(rows, {
-    maxEscrow: 1.18, targetGn, maxDuration: 2400, closeMarginBlocks: 650,
+    maxEscrow: 1.18, targetGn, maxDuration: 3600, closeMarginBlocks: 650,
   }).map((m) => m.miner), ['5HighCap']);
 });
 
@@ -900,10 +912,10 @@ test('serving risk: headroom beats raw cap at the queue limit', () => {
   // Boarders-h100-16 (cap 646831, queue 12/free 4) vs m55
   // Outcrop (cap 419400, queue 9/free 23), both 14b dur 2400.
   const boarders = miner({ miner: '5Boarders', model: 'qwen/qwen3-14b',
-    cap_gflops: 646831, maxDurationSeconds: 2400, in_progress: 12,
+    cap_gflops: 646831, maxDurationSeconds: 3600, in_progress: 12,
     capacity_free_slots: 4, minEscrowFlop: 1.0, offerOnly: false });
   const m55 = miner({ miner: '5M55', model: 'qwen/qwen3-14b',
-    cap_gflops: 419400, maxDurationSeconds: 2400, in_progress: 9,
+    cap_gflops: 419400, maxDurationSeconds: 3600, in_progress: 9,
     capacity_free_slots: 23, minEscrowFlop: 1.15, offerOnly: false,
     endpoint: 'https://m55.example.com' });
   // No signed_offer announcement + offerOnly=false = force-open
@@ -941,7 +953,7 @@ test('history factor: ack-truncated settle ranks below full settle in same tier'
   assert.equal(minerHistoryFactor({ miner: '5Unknown' }, outcomes, now), 1);
   // Same row economics, same ft4: full settler ranks first.
   const base = { model: 'qwen/qwen3-14b', cap_gflops: 647097,
-    maxDurationSeconds: 2400, in_progress: 10, capacity_free_slots: 6,
+    maxDurationSeconds: 3600, in_progress: 10, capacity_free_slots: 6,
     minEscrowFlop: 1.0, offerOnly: false, signed_offer: true,
     calibrationActive: true, waiting: 0, ready: true };
   const ranked = filterAndRankMiners([
@@ -1021,4 +1033,79 @@ test('operator ack-fail penalty: cooldown, demotion, history factor', () => {
     row({ miner: '5UnknownOk', endpoint: 'https://ok.example.com' }),
   ], { maxEscrow: 0.8, requireCalibration: true, outcomes: cooled });
   assert.deepEqual(ranked.map((m) => m.miner), ['5UnknownOk']);
+});
+
+
+test('high escrow short duration requires 16 turns and 0.30 voucher under 1800 margin', () => {
+  const outcomes = { miners: {
+    '5ShortGood': { allowanceRatios: [{ ratio: 16 }] },
+  }, operators: {} };
+  const rows = [
+    // 2400 window, cap 40434, usable 600 after 1800 margin:
+    // 21 turns / 0.481 voucher passes the short-window floor.
+    miner({ miner: '5ShortGood', cap_gflops: 646950,
+      maxDurationSeconds: 2400, minEscrowFlop: 1.0,
+      endpoint: 'https://short-good.example.com' }),
+    // Same short window, ratio-32 cap 9375: 4 turns / 0.091,
+    // too little verified work for 1.18 ack/close expiry risk.
+    miner({ miner: '5ShortWeak', cap_gflops: 300000,
+      maxDurationSeconds: 2400, minEscrowFlop: 1.0,
+      endpoint: 'https://short-weak.example.com' }),
+    // 3600 window: short-window 16-turn rule does not apply;
+    // 14 turns / 0.32 voucher passes the normal floor.
+    miner({ miner: '5LongWeak', cap_gflops: 300000,
+      maxDurationSeconds: 3600, minEscrowFlop: 1.0,
+      endpoint: 'https://long-weak.example.com' }),
+  ];
+  const ranked = filterAndRankMiners(rows, {
+    maxEscrow: 1.18, targetGn: 1, maxDuration: 3600,
+    minDuration: 1800, closeMarginBlocks: 900, outcomes,
+  }).map((m) => m.miner);
+  assert.ok(ranked.includes('5ShortGood'), ranked.join(','));
+  assert.ok(!ranked.includes('5ShortWeak'), ranked.join(','));
+  assert.ok(ranked.includes('5LongWeak'), ranked.join(','));
+});
+
+test('close-expiry and slow-ack outcomes penalize tier/history until coop after event', () => {
+  const now = 1_800_000_000_000;
+  const row = miner({ miner: '5Risky', operator: 'risk-op' });
+  const expired = { miners: { '5Risky': {
+    coopSettles: 1, lastCoopGn: 18_320_704,
+    lastCoopAt: now - 2 * 3600_000,
+    closeExpiries: 1, lastCloseExpiryAt: now - 3600_000,
+    closeExpiryChannelIds: ['0x' + 'a'.repeat(64)],
+  } }, operators: {} };
+  // Ambiguous expiry is not close-fail -1, but proven ft4 caps to 2
+  // and history efficiency halves for 24h.
+  assert.equal(minerFinishTier(row, expired, now), 2);
+  assert.equal(minerOutcomeRiskFactor(row, expired, now), 0.35);
+  assert.equal(minerHistoryFactor(row, expired, now), 0.35);
+  assert.equal(minerFinishTier(row, expired, now + 25 * 3600_000), 4);
+  // Coop settle after the expiry redeems it immediately.
+  expired.miners['5Risky'].lastCoopAt = now - 1800_000;
+  assert.equal(minerFinishTier(row, expired, now), 4);
+  assert.equal(minerHistoryFactor(row, expired, now), 1);
+
+  const slowAck = (blocks) => ({ miners: { '5Risky': {
+    coopSettles: 1, lastCoopGn: 18_320_704,
+    lastCoopAt: now - 2 * 3600_000,
+    ackLatencies: [{ channelId: '0x' + 'b'.repeat(64), blocks, at: now - 3600_000 }],
+    lastAckLatencyBlocks: blocks, lastAckLatencyAt: now - 3600_000,
+  } }, operators: {} });
+  assert.equal(minerFinishTier(row, slowAck(150), now), 4);
+  assert.equal(minerHistoryFactor(row, slowAck(150), now), 0.75);
+  assert.equal(minerFinishTier(row, slowAck(350), now), 3);
+  assert.equal(minerHistoryFactor(row, slowAck(350), now), 0.5);
+  const redeemedAck = slowAck(350);
+  redeemedAck.miners['5Risky'].lastCoopAt = now - 1800_000;
+  assert.equal(minerFinishTier(row, redeemedAck, now), 4);
+  assert.equal(minerHistoryFactor(row, redeemedAck, now), 1);
+
+  // Operator close-expiry taints an unproven miner of that operator.
+  const opExpired = { miners: {}, operators: { 'risk-op': {
+    coopSettles: 3, lastCoopAt: now - 2 * 3600_000,
+    closeExpiries: 1, lastCloseExpiryAt: now - 3600_000,
+  } } };
+  assert.equal(minerFinishTier(row, opExpired, now), 2);
+  assert.equal(minerHistoryFactor(row, opExpired, now), 0.35);
 });

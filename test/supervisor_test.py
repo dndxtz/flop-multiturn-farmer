@@ -318,8 +318,8 @@ class SupervisorStateTest(unittest.TestCase):
         tiers = (0.69, 0.96, 1.18)
         self.assertEqual([nxt(0, tiers), nxt(1, tiers), nxt(2, tiers)], [1, 2, 0])
         # Starting above the offerless cheap pool reaches 1.18 miners.
-        cheap = self._miner("mCheap", 0.10, cap=203703, max_dur=2400)
-        dear = self._miner("mDear", 1.15, cap=657665, max_dur=2400)
+        cheap = self._miner("mCheap", 0.10, cap=203703, max_dur=3600)
+        dear = self._miner("mDear", 1.15, cap=657665, max_dur=3600)
         tier, pool, _ = self.sup.select_escrow_tier([cheap, dear], tiers[2:])
         self.assertEqual(tier, 1.18)
         self.assertEqual(len(pool), 2)
@@ -629,10 +629,32 @@ class SupervisorStateTest(unittest.TestCase):
         tiny = self._miner("mTiny", 0.0, cap=90000, max_dur=1800)
         tiny.update({"model": "qwen/qwen3-4b", "maxTurns": 8})
         self.assertFalse(self.sup.miner_passes_gate(tiny, 1.18))
-        # 14b 8 turns = 0.183 clears the floor.
-        big = self._miner("mBig8", 0.0, cap=660175, max_dur=2400)
+        # 14b 8 turns = 0.183 clears the generic floor on a 3600
+        # window, but escrow1.18 on 2400 now plans with an
+        # 1800-block close buffer and requires a substantive
+        # shrunken job (>=16 turns, >=0.30 voucher).
+        big = self._miner("mBig8", 0.0, cap=660175, max_dur=3600)
         big.update({"maxTurns": 8})
         self.assertTrue(self.sup.miner_passes_gate(big, 1.18))
+        short = self._miner("mShort8", 0.0, cap=660175, max_dur=2400)
+        short.update({"maxTurns": 8})
+        self.assertFalse(self.sup.miner_passes_gate(short, 1.18))
+        # Learned ratio16 cap40434: 2400-1800=600 blocks fits
+        # 21 turns / 0.481 voucher, so the short window is allowed
+        # only as that smaller, close-buffered job.
+        pale = self._miner("mPale", 1.0, cap=646950, max_dur=2400)
+        pale.update({"operator": "pale-op", "maxTurns": 40})
+        pale_outcomes = {"miners": {pale["miner"]: {
+            "allowanceRatios": [{"ratio": 16}]}},
+            "operators": {"pale-op": {"coopSettles": 1}}}
+        eff = self.sup._job_efficiency(pale, 1.18, pale_outcomes)
+        self.assertEqual(eff["closeMarginBlocks"], 1800)
+        self.assertEqual(eff["turns"], 21)
+        self.assertAlmostEqual(eff["voucher"], 0.48091848, places=7)
+        self.assertTrue(
+            self.sup.miner_passes_gate(pale, 1.18, outcomes=pale_outcomes))
+        self.assertIn("1800", self.sup.spend_args(1.18))
+        self.assertIn("900", self.sup.spend_args(0.8))
 
     def test_operator_ack_fail_cooldown_and_demotion(self):
         # ambitiouslabs 2026-12-24: coop long ago, two miners
@@ -695,7 +717,7 @@ class SupervisorStateTest(unittest.TestCase):
     def test_p0_scan_ratio_band_and_rejection_breakdown(self):
         self.assertEqual(self.sup.SCAN_INTERVAL_SECONDS, 25)
         self.assertEqual(self.sup.MINER_CACHE_TTL_SECONDS, 25)
-        row = self._miner("ratio14b", 1.0, cap=646950, max_dur=2400)
+        row = self._miner("ratio14b", 1.0, cap=646950, max_dur=3600)
         row.update({"operator": "ratio-op", "maxTurns": 40})
         outcomes = {"miners": {row["miner"]: {
             "allowanceRatios": [{"ratio": 16}, {"ratio": 16}, {"ratio": 60}]}},
@@ -708,8 +730,11 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertAlmostEqual(eff["voucher"], 0.9160352, places=7)
         # Quality band is the exact offer-probe set; weak miner excluded.
         best = self._miner("bandBest", 0.10, cap=648699, max_dur=3600)
+        best["operator"] = "band-op-best"
         near = self._miner("bandNear", 0.10, cap=600000, max_dur=3600)
+        near["operator"] = "band-op-near"
         weak = self._miner("bandWeak", 0.10, cap=130000, max_dur=2400)
+        weak["operator"] = "band-op-weak"
         band = self.sup.candidate_band_from_pool([best, near, weak], 0.8, 0, 0)
         self.assertEqual({m["name"] for m in band}, {"bandBest", "bandNear"})
         cmd = self.sup.spend_cmd(0, miner=band[0]["miner"], escrow=0.8,
@@ -731,10 +756,113 @@ class SupervisorStateTest(unittest.TestCase):
         probe_band = self.sup.candidate_band_from_pool(
             [ft4, ft3, weak], 0.8, 0, 0, outcomes=probe_outcomes)
         self.assertEqual([m["name"] for m in probe_band], ["probeFt4", "probeFt3"])
+        self.assertEqual(self.sup.parse_skip_slots_env({"FLOP_SKIP_SLOTS": "0"}, 3), frozenset({0}))
+        self.assertEqual(self.sup.parse_skip_slots_env({}, 3), frozenset())
+        with self.assertRaises(SystemExit):
+            self.sup.parse_skip_slots_env({"FLOP_SKIP_SLOTS": "0,1,2"}, 3)
+        with self.assertRaises(SystemExit):
+            self.sup.parse_skip_slots_env({"FLOP_SKIP_SLOTS": "3"}, 3)
         breakdown = self.sup.gate_rejection_breakdown(
             [queued, uncal], (0.8, 0.96, 1.18), outcomes={"miners": {}, "operators": {}})
         self.assertEqual(breakdown.get("queue"), 1)
         self.assertEqual(breakdown.get("calibration"), 1)
+
+    def test_operator_reservation_intent_and_external_spend(self):
+        # Parallel3 2026-12-25 regression: orphan W2 spend was
+        # pre-journal after supervisor restart; W1 picked the same
+        # miner/operator because only journals were excluded.
+        pale = self._miner("pale", 1.0, cap=646950, max_dur=3600)
+        pale["operator"] = "tlaumonier-like"
+        sibling = self._miner("sibling", 1.0, cap=646950, max_dur=3600)
+        sibling["operator"] = "tlaumonier-like"
+        other = self._miner("otherop", 1.0, cap=646950, max_dur=3600)
+        other["operator"] = "other-op"
+        import json as _json
+        with open(os.path.join(self.tmp, "miner-outcomes.json"), "w") as f:
+            _json.dump({"miners": {}, "operators": {
+                "tlaumonier-like": {"coopSettles": 1},
+                "other-op": {"coopSettles": 1}}}, f)
+        # Band itself is one candidate per operator.
+        band = self.sup.candidate_band_from_pool(
+            [pale, sibling, other], 1.18, 1, 0)
+        self.assertEqual({m["operator"] for m in band},
+                         {"tlaumonier-like", "other-op"})
+        self.assertEqual(len(band), 2)
+        # Persisted intent reserves candidate miner+operator for
+        # other slots even with no journal yet.
+        self.sup.write_open_intent(2, [pale], escrow=1.18)
+        miners, ops, blockers = self.sup.reserved_miners_operators(
+            1, rows=[pale, sibling, other], external=[])
+        self.assertIn(pale["miner"].lower(), miners)
+        self.assertIn("tlaumonier-like", ops)
+        self.assertEqual(blockers, [])
+        tier, pool, _ = self.sup.select_escrow_tier(
+            [pale, sibling, other], (1.18,),
+            exclude_miners=miners, exclude_operators=ops)
+        self.assertEqual(tier, 1.18)
+        self.assertEqual([m["name"] for m in pool], ["otherop"])
+        self.sup.clear_open_intent(2)
+        # External cmdline alone (intent lost/manual spend) also
+        # reserves miner and, via directory row, its operator.
+        parsed = self.sup.parse_spend_cmdline(
+            b"node\0spend_multiturn.mjs\0--slot\02\0--journal\0"
+            b"/tmp/journal-w2.json\0--miner\0" +
+            pale["miner"].encode() + b"\0--strict-miner\0")
+        self.assertEqual(parsed["slot"], 2)
+        self.assertEqual(parsed["miners"], [pale["miner"]])
+        miners, ops, blockers = self.sup.reserved_miners_operators(
+            1, rows=[pale, sibling, other],
+            external=[{"pid": 4242, "ppid": 1, **parsed}])
+        self.assertIn("tlaumonier-like", ops)
+        self.assertEqual(blockers, [])
+        # External spend with unattributable operator fails closed.
+        miners, ops, blockers = self.sup.reserved_miners_operators(
+            1, rows=[],
+            external=[{"pid": 4243, "ppid": 1, "slot": 2,
+                       "journal": None, "miners": [pale["miner"]]}])
+        self.assertTrue(blockers)
+
+    def test_close_expiry_and_slow_ack_demote_ranking(self):
+        now = 1_800_000_000_000
+        row = self._miner("closeExp", 1.0, cap=646950, max_dur=3600)
+        row["operator"] = "close-op"
+        outcomes = {
+            "miners": {row["miner"]: {
+                "coopSettles": 1, "lastCoopGn": 44_656_716,
+                "lastCoopAt": now - 20 * 3600_000,
+                "closeExpiries": 1,
+                "lastCloseExpiryAt": now - 3600_000}},
+            "operators": {"close-op": {
+                "coopSettles": 3,
+                "lastCoopAt": now - 20 * 3600_000,
+                "closeExpiries": 1,
+                "lastCloseExpiryAt": now - 3600_000}}}
+        # Ambiguous close expiry: cap proven tier at 2 and
+        # penalize efficiency x0.35, no ban.
+        self.assertEqual(
+            self.sup.miner_finish_tier(row, outcomes, now), 2)
+        self.assertAlmostEqual(
+            self.sup._miner_history_factor(row, outcomes, now),
+            0.35, places=6)
+        # Coop settle after expiry clears both.
+        outcomes["miners"][row["miner"]]["lastCoopAt"] = now - 60_000
+        outcomes["operators"]["close-op"]["lastCoopAt"] = now - 60_000
+        self.assertEqual(
+            self.sup.miner_finish_tier(row, outcomes, now), 4)
+        self.assertEqual(
+            self.sup._miner_history_factor(row, outcomes, now), 1.0)
+        # Slow ack >300 blocks halves history factor for 24h.
+        slow = {"miners": {row["miner"]: {
+                    "coopSettles": 1, "lastCoopGn": 44_656_716,
+                    "lastCoopAt": now - 20 * 3600_000,
+                    "lastAckLatencyBlocks": 450,
+                    "lastAckLatencyAt": now - 3600_000}},
+                "operators": {}}
+        self.assertAlmostEqual(
+            self.sup._miner_history_factor(row, slow, now),
+            0.5, places=6)
+        self.assertEqual(
+            self.sup.miner_finish_tier(row, slow, now), 3)
 
 
 if __name__ == "__main__":

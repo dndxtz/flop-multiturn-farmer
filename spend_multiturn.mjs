@@ -20,7 +20,7 @@ import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeDeliveryBudget, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -99,10 +99,12 @@ function loadMinerOutcomes() {
     return { miners: j?.miners || {}, operators: j?.operators || {} };
   } catch { return { miners: {}, operators: {} }; }
 }
-function recordMinerOutcome(target, kind, totalGn = 0) {
+function recordMinerOutcome(target, kind, totalGn = 0, details = {}) {
   try {
     const outcomes = loadMinerOutcomes();
     const now = Date.now();
+    const channelId = details?.channelId ? String(details.channelId) : null;
+    let changed = false;
     const bump = (bucket, key) => {
       if (!key) return;
       const e = bucket[key] || (bucket[key] = {});
@@ -118,14 +120,38 @@ function recordMinerOutcome(target, kind, totalGn = 0) {
         e.closeFails = (e.closeFails || 0) + 1; e.lastFailAt = now;
       } else if (kind === 'session-fail') {
         e.sessionFails = (e.sessionFails || 0) + 1; e.lastFailAt = now;
+      } else if (kind === 'close-expiry') {
+        // Ambiguous expiry before cooperative close: ranking risk
+        // only, never closeFails/lastFailAt/ban. Deduped by
+        // channelId so resume/restart cannot double-count it.
+        const ids = Array.isArray(e.closeExpiryChannelIds)
+          ? e.closeExpiryChannelIds : [];
+        if (channelId && ids.includes(channelId)) return;
+        e.closeExpiries = (e.closeExpiries || 0) + 1;
+        e.lastCloseExpiryAt = now;
+        if (channelId) e.closeExpiryChannelIds = [...ids, channelId].slice(-8);
+      } else if (kind === 'ack-latency') {
+        const blocks = Math.max(0, Math.floor(Number(details?.ackLatencyBlocks) || 0));
+        const rows = Array.isArray(e.ackLatencies) ? e.ackLatencies : [];
+        if (channelId && rows.some((r) => r?.channelId === channelId)) return;
+        e.ackLatencies = [...rows, { channelId, blocks, at: now }].slice(-8);
+        e.lastAckLatencyBlocks = blocks;
+        e.lastAckLatencyAt = now;
+      } else {
+        return;
       }
       e.endpoint = target?.endpoint || e.endpoint;
       e.updatedAt = now;
+      changed = true;
     };
     bump(outcomes.miners, target?.miner);
     bump(outcomes.operators, target?.operator);
+    if (!changed) return;
     atomicWriteJson(OUTCOMES_PATH, outcomes);
-    console.log(`[outcome] ${kind} miner=${target?.miner} operator=${target?.operator || '?'} totalGn=${totalGn}`);
+    const extra = kind === 'ack-latency'
+      ? ` ackLatencyBlocks=${Math.max(0, Math.floor(Number(details?.ackLatencyBlocks) || 0))}`
+      : channelId ? ` channel=${channelId}` : '';
+    console.log(`[outcome] ${kind} miner=${target?.miner} operator=${target?.operator || '?'} totalGn=${totalGn}${extra}`);
   } catch (e) { debugLog('miner-outcomes', e); }
 }
 
@@ -595,6 +621,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // Force-opened channels sit in PendingAck until the miner forceAcks
   // (ackWindow 600 blocks); offer-opened channels are Open at once.
   let ackDeadline = BigInt((readJsonSafe(JOURNAL_PATH) || {}).ackDeadline || 0);
+  let sawPendingAck = false;
   for (let w = 0; w < 900; w++) {
     const { block, channel } = await stage('channel-snapshot', () => rt.snapshot(channelId));
     if (channel && channel.state === 'Open') {
@@ -604,6 +631,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       break;
     }
     if (channel && channel.state === 'PendingAck') {
+      sawPendingAck = true;
       if (ackDeadline === 0n) {
         // Deadline recovery: snapshot field first, then the proven
         // ack window (openedAt + 600 blocks; three channels
@@ -661,6 +689,19 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     if (!j.snapshotCap) atomicWriteJson(JOURNAL_PATH, { ...j, snapshotCap: String(opened.snapshotCap) });
   }
   const journalAtOpen = readJsonSafe(JOURNAL_PATH) || {};
+  const outcomeTarget = {
+    ...target, operator: target.operator || journalAtOpen.operator || null,
+  };
+  if (sawPendingAck) {
+    // Proven PendingAck -> Open latency in blocks. Only recorded
+    // when this process observed PendingAck, so a resume that
+    // first sees Open after downtime does not fabricate latency.
+    recordMinerOutcome(outcomeTarget, 'ack-latency', 0, {
+      channelId: u8aToHex(channelId),
+      ackLatencyBlocks: Math.max(0,
+        Math.floor(Number(openedBlock) || 0) - Math.floor(Number(opened.openedAt) || 0)),
+    });
+  }
   recordAllowanceRatio(
     { ...target, operator: target.operator || journalAtOpen.operator || null },
     u8aToHex(channelId), opened.snapshotCap, opened.currentCap);
@@ -1072,6 +1113,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       throw new Error(`Miner calibration allowance (cap=${decision.capGnPerBlock} * maxDur=${channel.maxDuration}) cannot cover total_Gn=${totalGn}`);
     }
     if (decision.status === 'expired') {
+      recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+        channelId: u8aToHex(channelId),
+      });
       const j = readJsonSafe(JOURNAL_PATH) || {};
       atomicWriteJson(JOURNAL_PATH, { ...j, state: 'expired-open',
         channelId: u8aToHex(channelId), expiryBlock: String(decision.expiryBlock),
@@ -1202,6 +1246,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       const snap = await freshCloseSnapshot();
       return !!(snap?.channel && snap.channel.state !== 'Open');
     },
+    pollMs: 30_000,
+    watchdogMs: 180_000,
+    maxWatchdogEscalations: 2,
     log: (msg) => console.log(`   ${msg}`),
   });
   // Close delivery/reconciliation policy (batch slot2, 2026-12-24):
@@ -1234,13 +1281,21 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         break;
       }
       if (decision.category === 'miner-refusal') {
-        recordMinerOutcome(target, 'close-fail', totalGn);
+        recordMinerOutcome(outcomeTarget, 'close-fail', totalGn);
         banMiner(target.miner, 24 * 60);
         throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
       }
       const remainingBlocks = snap?.block !== undefined ? expiryBlock - BigInt(snap.block) : null;
-      if (decision.category === 'in-progress' || closeAttempt >= closeDeliveryBudget(remainingBlocks) ||
-          (remainingBlocks !== null && remainingBlocks <= 120n)) {
+      const deliveryBudget = closeDeliveryBudget(remainingBlocks);
+      const escalation = closeEscalationDecision({
+        category: decision.category,
+        remainingBlocks,
+        escalations: submitClose.watchdogEscalations,
+        maxEscalations: submitClose.maxWatchdogEscalations,
+        closeAttempt,
+        deliveryBudget,
+      });
+      if (escalation.action === 'poll-expiry') {
         const label = decision.category === 'in-progress'
           ? 'miner close in progress'
           : 'close outcome unknown near expiry / delivery budget exhausted';
@@ -1250,27 +1305,49 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         const pollBudgetMs = remainingBlocks !== null && remainingBlocks > 0n
           ? Math.min(2 * 60 * 60 * 1000, Number(remainingBlocks) * 2500 + 5 * 60 * 1000)
           : 30 * 60 * 1000;
+        console.log(`   [close] ${escalation.reason}; polling expiry+grace (escalations=${submitClose.watchdogEscalations}/${submitClose.maxWatchdogEscalations})...`);
         const polled = await pollCloseState({ maxPollMs: pollBudgetMs, label });
         if (polled.closed) {
           console.log(`   Channel is already ${polled.snap.channel.state} on-chain!`);
           settlement = { txHash: '(settled-by-miner)' };
           break;
         }
-        markCloseUnknown(`${label}; category=${decision.category}; ${decision.text.slice(0, 240)}`, polled.snap || snap);
+        const finalSnap = polled.snap || snap;
+        if (polled.expired ||
+            (finalSnap?.block !== undefined && BigInt(finalSnap.block) > expiryBlock)) {
+          recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+            channelId: u8aToHex(channelId),
+          });
+        }
+        markCloseUnknown(`${label}; category=${decision.category}; ${escalation.reason}; ${decision.text.slice(0, 240)}`, finalSnap);
         throw new Error(`Cooperative close outcome unknown [${decision.category}] past expiry+grace or poll budget — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)`);
       }
-      const polled = await pollCloseState({ maxPollMs: 30_000, label: 'reconciliation unknown, brief poll before resubmit' });
+      const escalationPollMs = escalation.action === 'poll-to-critical' &&
+          remainingBlocks !== null && remainingBlocks > 600n
+        ? Math.min(2 * 60 * 60 * 1000,
+            Number(remainingBlocks - 600n) * 2500 + 30_000)
+        : 30_000;
+      const polled = await pollCloseState({
+        maxPollMs: escalationPollMs,
+        label: escalation.action === 'poll-to-critical'
+          ? 'miner close in progress, polling to critical window before bounded resubmit'
+          : 'close escalation, brief poll before resubmit',
+      });
       if (polled.closed) {
         console.log(`   Channel is already ${polled.snap.channel.state} on-chain!`);
         settlement = { txHash: '(settled-by-miner)' };
         break;
       }
       if (polled.expired) {
-        markCloseUnknown(`reconciliation unknown past expiry+grace; ${decision.text.slice(0, 240)}`, polled.snap);
+        recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+          channelId: u8aToHex(channelId),
+        });
+        markCloseUnknown(`close escalation past expiry+grace; ${decision.text.slice(0, 240)}`, polled.snap);
         throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
+      if (escalation.countEscalation) submitClose.noteEscalation();
       scanFrom = closeScanFromBlock({ allowanceBlock: scanFrom, freshBlock: polled.snap?.block });
-      console.log(`   [close] resubmitting delivery ${closeAttempt + 1}/${closeDeliveryBudget(remainingBlocks)} with fresh scanFrom=${scanFrom} (remainingBlocks=${remainingBlocks})...`);
+      console.log(`   [close] resubmitting delivery ${closeAttempt + 1}/${deliveryBudget} with fresh scanFrom=${scanFrom} (remainingBlocks=${remainingBlocks}, escalations=${submitClose.watchdogEscalations}/${submitClose.maxWatchdogEscalations}; ${escalation.reason})...`);
     }
   }
 
@@ -1506,7 +1583,7 @@ async function main() {
       const fr = fresh.row;
       target.operator = fr.operator || target.operator;
       console.log(`[pre-sign] miner=${target.miner} operator=${fr.operator || target.operator || '?'} finishTier=${minerFinishTier({ ...fr, miner: target.miner }, loadMinerOutcomes())} third-party=yes calibration=ACTIVE on-chain cap=${target.cap_gflops} leaseLeft=${target.calibrationLeaseLeftBlocks} blocks queue waiting=${fr.waiting} in_progress=${fr.in_progress} free=${fr.capacity_free_slots} challenge=${challenge.ms}ms endpoint=${target.endpoint}`);
-      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, outcomes: loadMinerOutcomes(), ratioMode: 'expected' });
+      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, outcomes: loadMinerOutcomes(), ratioMode: 'expected', durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
       if (plan) console.log(`[job-plan] model=${plan.model} escrow~${plan.escrow} turnsFit=${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} singleTurnVoucher~${plan.singleTurnVoucher.toFixed(4)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
       console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${fr.in_progress} | free=${fr.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
       if (opts.dryRun) {

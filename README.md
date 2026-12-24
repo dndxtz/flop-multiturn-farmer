@@ -40,7 +40,7 @@
 Agent Vouchers = min(escrow, G_n processed × fixed price)
 ```
 
-The current proven recipe repeats a **~31k-token prompt as fresh context every turn**, adaptive **8-40 turns** (`max_tokens 8` + `/no_think`; allowance/window/tariff brakes stop weaker channels near the floor) inside a single escrow channel (**adaptive tiers `0.8 -> 0.96 -> 1.18 FLOP`**, chosen across tiers by finish tier + efficiency, jobs expecting **<0.18 voucher rejected**), runs up to **2 channels in parallel** by default, keeps a **5 FLOP balance reserve** untouched, and accumulates settled spend before claiming refill (default claim at estimated refill >=20 unless runway is short). That is what `supervisor.py` and bare `spend_multiturn.mjs` drive by default.
+The current proven recipe repeats a **~31k-token prompt as fresh context every turn**, adaptive **8-40 turns** (`max_tokens 8` + `/no_think`; allowance/window/tariff brakes stop weaker channels near the floor) inside a single escrow channel (**adaptive tiers `0.8 -> 0.96 -> 1.18 FLOP`**, chosen across tiers by finish tier + efficiency, jobs expecting **<0.18 voucher rejected**), runs up to **2 channels in parallel** by default (**one active/PendingAck/closing channel per operator**; parallel means different operators), keeps a **5 FLOP balance reserve** untouched, and accumulates settled spend before claiming refill (default claim at estimated refill >=20 unless runway is short). That is what `supervisor.py` and bare `spend_multiturn.mjs` drive by default.
 
 ### The agent loop (2026-12-23)
 
@@ -140,11 +140,12 @@ Selection is serving-first, announcement last:
 
 ### Highlights
 
-- **Proven recipe operation** — adaptive 8-40 repeat-prompt turns per channel, up to 2 workers in parallel by default, 5 FLOP reserve, refill claim accumulated to estimated >=20.
+- **Proven recipe operation** — adaptive 8-40 repeat-prompt turns per channel, up to 2 workers in parallel by default on **different operators**, 5 FLOP reserve, refill claim accumulated to estimated >=20.
 - **Fail-closed by design** — a write-ahead journal records every channel open before broadcast; an unproven outcome stops the farm instead of risking a second escrow.
 - **Miner allowance gate** — escrow only locks on miners whose allowance cap can settle the full recipe Gn inside the channel window, with close margin to spare.
 - **Self-reconciling faucet claims** — persisted nonce/receipt, exact `Retry-After` waits, and idempotent same-nonce re-POST reconciliation when receipt polling hits gateway errors.
 - **Live-offer probe, learned allowance ratio, 25s scan** — directory `signed_offer` is only an announcement: spend probes the mailbox of up to 5 supervisor-gated quality-band candidates (`--miner-candidates`) and defers force-open while a later candidate may hold a live signed offer, keeping deferred candidates as force-open fallback in gated order (strict single-miner never defers; no fallthrough outside the band). Allowance ratio is learned per miner/operator from proven `currentCap/snapshotCap` at channel Open (live ratios 16/32/40/48/60; `/32` is only the no-observation prior), median for ranking and highest observed for gates. Idle supervisor scans every 25s with a first-blocker rejection breakdown instead of sleeping 10 minutes through brief serving windows. Open transport stops rebroadcasting once the pool proves import (hash returned or 1013/1012), with only a 120s rescue / era-end rebroadcast.
+- **Operator diversification + restart-safe intent** — parallel slots may not stack on one operator: candidate bands carry at most one miner per operator, and tier selection excludes operators already active/PendingAck/closing in another slot. Before launching spend, supervisor persists `~/.flop/open-intent-wN.json` (`0600`, miner/operator/endpoint only) for the whole spend/resume, and a restarted supervisor also reads external spend cmdlines, so an orphan pre-journal spend still reserves its miner/operator (2026-12-25 restart race put two slots on the same miner). An external spend whose operator cannot be attributed fail-closes new opens. Recent close-expiry (ambiguous, no ban) demotes finish tier and penalizes efficiency for 24h; slow force-ack (>100 blocks, worse >300) is likewise priced until a later coop settle clears it.
 - **Checkpoint resume-turns** — verified turns and their transcript records are journaled before acknowledgement, so a crashed or restarted process rebuilds the Merkle accumulator, proves it matches the checkpoint root, and continues at the next turn on the same channel; any mismatch or miner-session loss falls back to allowance/close of the verified prefix instead of starting over or risking the prefix.
 - **No secrets in the repo** — address and paths are configuration; passphrase, keystore, journals, and claim state stay local with `0600` permissions.
 
@@ -155,10 +156,10 @@ Selection is serving-first, announcement last:
 | Prompt | ~31k tokens, repeated as fresh context each turn (`--prompt-tokens 31000 --repeat-prompt`, `/no_think`) |
 | Turns / output | Adaptive 8-40 turns default (`FLOP_MIN_TURNS` floor, `FLOP_TURNS` ceiling), `max_tokens 8` |
 | Escrow | Adaptive tiers `0.8 -> 0.96 -> 1.18 FLOP` per new channel (supervisor default; cross-tier finish-tier/efficiency choice, voucherEst >=0.18, must clear live `minEscrow`) |
-| Parallel / reserve | Up to 2 workers by default (parallel 3 unproven; set `FLOP_MAX_PARALLEL=3` explicitly), 5 FLOP reserve never spent on channels |
+| Parallel / reserve | Up to 2 workers by default, **max 1 active/PendingAck/closing channel per operator** (parallel 3 failed 0/3 on one operator 2026-12-25; opt in explicitly only with operator diversification), 5 FLOP reserve never spent on channels |
 | Verified `G_n` | qwen3-14b 1,145,044 Gn/turn at 31k prompt; 39 turns = **44,656,716 Gn** observed |
 | Vouchers | **0.893134 mint-proven for one 39-turn 14b channel** (2026-12-24); 8-turn 14b = 0.183207, 4b maxTurns=8 = 0.072803 and now below the default floor |
-| Miner gate | Serving gate + calibration ACTIVE on-chain + at least 4 substantive turns + voucherEst >=0.18 before any escrow locks |
+| Miner gate | Serving gate + calibration ACTIVE on-chain + at least 4 substantive turns + voucherEst >=0.18 before any escrow locks; escrow >=1.18 plans with **1800-block close buffer** (2400 window only if shrunken job still >=16 turns / >=0.30 voucher) |
 | Claim | Async faucet refill accumulated to estimated >=20 (runway/stale exceptions), same-nonce re-POST reconciliation (see §3) |
 
 > **These `G_n` and voucher figures are observed testnet results, not guarantees.** Metering, voucher, faucet, and fee rules can change; miner behavior, `minEscrow`, and calibration also affect results, and channels can still fail (see retired-cap0 below). This toolkit is not production software and has not been audited.
@@ -307,7 +308,8 @@ FLOP_ADDRESS=5YourOwnTestnetAddress... python3 supervisor.py
 | `FLOP_PASSPHRASE_FILE` | `~/.flop/passphrase` | Local passphrase file, read on this machine only. |
 | `FLOP_ESCROW_TIERS` | `0.8,0.96,1.18` | Adaptive escrow tiers (FLOP), ascending; cross-tier finish-tier/efficiency choice per new channel, voucherEst >=0.18. |
 | `FLOP_ESCROW` | — | Legacy single escrow tier (FLOP), honored when set explicitly and `FLOP_ESCROW_TIERS` is unset. |
-| `FLOP_MAX_PARALLEL` | `2` | Parallel workers, each with its own journal. Parallel 3 is unproven; opt in explicitly. |
+| `FLOP_MAX_PARALLEL` | `2` | Parallel workers, each with its own journal, **one channel per operator**. Parallel 3 is unproven and failed 0/3 when concentrated on one operator; opt in explicitly only with different operators. |
+| `FLOP_SKIP_SLOTS` | — | Comma-separated slots a manual watcher owns (e.g. `0`); supervisor leaves those journals untouched. Total concurrency is manual slot + active supervisor slots, still one channel per operator. |
 | `FLOP_RESERVE` | `5.0` | Balance reserve (FLOP) never spent on channels. |
 | `FLOP_TURNS` | `40` | Maximum (ceiling) turns per channel, integer `1–40`. Allowance/window/tariff brakes stop weaker channels earlier. |
 | `FLOP_MIN_TURNS` | `8` | Minimum (floor) turns the miner gate and offer filter require, integer `1–40`, must be ≤ `FLOP_TURNS`. Slow miners brake at ~this many turns and settle. |

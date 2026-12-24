@@ -79,3 +79,69 @@ test('readiness: near expiry or backoff budget exhausted submits anyway', () => 
     challengeOk: false, remainingBlocks: null, backoffAttempt: 0,
   }).action, 'backoff');
 });
+
+
+test('watchdog: hung SDK leg polls chain, throws coded timeout, cap stops spam', async () => {
+  let now = 0;
+  let calls = 0;
+  let closed = false;
+  const submit = createCloseDelivery({
+    closeFn: () => { calls++; return new Promise(() => {}); },
+    pollClosed: async () => closed,
+    pollMs: 30,
+    watchdogMs: 180,
+    maxWatchdogEscalations: 2,
+    sleep: async (ms) => { now += ms; await tick(); },
+    now: () => now,
+  });
+  await assert.rejects(submit(), (e) =>
+    e.code === 'CLOSE_DELIVERY_TIMEOUT' && e.watchdogEscalations === 1);
+  assert.equal(submit.watchdogEscalations, 1);
+  await assert.rejects(submit(), (e) =>
+    e.code === 'CLOSE_DELIVERY_TIMEOUT' && e.watchdogEscalations === 2);
+  assert.equal(calls, 2);
+  // Third delivery: cap exhausted, watchdog must not throw a
+  // third resubmit signal. It polls chain until closed.
+  const third = submit();
+  await tick();
+  closed = true;
+  assert.deepEqual(await third, { txHash: '(settled-by-miner)' });
+  assert.equal(calls, 3);
+  assert.equal(submit.watchdogEscalations, 2);
+});
+
+test('watchdog: chain closed at watchdog poll wins over timeout', async () => {
+  let now = 0;
+  let polls = 0;
+  const submit = createCloseDelivery({
+    closeFn: () => new Promise(() => {}),
+    pollClosed: async () => ++polls >= 2,
+    pollMs: 100,
+    watchdogMs: 180,
+    sleep: async (ms) => { now += ms; await tick(); },
+    now: () => now,
+  });
+  assert.deepEqual(await submit(), { txHash: '(settled-by-miner)' });
+  assert.equal(submit.watchdogEscalations, 0);
+});
+
+test('watchdog: caller-noted in-progress escalation shares the cap', async () => {
+  let now = 0;
+  let closed = false;
+  const submit = createCloseDelivery({
+    closeFn: () => new Promise(() => {}),
+    pollClosed: async () => closed,
+    pollMs: 30,
+    watchdogMs: 180,
+    maxWatchdogEscalations: 2,
+    sleep: async (ms) => { now += ms; await tick(); },
+    now: () => now,
+  });
+  assert.equal(submit.noteEscalation(), 1);
+  assert.equal(submit.noteEscalation(), 2);
+  assert.equal(submit.noteEscalation(), 2);
+  const pending = submit();
+  await tick();
+  closed = true;
+  assert.deepEqual(await pending, { txHash: '(settled-by-miner)' });
+});

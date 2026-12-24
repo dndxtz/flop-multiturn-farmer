@@ -47,6 +47,10 @@ Configuration is via environment variables — fill in your own:
   FLOP_MAX_PARALLEL      parallel workers (default: 2; parallel 3
                          is unproven and three ack failures can
                          lock three escrows at once)
+  FLOP_SKIP_SLOTS        comma slots to leave untouched, e.g. 0
+                         while a manual watcher owns journal-w0;
+                         other slots still farm (total concurrency
+                         = manual slot + active supervisor slots)
   FLOP_RESERVE           untouchable balance reserve (default: 5.0)
   FLOP_TURNS             maximum turns per channel (default: 40;
                          allowance/window/tariff brakes stop
@@ -86,6 +90,25 @@ PASSPHRASE_FILE = _env("FLOP_PASSPHRASE_FILE", f"{FLOP_DIR}/passphrase")
 ADDR = os.environ.get("FLOP_ADDRESS", "").strip()  # required, your own
 RESERVE = float(os.environ.get("FLOP_RESERVE", "5.0"))
 MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL", "2"))
+def parse_skip_slots_env(env, max_parallel):
+    """Slots a manual watcher owns; supervisor must not resume/open
+    them. Invalid or skip-everything values refuse to start."""
+    raw = str(env.get("FLOP_SKIP_SLOTS") or "").strip()
+    if not raw:
+        return frozenset()
+    slots = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part.isdigit():
+            raise SystemExit(f"FLOP_SKIP_SLOTS harus daftar slot dipisah koma, dapat: {raw!r}")
+        slot = int(part)
+        if not 0 <= slot < max_parallel:
+            raise SystemExit(f"FLOP_SKIP_SLOTS slot {slot} di luar 0..{max_parallel - 1}")
+        slots.add(slot)
+    if len(slots) >= max_parallel:
+        raise SystemExit("FLOP_SKIP_SLOTS tidak boleh melewati semua slot")
+    return frozenset(slots)
+SKIP_SLOTS = parse_skip_slots_env(os.environ, MAX_PARALLEL)
 def parse_escrow_tiers_env(env):
     """Adaptive escrow tiers: each new channel uses the lowest tier
     with a miner passing the full gate, so cheap miners are used at
@@ -191,6 +214,25 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--open-era-period", str(OPEN_ERA_PERIOD),
               "--open-tip-flop", OPEN_TIP_FLOP]
 CLOSE_MARGIN_BLOCKS = 900  # allowance must land before this window; proven safe margin 2026-12-24
+# Parallel3 failure 2026-12-25: a 39-turn escrow-1.18 channel on a
+# 2400-block window had allowance satisfied with ~1236 blocks left,
+# then a hung close delivery + repeated machine restarts consumed
+# the whole window and it expired unsettled. High-escrow jobs now
+# plan/brake with an 1800-block close buffer. On a 3600 window that
+# still fits the full 39/40-turn job; on 2400 it deliberately
+# shrinks the job (see short-duration floor below) instead of
+# betting 1.18 escrow + ~1.1 fee/tip on a clean close.
+HIGH_ESCROW_THRESHOLD = 1.18
+HIGH_ESCROW_CLOSE_MARGIN_BLOCKS = 1800
+HIGH_ESCROW_SHORT_DURATION_MIN_TURNS = 16
+HIGH_ESCROW_SHORT_DURATION_MIN_VOUCHER = 0.30
+def close_margin_for_tier(tier):
+    try:
+        return (HIGH_ESCROW_CLOSE_MARGIN_BLOCKS
+                if float(tier) >= HIGH_ESCROW_THRESHOLD
+                else CLOSE_MARGIN_BLOCKS)
+    except Exception:
+        return CLOSE_MARGIN_BLOCKS
 MIN_CHANNEL_DURATION = 1800  # 32-turn recipe: 1200 windows are too short and were dominated by broken-session operators (2026-12-23)
 # Candidate quality floors (soak 2026-12-24: three force-open ack
 # timeouts, escrow 3.16 locked, voucher 0). A gate-passing miner is
@@ -667,6 +709,51 @@ def _serving_risk_factor(m):
     offer_factor = 1.0 if signed else 0.70 if m.get("offerOnly") is False else 0.85
     return headroom * offer_factor
 
+def _close_expiry_risk(own, op, now_ms):
+    """Mirror closeExpiryRisk in lib/common.mjs. Own event needs
+    own coop after it; operator event is cleared by own or
+    operator coop after it."""
+    def recent(at):
+        return float(at or 0) > 0 and \
+            now_ms - float(at) < 24 * 3600_000
+    own_at = float(own.get("lastCloseExpiryAt") or 0)
+    op_at = float(op.get("lastCloseExpiryAt") or 0)
+    own_risk = bool(own.get("closeExpiries")) and recent(own_at) and \
+        not float(own.get("lastCoopAt") or 0) > own_at
+    op_risk = bool(op.get("closeExpiries")) and recent(op_at) and \
+        not float(own.get("lastCoopAt") or 0) > op_at and \
+        not float(op.get("lastCoopAt") or 0) > op_at
+    return own_risk or op_risk
+
+def _ack_latency_risk_blocks(own, op, now_ms):
+    """Worst force-ack latency blocks inside 24h, mirror
+    ackLatencyRiskBlocks in lib/common.mjs. Spend records
+    ackLatencies rows + lastAckLatencyBlocks; lastAckBlocks is
+    accepted for older/manual ledgers."""
+    def worst_for(entry, own_entry=None):
+        worst = 0.0
+        rows = entry.get("ackLatencies") or []
+        samples = [(r.get("blocks"), r.get("at"))
+                   for r in rows if isinstance(r, dict)]
+        if not samples:
+            samples = [(
+                entry.get("lastAckLatencyBlocks")
+                or entry.get("lastAckBlocks"),
+                entry.get("lastAckLatencyAt"))]
+        for blocks, at in samples:
+            b = float(blocks or 0)
+            t = float(at or 0)
+            if b <= 0 or t <= 0 or now_ms - t >= 24 * 3600_000:
+                continue
+            if float(entry.get("lastCoopAt") or 0) > t:
+                continue
+            if own_entry and \
+                    float(own_entry.get("lastCoopAt") or 0) > t:
+                continue
+            worst = max(worst, b)
+        return worst
+    return max(worst_for(own), worst_for(op, own))
+
 def _miner_history_factor(m, outcomes=None, now_ms=None):
     """Mirror of minerHistoryFactor in lib/common.mjs: inside a
     finish tier, scale by last cooperative Gn vs 16-turn 14b
@@ -687,8 +774,23 @@ def _miner_history_factor(m, outcomes=None, now_ms=None):
             and now_ms - float(op["lastFailAt"]) < 6 * 3600_000 \
             and not float(op.get("lastCoopAt") or 0) > float(op["lastFailAt"]):
         op_penalty = 0.25 if op_fails >= 2 else 0.5
+    # Close-expiry is ambiguous attribution (miner close stall, RPC
+    # and machine restarts all contributed on 2026-12-25), so it
+    # never bans. It still must hurt ranking for 24h: a proven
+    # settler whose last channel expired before coop-close is not
+    # the same risk as one whose last channel minted. A coop settle
+    # after the expiry clears the penalty.
+    expiry_penalty = 0.35 if _close_expiry_risk(own, op, now_ms) else 1.0
+    # Slow force-ack is operator load evidence even when it
+    # eventually acks: >100 blocks x0.75, >300 blocks x0.5 for 24h,
+    # cleared by a later coop settle. Ack deadline is 600 blocks;
+    # waiting most of it burns the close window too.
+    ack_blocks = _ack_latency_risk_blocks(own, op, now_ms)
+    ack_penalty = 0.5 if ack_blocks > 300 else \
+        0.75 if ack_blocks > 100 else 1.0
+    risk_penalty = op_penalty * expiry_penalty * ack_penalty
     if not own.get("coopSettles"):
-        return op_penalty
+        return max(0.1, min(1.0, risk_penalty))
     if float(own.get("lastCoopGn") or 0) > 0:
         gn_ref = float(own["lastCoopGn"])
     elif float(own.get("coopGn") or 0) > 0:
@@ -699,7 +801,7 @@ def _miner_history_factor(m, outcomes=None, now_ms=None):
     if own.get("ackTruncates") and float(own.get("lastAckTruncateAt") or 0) > 0 \
             and now_ms - float(own["lastAckTruncateAt"]) < 24 * 3600_000:
         factor *= 0.7
-    return max(0.1, min(1.0, factor * op_penalty))
+    return max(0.1, min(1.0, factor * risk_penalty))
 
 DEFAULT_ALLOWANCE_RATIO = 32
 
@@ -765,7 +867,8 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected"):
         if not gn_turn or cap_est <= 0 or eff_dur < MIN_CHANNEL_DURATION:
             return {"score": 0.0, "voucher": 0.0, "turns": 0,
                     "allowanceBlocks": 0}
-        allowance_gn = cap_est * max(0, eff_dur - CLOSE_MARGIN_BLOCKS)
+        allowance_gn = cap_est * max(
+            0, eff_dur - close_margin_for_tier(tier))
         # Recipe turn ceiling (FLOP_TURNS; live wrapper sets 40)
         # caps the job just like offer maxTurns does.
         turns = min(TURNS, int(allowance_gn // gn_turn))
@@ -782,6 +885,8 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected"):
         score = _serving_risk_factor(m) * _miner_history_factor(m, outcomes) * voucher / ((float(tier) + OPEN_FEE_EST) * hours)
         return {"score": score, "voucher": voucher, "turns": turns,
                 "allowanceBlocks": allowance_blocks, "capEst": cap_est,
+                "closeMarginBlocks": close_margin_for_tier(tier),
+                "effectiveDuration": eff_dur,
                 "allowanceRatio": allowance_ratio_estimate(m, outcomes, ratio_mode)}
     except Exception:
         return {"score": 0.0, "voucher": 0.0, "turns": 0,
@@ -791,8 +896,10 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None):
     """Gate penuh satu miner untuk satu tier escrow: ready, slot
     bebas, tidak diban, minEscrow <= tier, window maxDuration >= 1800
     (adaptif: 1800 hanya lolos bila formula allowance di bawah lolos
-    dengan margin tutup 900 yang sama; 1200 tetap ditolak),
-    dan allowance cap cukup: floor(cap_gflops/learned-ratio) * (maxDuration-900)
+    dengan margin tutup tier yang sama, 900 atau 1800 untuk
+    escrow >=1.18; 1200 tetap ditolak),
+    dan allowance cap cukup: floor(cap_gflops/learned-ratio) *
+    (maxDuration-closeMargin)
     >= targetGn min-turn. Miner murah window pendek TIDAK lolos,
     jadi tidak memicu tier rendah yang channel-nya expire."""
     try:
@@ -844,7 +951,8 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None):
         # Gate: at least 4 substantive turns of THIS model fit the
         # allowance window, or the old 16-turn Gn target passes.
         eff_dur = min(max_dur, 3600)
-        allowance_gn = allowance_cap_estimate(m, outcomes, "conservative") * max(0, eff_dur - CLOSE_MARGIN_BLOCKS)
+        allowance_gn = allowance_cap_estimate(m, outcomes, "conservative") * max(
+            0, eff_dur - close_margin_for_tier(tier))
         gn_per_turn = _gn_per_turn(m.get("model"))
         if not (gn_per_turn and allowance_gn >= gn_per_turn * 4
                 or allowance_gn >= GN_TARGET):
@@ -856,6 +964,15 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None):
         # tier (14b 8 turns = 0.183 passes; ambitiouslabs 4b
         # maxTurns=8 = 0.0728 idles instead of burning escrow).
         job = _job_efficiency(m, tier, outcomes, ratio_mode="conservative")
+        if float(tier) >= HIGH_ESCROW_THRESHOLD and eff_dur < 3600:
+            # Short high-escrow window: the 1800-block close buffer
+            # already shrank the job in _job_efficiency. Only take
+            # it when the shrunken job is still substantive; a
+            # 2400-window 8-turn/0.18 job at escrow1.18 is exactly
+            # the bad bet that expired unsettled on 2026-12-25.
+            return (job["turns"] >= HIGH_ESCROW_SHORT_DURATION_MIN_TURNS
+                    and job["voucher"]
+                    >= HIGH_ESCROW_SHORT_DURATION_MIN_VOUCHER)
         return job["turns"] >= 4 and job["voucher"] >= MIN_VOUCHER_EST
     except Exception:
         return False
@@ -911,10 +1028,25 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     if op_fail_recent and op_fails >= 2 and not op_coop_after_fail \
             and not own_coop_after_op_fail:
         return 0
+    # Close-expiry cap (ambiguous, no ban): the last channel with
+    # this miner/operator expired before coop-close inside 24h
+    # and nothing has minted since, so proven tiers cap at
+    # directory level 2. Very slow ack (>300 blocks) caps
+    # miner-proven 4 -> 3. Mirror capTier in lib/common.mjs.
+    def cap_tier(tier):
+        if tier <= 0:
+            return tier
+        capped = tier
+        if _close_expiry_risk(own, op, now_ms):
+            capped = min(capped, 2)
+        if _ack_latency_risk_blocks(own, op, now_ms) > 300:
+            capped = min(capped, 3)
+        return capped
     if own.get("coopSettles") and not session_failed:
-        return 4
+        return cap_tier(4)
     if op.get("coopSettles") and not session_failed:
-        return 2 if op_fail_recent and not op_coop_after_fail else 3
+        return cap_tier(
+            2 if op_fail_recent and not op_coop_after_fail else 3)
     v = m.get("vouchers") or {}
     try:
         if float(v.get("credited") or 0) > 0 and int(v.get("buyers") or 0) >= 100:
@@ -923,7 +1055,8 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
         pass
     return 0 if session_failed else 1
 
-def select_escrow_tier(miners, tiers, banned=()):
+def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
+                       exclude_operators=()):
     """Pilih tier+pool berdasarkan efisiensi lintas tier.
 
     Return (tier, pool_terurut, tier_kosong_di_bawah_tier_pilihan).
@@ -955,8 +1088,15 @@ def select_escrow_tier(miners, tiers, banned=()):
         return ft if ft >= 1 else 0
     candidates = []
     empty = []
+    excluded_miners = {str(x).lower() for x in exclude_miners if x}
+    excluded_ops = {str(x).lower() for x in exclude_operators if x}
     for tier in tiers:
-        pool = [m for m in miners if miner_passes_gate(m, tier, banned, outcomes)]
+        pool = [m for m in miners
+                if str(m.get("miner") or "").lower()
+                not in excluded_miners
+                and str(m.get("operator") or "").lower()
+                not in excluded_ops
+                and miner_passes_gate(m, tier, banned, outcomes)]
         # Recent session/close failure and operator ack cooldown
         # (tier <= 0) never enter the pool, even if they are the
         # only gate-passers: idle beats a proven non-acker.
@@ -1167,7 +1307,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None):
             "--max-duration", "3600", "--min-duration", "1800",
               "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(QUALITY_TARGET_TURNS * GN_PER_TURN),
-            "--close-margin-blocks", "900",
+            "--close-margin-blocks", str(close_margin_for_tier(escrow)),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
 def journal_escrow(slot):
@@ -1180,7 +1320,8 @@ def journal_escrow(slot):
         return ESCROW_TIERS[0]
 
 def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
-                             exclude=(), limit=OFFER_PROBE_CANDIDATES):
+                             exclude=(), exclude_operators=(),
+                             limit=OFFER_PROBE_CANDIDATES):
     """Ordered quality band for live-offer probing: same finish tier
     as the best miner and at least half its efficiency score, rotated
     by slot+attempt for parallel spread, capped at `limit`. Spend
@@ -1191,9 +1332,16 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
     if not pool:
         return []
     excluded = {str(x).lower() for x in exclude if x}
-    if excluded:
+    excluded_ops = {str(x).lower() for x in exclude_operators if x}
+    if excluded or excluded_ops:
+        # One active/PendingAck/closing channel per OPERATOR, not
+        # just per miner: parallel3 2026-12-25 put proof close +
+        # two force-open acks on tlaumonier-bc and all three failed
+        # together. Endpoint queue is not operator capacity.
         pool = [m for m in pool
-                if str(m.get("miner") or "").lower() not in excluded]
+                if str(m.get("miner") or "").lower() not in excluded
+                and str(m.get("operator") or "").lower()
+                not in excluded_ops]
         if not pool:
             return []
     outcomes = outcomes if outcomes is not None else load_miner_outcomes()
@@ -1218,11 +1366,25 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
               and miner_finish_tier(m, outcomes) >= 3
               and (best_score <= 0
                    or _job_efficiency(m, tier, outcomes)["score"] >= 0.5 * best_score)]
-    return (rotated + extras)[:max(1, int(limit))]
+    # Diversify the probe set itself: at most one candidate per
+    # operator, so a live-offer probe is not five doors into the
+    # same saturated backend. Unknown operator falls back to miner
+    # identity (still deduped, never assumed distinct capacity).
+    deduped = []
+    seen_ops = set()
+    for m in rotated + extras:
+        op_key = str(m.get("operator") or m.get("miner") or "").lower()
+        if op_key in seen_ops:
+            continue
+        seen_ops.add(op_key)
+        deduped.append(m)
+    return deduped[:max(1, int(limit))]
 
-def pick_from_pool(pool, tier, slot, attempt, outcomes=None, exclude=()):
-    band = candidate_band_from_pool(pool, tier, slot, attempt,
-                                    outcomes=outcomes, exclude=exclude)
+def pick_from_pool(pool, tier, slot, attempt, outcomes=None, exclude=(),
+                   exclude_operators=()):
+    band = candidate_band_from_pool(
+        pool, tier, slot, attempt, outcomes=outcomes, exclude=exclude,
+        exclude_operators=exclude_operators)
     return band[0] if band else None
 
 def other_slot_open_pending(slot):
@@ -1257,6 +1419,230 @@ def journal_state(slot):
         return j.get("state"), j.get("channelId")
     except Exception:
         return None, None
+
+def journal_record(slot):
+    try:
+        with open(journal_path(slot)) as f:
+            j = json.load(f)
+        return j if isinstance(j, dict) else None
+    except Exception:
+        return None
+
+def _journal_is_terminal(j):
+    return not j or j.get("state") in TERMINAL_FAIL_STATES or \
+        j.get("state") in ("dead", "settled")
+
+def open_intent_path(slot):
+    return f"{FLOP_DIR}/open-intent-w{slot}.json"
+
+def write_open_intent(slot, candidates, escrow=None):
+    """Persist pick intent BEFORE launching spend.
+
+    Restart race 2026-12-25: supervisor restarted while an orphan
+    W2 spend was pre-journal; the new supervisor's W1 saw no W2
+    journal miner and picked the same miner/operator. Journal
+    exclusion alone cannot cover pre-journal spends. The intent
+    file is written inside open_lock before the spend process
+    starts and kept for the whole spend, so a restarted supervisor
+    reserves every candidate miner/operator the orphan may open.
+    No secrets: miner/operator/endpoint/escrow only."""
+    rows = []
+    for m in candidates or []:
+        if isinstance(m, dict):
+            rows.append({"miner": m.get("miner"),
+                         "operator": m.get("operator"),
+                         "endpoint": m.get("endpoint")})
+        elif m:
+            rows.append({"miner": str(m), "operator": None,
+                         "endpoint": None})
+    payload = {"slot": slot, "supervisorPid": os.getpid(),
+               "createdAt": time.time(), "escrow": escrow,
+               "candidates": rows}
+    os.makedirs(FLOP_DIR, exist_ok=True)
+    path = open_intent_path(slot)
+    tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, indent=1)
+        f.flush(); os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return path
+
+def clear_open_intent(slot):
+    try:
+        os.unlink(open_intent_path(slot))
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+
+def read_open_intent(slot):
+    try:
+        with open(open_intent_path(slot)) as f:
+            j = json.load(f)
+        return j if isinstance(j, dict) else None
+    except Exception:
+        return None
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+def parse_spend_cmdline(raw):
+    """Parse a spend_multiturn cmdline (bytes NUL-separated or str)
+    into slot/journal/miners. Pure, for restart-race tests."""
+    if isinstance(raw, bytes):
+        parts = [p.decode(errors="replace")
+                 for p in raw.split(b"\0") if p]
+    else:
+        parts = str(raw or "").split()
+    if not any("spend_multiturn.mjs" in p for p in parts):
+        return None
+    out = {"slot": None, "journal": None, "miners": []}
+    i = 0
+    while i < len(parts):
+        p = parts[i]
+        nxt = parts[i + 1] if i + 1 < len(parts) else None
+        if p == "--slot" and nxt is not None:
+            try:
+                out["slot"] = int(nxt)
+            except Exception:
+                pass
+            i += 2; continue
+        if p == "--journal" and nxt:
+            out["journal"] = nxt
+            m = re.search(r"journal-w(\d+)\.json$", nxt)
+            if m and out["slot"] is None:
+                out["slot"] = int(m.group(1))
+            i += 2; continue
+        if p == "--miner" and nxt:
+            out["miners"].append(nxt)
+            i += 2; continue
+        if p == "--miner-candidates" and nxt:
+            out["miners"].extend(
+                x for x in nxt.split(",") if x)
+            i += 2; continue
+        i += 1
+    out["miners"] = list(dict.fromkeys(out["miners"]))
+    return out
+
+def external_spend_processes():
+    """Spend processes not parented by this supervisor.
+
+    A restarted supervisor must see orphan/manual spends even
+    before they write a journal; cmdline carries --miner /
+    --miner-candidates and --slot/--journal. Children of this
+    supervisor are excluded (their intent/journal already reserve
+    the operator, and counting them here would self-block)."""
+    out = []
+    if not os.path.isdir("/proc"):
+        return out
+    me = os.getpid()
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == me:
+            continue
+        try:
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                parsed = parse_spend_cmdline(f.read())
+            if not parsed:
+                continue
+            with open(f"/proc/{name}/stat") as f:
+                stat = f.read().rsplit(") ", 1)[-1].split()
+            ppid = int(stat[1])
+            if ppid == me:
+                continue
+            out.append({"pid": int(name), "ppid": ppid, **parsed})
+        except Exception:
+            continue
+    return out
+
+def reserved_miners_operators(slot, rows=None, external=None):
+    """Miners/operators other slots already own.
+
+    Sources, strongest first: nonterminal journals, persisted
+    open intents, and external spend cmdlines. Returns
+    (miners, operators, blockers). A blocker means an external
+    spend exists whose operator cannot be proven from intent,
+    journal, or the current directory rows: fail closed and do
+    not open until it finishes or becomes attributable."""
+    miners = set()
+    operators = set()
+    blockers = []
+    row_by_miner = {}
+    for m in rows or []:
+        if m.get("miner"):
+            row_by_miner[str(m["miner"]).lower()] = m
+    external = external_spend_processes() if external is None else external
+    external_slots = {p.get("slot") for p in external}
+    for s2 in range(8):
+        if s2 == slot:
+            continue
+        j = journal_record(s2)
+        if j and not _journal_is_terminal(j):
+            if j.get("miner"):
+                miners.add(str(j["miner"]).lower())
+            if j.get("operator"):
+                operators.add(str(j["operator"]).lower())
+        intent = read_open_intent(s2)
+        if intent:
+            journal_active = bool(j and not _journal_is_terminal(j))
+            active = (
+                s2 in external_slots
+                or _pid_alive(intent.get("supervisorPid"))
+                or journal_active)
+            if active:
+                for c in intent.get("candidates") or []:
+                    if c.get("miner"):
+                        miners.add(str(c["miner"]).lower())
+                    if c.get("operator"):
+                        operators.add(str(c["operator"]).lower())
+            elif time.time() - float(intent.get("createdAt") or 0) > 900:
+                # Supervisor died before launch, no orphan spend,
+                # journal terminal/absent: stale intent must not
+                # reserve an operator forever.
+                clear_open_intent(s2)
+    for p in external:
+        if p.get("slot") == slot:
+            continue
+        proc_miners = [str(x).lower() for x in p.get("miners") or []]
+        miners.update(proc_miners)
+        known_ops = set()
+        for miner in proc_miners:
+            row = row_by_miner.get(miner)
+            if row and row.get("operator"):
+                known_ops.add(str(row["operator"]).lower())
+            j = journal_record(p.get("slot")) \
+                if p.get("slot") is not None else None
+            if j and str(j.get("miner") or "").lower() == miner \
+                    and j.get("operator"):
+                known_ops.add(str(j["operator"]).lower())
+            intent = read_open_intent(p.get("slot")) \
+                if p.get("slot") is not None else None
+            for c in (intent or {}).get("candidates") or []:
+                if str(c.get("miner") or "").lower() == miner \
+                        and c.get("operator"):
+                    known_ops.add(str(c["operator"]).lower())
+        operators.update(known_ops)
+        if proc_miners and not known_ops:
+            blockers.append(
+                f"external spend pid={p.get('pid')} slot={p.get('slot')} "
+                "operator unknown")
+        if not proc_miners:
+            blockers.append(
+                f"external spend pid={p.get('pid')} slot={p.get('slot')} "
+                "miner unknown")
+    return miners, operators, blockers
 
 def record_channel_failure(slot, reason, channel_id=None):
     """Count a terminal channel failure toward the circuit
@@ -1310,10 +1696,15 @@ class RepickMiner(Exception):
     open_lock; re-pick from a fresh directory, no escrow moved."""
 
 def worker(slot):
+    if slot in SKIP_SLOTS:
+        log(f"w{slot} skipped via FLOP_SKIP_SLOTS; manual watcher owns this journal")
+        while True:
+            time.sleep(3600)
     attempt = 0
     tier_offset = 0  # offer-failure escalation, see next_tier_offset
     while True:
         attempt += 1
+        spend_thread = None
         try:
             st = load_state()
             if slot >= int(st.get("maxParallel", 1)):
@@ -1332,7 +1723,20 @@ def worker(slot):
                 # Resume close segera; journal lama slot0 tanpa --journal custom
                 cmd = spend_cmd(slot) if pending == journal_path(slot) else \
                     ["node", "spend_multiturn.mjs", *spend_args()]
-                ec, text = run_segment(f"resume-w{slot}", cmd, timeout=3600)
+                # Persist operator reservation for the whole resume
+                # spend: if this supervisor dies, the orphan resume
+                # still blocks other slots from its operator.
+                jr = journal_record(slot) or {}
+                write_open_intent(slot, [{
+                    "miner": jr.get("miner"),
+                    "operator": jr.get("operator"),
+                    "endpoint": jr.get("endpoint"),
+                }], escrow=jr.get("escrow"))
+                try:
+                    ec, text = run_segment(
+                        f"resume-w{slot}", cmd, timeout=3600)
+                finally:
+                    clear_open_intent(slot)
                 r = parse_spend(text); r.update({"kind": "resume", "slot": slot, "exit": ec})
                 settled = (bool(r["settleTx"]) and ec == 0
                            and r.get("verifyVerdict") == "settled-verified"
@@ -1391,6 +1795,8 @@ def worker(slot):
             escrow = ESCROW_TIERS[0]
             chosen_miner = None
             chosen_candidates = []
+            chosen_rows = []
+            data = []
             try:
                 data = fetch_miners()
                 try:
@@ -1400,7 +1806,16 @@ def worker(slot):
                 now_ms = time.time() * 1000
                 banned = {k.lower() for k, v in bans.items()
                           if isinstance(v, (int, float)) and v > now_ms}
-                tier, pool, skipped = select_escrow_tier(data, ESCROW_TIERS[tier_offset:], banned)
+                reserved_miners, reserved_ops, blockers = \
+                    reserved_miners_operators(slot, rows=data)
+                if blockers:
+                    log(f"w{slot} open ditahan: {'; '.join(blockers)}; "
+                        f"scan lagi {SCAN_INTERVAL_SECONDS}s")
+                    time.sleep(SCAN_INTERVAL_SECONDS); continue
+                tier, pool, skipped = select_escrow_tier(
+                    data, ESCROW_TIERS[tier_offset:], banned,
+                    exclude_miners=reserved_miners,
+                    exclude_operators=reserved_ops)
                 ready = [m for m in data if m.get("ready") and not m.get("gasPaused")]
                 lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
                 if tier is None:
@@ -1414,21 +1829,24 @@ def worker(slot):
                             "reject": breakdown})
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
                 escrow = tier
-                other_miners = [journal_miner(s2) for s2 in range(8)
-                                if s2 != slot]
-                band = candidate_band_from_pool(pool, tier, slot, attempt,
-                                                exclude=other_miners)
+                band = candidate_band_from_pool(
+                    pool, tier, slot, attempt,
+                    exclude=reserved_miners,
+                    exclude_operators=reserved_ops)
                 if not band:
                     log(f"w{slot} quality band habis / miner dipakai slot lain; "
                         f"scan lagi {SCAN_INTERVAL_SECONDS}s")
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
                 pick = band[0]
-                chosen_candidates = [m.get("miner") for m in band if m.get("miner")]
+                chosen_rows = [m for m in band if m.get("miner")]
+                chosen_candidates = [m.get("miner") for m in chosen_rows]
                 chosen_miner = pick.get("miner")
                 skip_note = (f"tier {skipped} dilewati: 0 miner lolos gate; "
                              if skipped else "")
                 log(f"w{slot} escrow tier {escrow} dipilih; {skip_note}"
-                    f"miner {pick.get('endpoint')} minEscrow={pick.get('minEscrowFlop')} "
+                    f"miner {pick.get('endpoint')} operator={pick.get('operator')} "
+                    f"reservedOps={sorted(reserved_ops)} "
+                    f"minEscrow={pick.get('minEscrowFlop')} "
                     f"cap={pick.get('cap_gflops')} maxDur={pick.get('maxDurationSeconds')} "
                     f"eff={_job_efficiency(pick, escrow)['score']:.4f} "
                     f"voucherEst={_job_efficiency(pick, escrow)['voucher']:.4f} "
@@ -1436,29 +1854,42 @@ def worker(slot):
                     f"offerProbe={len(chosen_candidates)} kandidat "
                     f"({len(pool)} miner lolos gate tier {escrow})")
             except Exception as e:
-                # Pasar tak terbaca: coba tier terendah tanpa pin miner;
-                # filter spend tetap enforce minEscrow/offer sebelum lock.
-                log(f"w{slot} miner gate check gagal ({e}); coba tier terendah {escrow} via filter spend")
+                # Fail closed: an unreadable directory/gate must not
+                # launch an unpinned spend that can land on another
+                # slot's operator. Announcement is not capacity, and
+                # an exception is not a pick.
+                log(f"w{slot} miner gate check gagal ({e}); "
+                    f"tidak open, scan lagi {SCAN_INTERVAL_SECONDS}s")
+                time.sleep(SCAN_INTERVAL_SECONDS); continue
             # Reserve gate + stagger open
             with open_lock:
                 # Race recheck: both slots can pick the same miner
-                # before either journal is written (2026-12-24 m11
-                # picked by w0+w1). Inside the lock the other
-                # slot's journal is authoritative; conflict means
+                # or operator before either journal is written
+                # (2026-12-24 m11 picked by w0+w1; 2026-12-25
+                # supervisor restart orphan W2 pre-journal, W1
+                # picked the same pale miner/operator). Inside the
+                # lock, journals + persisted intents + external
+                # spend cmdlines are authoritative; conflict means
                 # re-pick, never stack parallel channels on one
-                # miner.
-                other_journal_miners = {
-                    journal_miner(s2) for s2 in range(8) if s2 != slot}
-                if chosen_candidates:
-                    # Another slot may have confirmed one band member
-                    # while this worker waited for open_lock; never
-                    # probe/open a miner already serving our other slot.
-                    chosen_candidates = [c for c in chosen_candidates
-                                         if c not in other_journal_miners]
+                # miner or operator.
+                reserved_miners, reserved_ops, blockers = \
+                    reserved_miners_operators(slot, rows=data)
+                if blockers:
+                    raise RepickMiner("; ".join(blockers))
+                if chosen_rows:
+                    chosen_rows = [
+                        m for m in chosen_rows
+                        if str(m.get("miner") or "").lower()
+                        not in reserved_miners
+                        and str(m.get("operator") or "").lower()
+                        not in reserved_ops]
+                    chosen_candidates = [m.get("miner")
+                                         for m in chosen_rows]
                     if not chosen_candidates:
                         raise RepickMiner(chosen_miner or "band-exhausted")
                     chosen_miner = chosen_candidates[0]
-                elif chosen_miner and chosen_miner in other_journal_miners:
+                elif chosen_miner and (
+                        chosen_miner.lower() in reserved_miners):
                     raise RepickMiner(chosen_miner)
                 if other_slot_open_pending(slot) is not None:
                     raise RepickMiner("other-slot-open-pending")
@@ -1472,12 +1903,22 @@ def worker(slot):
                 else:
                     need_claim = False
                     log(f"w{slot} open channel balance={bal:.4f} reserve={RESERVE}")
+                    # Intent first, process second: a supervisor
+                    # restart after this point leaves an orphan spend
+                    # whose miner/operator reservation survives even
+                    # before its journal is written.
+                    write_open_intent(
+                        slot,
+                        chosen_rows or [{"miner": chosen_miner}],
+                        escrow=escrow)
                     # Jalankan spend di thread ini tapi lepas open_lock setelah
                     # journal confirmed terdeteksi oleh monitor thread.
                     proc_holder = {}
                     def run_spend():
                         proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow, candidates=chosen_candidates), timeout=5400)
-                    t = threading.Thread(target=run_spend, daemon=True); t.start()
+                    t = threading.Thread(target=run_spend, daemon=True)
+                    spend_thread = t
+                    t.start()
                     # Tunggu journal confirmed / proses selesai sebelum open
                     # berikutnya, tanpa batas waktu: melepas lock saat open
                     # outcome belum terbukti melanggar invariant nonce
@@ -1518,6 +1959,7 @@ def worker(slot):
                     time.sleep(300)
                 continue
             t.join()
+            clear_open_intent(slot)
             ec, text = proc_holder["res"]
             r = parse_spend(text); r.update({"kind": "spend", "slot": slot, "exit": ec,
                 "recipe": f"30k-repeat-{MIN_TURNS}-{TURNS}turn-max8"})
@@ -1558,9 +2000,13 @@ def worker(slot):
                                    journal_state(slot)[1])
             time.sleep(300)
         except RepickMiner:
+            if spend_thread is None or not spend_thread.is_alive():
+                clear_open_intent(slot)
             log(f"w{slot} pick dipakai slot lain di open_lock; re-pick {SCAN_INTERVAL_SECONDS}s")
             time.sleep(SCAN_INTERVAL_SECONDS)
         except Exception as e:
+            if spend_thread is None or not spend_thread.is_alive():
+                clear_open_intent(slot)
             log(f"w{slot} error: {e!r}"); time.sleep(120)
 
 def main():
@@ -1588,9 +2034,10 @@ def main():
         st["escrow"] = ESCROW_TIERS[0]  # tier terendah; per-channel bisa naik adaptif
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8")
+    active_slots = [i for i in range(MAX_PARALLEL) if i not in SKIP_SLOTS]
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
-    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(MAX_PARALLEL)]
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in active_slots]
     for t in threads: t.start()
     for t in threads: t.join()
 
