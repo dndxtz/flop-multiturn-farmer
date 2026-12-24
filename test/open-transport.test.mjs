@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { execFile } from 'node:child_process';
 import {
   prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence,
 } from '../lib/open-transport.mjs';
@@ -329,4 +330,31 @@ test('makeOpenEvidence: unfinalized height is rescanned after reorg, events fail
   out = await evidence();
   assert.equal(out.channelId, channelId);
   assert.equal(out.txStatus, 'in_block');
+});
+
+
+test('withTimeout timer keeps event loop alive: hung evidence in bare process still times out', async () => {
+  // Regression: timer.unref() let Node exit silently (code 0, no
+  // output) when the only pending work was a hung evidence promise
+  // plus the timeout timer. In-process tests cannot see this --
+  // the test runner holds the loop open -- so spawn a bare child.
+  const libUrl = new URL('../lib/open-transport.mjs', import.meta.url).href;
+  const script = `
+    import { broadcastSignedOpen } from ${JSON.stringify(libUrl)};
+    const prepared = { txHash: '0x' + 'ab'.repeat(32), accountNonce: 70n,
+      eraBirth: 1000n, eraPeriod: 64n, bytes: new Uint8Array([1]) };
+    const out = await broadcastSignedOpen({
+      prepared,
+      submitters: [{ name: 'https', submit: async () => prepared.txHash }],
+      evidence: () => new Promise(() => {}),
+      pollMs: 10, rebroadcastMs: 10_000, evidenceTimeoutMs: 30, maxMs: 120,
+    });
+    console.log('OUTCOME=' + out.outcome);
+  `;
+  const { stdout, code } = await new Promise((resolve) => {
+    execFile(process.execPath, ['--input-type=module', '-e', script],
+      { timeout: 10_000 }, (err, stdout) => resolve({ stdout, code: err?.code ?? 0 }));
+  });
+  assert.equal(code, 0);
+  assert.match(stdout, /OUTCOME=unknown/);
 });
