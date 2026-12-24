@@ -224,7 +224,7 @@ test('farm state persists pendingOpen + stopReason; resume must reconcile first'
 
 import {
   ALLOWANCE_SAFE_BLOCKS, allowanceBudgetBlocks, allowanceCapTargetGn,
-  allowanceDecision, closeFailureDecision, closeScanFromBlock,
+  allowanceDecision, closeDeliveryBudget, closeFailureDecision, closeScanFromBlock, CLOSE_MARGIN_BLOCKS,
   effectiveTurnTarget, formatChannelWindow,
   preTurnCapDecision, shouldBanMinerForCloseFailure,
 } from '../lib/guard.mjs';
@@ -263,21 +263,21 @@ test('close scan starts at fresh Open snapshot, not old allowance block', () => 
   assert.equal(closeScanFromBlock({ allowanceBlock: 1894679n, freshBlock: null }), 1894679n);
 });
 
-test('allowance-safe turn target fits cap x 650 blocks (observed channels)', () => {
-  assert.equal(ALLOWANCE_SAFE_BLOCKS, 650n);
-  assert.equal(allowanceCapTargetGn(8390n), 5_453_500n);
-  assert.equal(allowanceCapTargetGn(7419n), 4_822_350n);
+test('allowance-safe turn target fits cap x 1500 blocks (observed channels)', () => {
+  assert.equal(ALLOWANCE_SAFE_BLOCKS, 1500n);
+  assert.equal(allowanceCapTargetGn(8390n), 12_585_000n);
+  assert.equal(allowanceCapTargetGn(7419n), 11_128_500n);
   // Observed averages: 9,134,131/25 and 8,771,883/24.
-  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 8390n, avgGnPerTurn: 365_365n }), 14);
-  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 7419n, avgGnPerTurn: 365_495n }), 13);
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 8390n, avgGnPerTurn: 365_365n }), 25);
+  assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 7419n, avgGnPerTurn: 365_495n }), 25);
   assert.equal(effectiveTurnTarget({ requestedTurns: 25, capGnPerBlock: 0n, avgGnPerTurn: 365_365n }), 25);
 });
 
-test('pre-turn brake stops before exceeding cap x 650, not cap x 1200', () => {
-  const stop = preTurnCapDecision({ turnsOk: 14, totalGn: 5_100_000n, snapshotCap: 8390n, currentCap: 9000n });
+test('pre-turn brake stops before exceeding cap x 1500', () => {
+  const stop = preTurnCapDecision({ turnsOk: 34, totalGn: 12_400_000n, snapshotCap: 8390n, currentCap: 9000n });
   assert.equal(stop.stop, true);
   assert.equal(stop.capGnPerBlock, 8390n);
-  assert.equal(stop.targetGn, 5_453_500n);
+  assert.equal(stop.targetGn, 12_585_000n);
   const go = preTurnCapDecision({ turnsOk: 13, totalGn: 4_700_000n, snapshotCap: 8390n, currentCap: 8390n });
   assert.equal(go.stop, false);
   assert.equal(preTurnCapDecision({ turnsOk: 0, totalGn: 0n, snapshotCap: 8390n }).stop, false);
@@ -488,4 +488,14 @@ test('dynamic allowance brake: near-expiry and short window brake earlier', () =
     safeBlocks: 1750n, openedAt: 1000n, maxDuration: 1800n,
     currentBlock: 1100n, closeMarginBlocks: 650n,
   }), { budgetBlocks: 1150n, budgetSource: 'window' });
+});
+
+
+test('safe defaults: close margin 900, close delivery budget by remaining lifetime', () => {
+  assert.equal(CLOSE_MARGIN_BLOCKS, 900n);
+  assert.equal(closeDeliveryBudget(2102n), 8); // boarders13p2 margin: absorbs session/close 502 resubmits
+  assert.equal(closeDeliveryBudget(301n), 8);
+  assert.equal(closeDeliveryBudget(300n), 5);
+  assert.equal(closeDeliveryBudget(146n), 5); // near-expiry: poll, do not spam close
+  assert.equal(closeDeliveryBudget(null), 5);
 });

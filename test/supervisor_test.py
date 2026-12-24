@@ -381,7 +381,9 @@ class SupervisorStateTest(unittest.TestCase):
         # serving model at 8 turns of that model.
         self.assertEqual(args[args.index("--target-gn") + 1], "18320704")
         self.assertEqual(args[args.index("--max-duration") + 1], "3600")
-        self.assertEqual(args[args.index("--min-duration") + 1], "1200")
+        self.assertEqual(args[args.index("--min-duration") + 1], "1800")
+        self.assertEqual(args[args.index("--safe-blocks") + 1], "1500")
+        self.assertEqual(args[args.index("--close-margin-blocks") + 1], "900")
 
 
     def test_serving_gate_queue_calibration_third_party(self):

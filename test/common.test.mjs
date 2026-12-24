@@ -769,10 +769,11 @@ test('journal decision resumes PendingAck force-open channel', async () => {
 
 test('miner ranking by voucher per fee per allowance-hour', () => {
   // Supersedes the fewer-turns-to-target ranking (2026-12-23
-  // efficiency patch): with observed Gn/turn, this 8b fits
-  // 13 turns / 8.73M Gn / voucher 0.1745 in 1658 allowance
-  // blocks, the 14b fits 7 turns / 8.02M Gn / voucher 0.1603
-  // in 1603 blocks. Same escrow+fee, similar slot time, more
+  // efficiency patch): with the safe 900-block close margin on a
+  // 2400 window, this 8b fits 11 turns / 7.38M Gn / voucher
+  // 0.1477 in ~1403 allowance blocks, the 14b fits 6 turns /
+  // 6.87M Gn / voucher 0.1374 in ~1374 blocks. Same escrow+fee,
+  // similar slot time, more
   // voucher from the 8b, so efficiency ranks it first despite
   // more ack chances (checkpoint settle still mints partial).
   const rows = [
@@ -781,7 +782,7 @@ test('miner ranking by voucher per fee per allowance-hour', () => {
   ];
   assert.ok(jobEfficiencyScore(rows[0], { escrow: 0.69 }) >
     jobEfficiencyScore(rows[1], { escrow: 0.69 }));
-  const ranked = filterAndRankMiners(rows, { maxEscrow: 0.69, targetGn: 8671664 });
+  const ranked = filterAndRankMiners(rows, { maxEscrow: 0.69, targetGn: 7_500_000 });
   assert.deepEqual(ranked.map((m) => m.miner), ['5EightB', '5FourteenB']);
 });
 
@@ -899,4 +900,14 @@ test('history factor: ack-truncated settle ranks below full settle in same tier'
   ], { maxEscrow: 1.18, targetGn: 18320704, maxDuration: 3600,
     minDuration: 1200, closeMarginBlocks: 650, outcomes });
   assert.deepEqual(ranked.map((m) => m.miner), ['5Full', '5Cut']);
+});
+
+
+test('safe defaults: spend args carry close margin 900 / safe-blocks 1500 / era256 tip0.25', () => {
+  const opts = parseSpendArgs([]);
+  assert.equal(opts.safeBlocks, 1500);
+  assert.equal(opts.closeMarginBlocks, 900);
+  assert.equal(opts.minDuration, 1800);
+  assert.equal(opts.openEraPeriod, 256);
+  assert.equal(opts.openTipFlop, 0.25);
 });
