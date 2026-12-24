@@ -31,6 +31,15 @@ class SupervisorStateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.sup = load_supervisor(self.tmp)
+        # Default fixture operator is a proven cooperative settler
+        # (finishTier 3): unknown miners are capped at escrow 0.8
+        # since the 2026-12-24 ack-timeout soak, and most tier
+        # tests are about efficiency, not the unknown rule. Tests
+        # for unknown/finish-group behavior overwrite this file.
+        import json as _json
+        with open(os.path.join(self.tmp, "miner-outcomes.json"), "w") as f:
+            _json.dump({"miners": {},
+                        "operators": {"test-op": {"coopSettles": 2}}}, f)
 
     def test_save_load_roundtrip(self):
         self.sup.save_state({"maxParallel": 3, "lastVoucherTotal": 0.5})
@@ -273,8 +282,10 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertTrue(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
         # Same cap at 2400 passes (margin unchanged at 650).
         self.assertTrue(gate(self._miner("m2400lo", 0.45, cap=211286, max_dur=2400), 0.69))
-        # 1200 passes only with huge cap: floor(660175/32)*550 >= target.
-        self.assertTrue(gate(self._miner("m1200", 0.45, cap=660175, max_dur=1200), 0.69))
+        # 1200 never passes, even with huge cap: MIN_CHANNEL_DURATION
+        # is 1800 and the gate must enforce it (2026-12-24 pick was
+        # maxDur 1200 voucherEst 0.0109 through a 1200 gate floor).
+        self.assertFalse(gate(self._miner("m1200", 0.45, cap=660175, max_dur=1200), 0.69))
         self.assertFalse(gate(self._miner("m1200lo", 0.45, cap=200000, max_dur=1200), 0.69))
 
     def test_gate_duration_capped_at_recipe_3600(self):
@@ -466,12 +477,15 @@ class SupervisorStateTest(unittest.TestCase):
         cheap.update({"model": "qwen/qwen3-4b", "maxTurns": 12,
                       "operator": "amb-op"})
         dear = self._miner("bigDear", 1.15, cap=648699, max_dur=3600)
-        dear.update({"operator": "dear-op"})
+        dear.update({"operator": "dear-op",
+                     "vouchers": {"credited": 10, "buyers": 150}})
         tier, pool, skipped = self.sup.select_escrow_tier(
             [cheap, dear], (0.8, 0.96, 1.18))
         self.assertEqual(tier, 1.18)
         self.assertEqual(pool[0]["name"], "bigDear")
-        self.assertEqual(skipped, [])
+        # 0.96 pool is empty now: cheap is unknown (capped at 0.8)
+        # and dear's minEscrow 1.15 exceeds the tier.
+        self.assertEqual(skipped, [0.96])
 
     def test_finish_group_beats_efficiency_across_tiers(self):
         # Proven cooperative signer (finishTier 3 via outcomes
@@ -505,6 +519,90 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertAlmostEqual(self.sup._serving_risk_factor(m55_signed), 23 / 32)
         self.assertGreater(self.sup._job_efficiency(m55, 1.18)["score"],
                            self.sup._job_efficiency(boarders, 1.18)["score"])
+
+    def test_unknown_miner_capped_at_cheap_escrow(self):
+        # Soak 2026-12-24: ft1 unknown miners at escrow 1.18 both
+        # PendingAck to deadline, escrow locked, voucher 0. Unknown
+        # ack may only be probed at <=0.8; above that a proven or
+        # directory-credited miner is required. Idle beats burning.
+        import json as _json
+        with open(os.path.join(self.tmp, "miner-outcomes.json"), "w") as f:
+            _json.dump({"miners": {}, "operators": {}}, f)
+        unknown = self._miner("mUnknown", 0.10, cap=648699, max_dur=3600)
+        unknown.update({"operator": "unknown-op"})
+        tier, pool, _ = self.sup.select_escrow_tier(
+            [unknown], (0.8, 0.96, 1.18))
+        self.assertEqual(tier, 0.8)
+        tier, pool, _ = self.sup.select_escrow_tier([unknown], (1.18,))
+        self.assertIsNone(tier)
+        self.assertEqual(pool, [])
+        # Directory-credited (ft2) may take the high tier.
+        unknown["vouchers"] = {"credited": 10, "buyers": 150}
+        tier, pool, _ = self.sup.select_escrow_tier([unknown], (1.18,))
+        self.assertEqual(tier, 1.18)
+
+    def test_pick_rotates_only_inside_quality_band(self):
+        # Old pool[(slot+attempt) % len] rotation landed on the
+        # worst gate-passer. Rotation must stay within same finish
+        # tier + >=50% of best score.
+        best = self._miner("mBest", 0.10, cap=648699, max_dur=3600)
+        near = self._miner("mNear", 0.10, cap=600000, max_dur=3600)
+        weak = self._miner("mWeak", 0.10, cap=130000, max_dur=2400)
+        pool = [best, near, weak]
+        picks = {self.sup.pick_from_pool(pool, 0.8, slot, attempt)["name"]
+                 for slot in range(2) for attempt in range(6)}
+        self.assertNotIn("mWeak", picks)
+        self.assertIn("mBest", picks)
+
+    def test_pick_excludes_miner_used_by_other_slot(self):
+        best = self._miner("mBest", 0.10, cap=648699, max_dur=3600)
+        near = self._miner("mNear", 0.10, cap=600000, max_dur=3600)
+        pool = [best, near]
+        pick = self.sup.pick_from_pool(
+            pool, 0.8, 1, 1, exclude=[best["miner"]])
+        self.assertEqual(pick["name"], "mNear")
+        self.assertIsNone(self.sup.pick_from_pool(
+            [best], 0.8, 1, 1, exclude=[best["miner"]]))
+
+    def test_spend_cmd_strict_miner_no_fallthrough(self):
+        cmd = self.sup.spend_cmd(0, miner="5" + "B" * 47, escrow=0.8)
+        self.assertIn("--strict-miner", cmd)
+        self.assertEqual(cmd[cmd.index("--miner") + 1], "5" + "B" * 47)
+        resume = self.sup.spend_cmd(1, escrow=1.18)
+        self.assertNotIn("--strict-miner", resume)
+
+    def test_parse_spend_strict_miner_flap_not_channel_failure(self):
+        r = self.sup.parse_spend(
+            "Strict miner 5abc did not pass the pre-sign serving gate "
+            "(third-party + calibration); no escrow opened, no fallthrough")
+        self.assertTrue(r["strictMinerFailed"])
+        self.assertFalse(self.sup.parse_spend("miner ack timed out")
+                         ["strictMinerFailed"])
+
+    def test_record_channel_failure_breaker_and_dedupe(self):
+        # Ack timeout on resume must count toward the breaker;
+        # same channel counted once even across restarts.
+        self.assertFalse(self.sup.record_channel_failure(
+            0, "resume terminal expired-open", "0xaaa"))
+        st = self.sup.load_state()
+        self.assertEqual(st["consecFail"], 1)
+        self.assertEqual(st["channelsFailed"], 1)
+        self.assertFalse(self.sup.record_channel_failure(
+            0, "resume terminal expired-open", "0xaaa"))
+        self.assertEqual(self.sup.load_state()["consecFail"], 1)
+        self.assertTrue(self.sup.record_channel_failure(
+            1, "resume terminal expired-open", "0xbbb"))
+        st = self.sup.load_state()
+        self.assertEqual(st["consecFail"], 0)  # reset on trip
+        self.assertGreater(st["stopUntil"], 0)
+        self.assertEqual(st["channelsFailed"], 2)
+
+    def test_gate_voucher_floor_rejects_tiny_job(self):
+        # voucherEst 0.01-class pick (2026-12-24 ubuntu-server):
+        # low cap + short window can never pay the open fee back.
+        tiny = self._miner("mTiny", 0.0, cap=90000, max_dur=1800)
+        tiny.update({"model": "qwen/qwen3-4b", "maxTurns": 8})
+        self.assertFalse(self.sup.miner_passes_gate(tiny, 1.18))
 
     def test_history_factor_ack_truncated_below_full_settle(self):
         now = 1_800_000_000_000

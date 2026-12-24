@@ -56,3 +56,30 @@ test('ack timeout journals expired-open terminal before exiting (no resume loop)
   assert.match(ackBlock, /ackTimeout/);
   assert.match(src, /closeDeliveryBudget\(remainingBlocks\)/);
 });
+
+test('audit: resume persists channelId+ackDeadline before continueChannel', () => {
+  // Main resume path must write proven identity to the journal:
+  // continueChannel reads ackDeadline from the journal file, and a
+  // restart during PendingAck must not lose it again.
+  const resumeAt = spend.lastIndexOf("jd.outcome === 'resume'");
+  const resumeBlock = spend.slice(resumeAt, resumeAt + 1400);
+  assert.match(resumeBlock, /atomicWriteJson\(JOURNAL_PATH/);
+  assert.match(resumeBlock, /state: 'confirmed'/);
+  assert.match(resumeBlock, /ackDeadline: String\(jd\.ackDeadline \|\| ev\.ackDeadline\)/);
+});
+
+test('audit: ack timeout records session-fail, bans miner, flags channelOpened', () => {
+  // Fresh + resume ack timeouts recorded nothing on 2026-12-24:
+  // three miners stayed unranked/unbanned and the candidate loop
+  // could have opened a second escrow after a fresh ack timeout.
+  const ackBlock = spend.slice(
+    spend.indexOf('miner ack timed out') - 400,
+    spend.indexOf('miner ack timed out') + 600);
+  assert.match(ackBlock, /recordMinerOutcome\(target, 'session-fail'\)/);
+  assert.match(ackBlock, /banMiner\(target\.miner, 6 \* 60\)/);
+  assert.match(ackBlock, /ackErr\.channelOpened = true/);
+  assert.match(ackBlock, /ackErr\.ackTimeout = true/);
+  // Deadline recovery when journal has none: snapshot, then
+  // openedAt + 600 ack window.
+  assert.match(spend, /ackDeadline recovered as openedAt\+600/);
+});

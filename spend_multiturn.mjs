@@ -534,7 +534,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   let remainingBlocks;
   // Force-opened channels sit in PendingAck until the miner forceAcks
   // (ackWindow 600 blocks); offer-opened channels are Open at once.
-  const ackDeadline = BigInt((readJsonSafe(JOURNAL_PATH) || {}).ackDeadline || 0);
+  let ackDeadline = BigInt((readJsonSafe(JOURNAL_PATH) || {}).ackDeadline || 0);
   for (let w = 0; w < 900; w++) {
     const { block, channel } = await stage('channel-snapshot', () => rt.snapshot(channelId));
     if (channel && channel.state === 'Open') {
@@ -544,6 +544,24 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       break;
     }
     if (channel && channel.state === 'PendingAck') {
+      if (ackDeadline === 0n) {
+        // Deadline recovery: snapshot field first, then the proven
+        // ack window (openedAt + 600 blocks; three channels
+        // 2026-12-24 matched exactly). Polling with unknown past
+        // the deadline burns the slot and hides the failure.
+        const snapDeadline = channel.ackDeadline
+          || channel.state?.pendingAck?.ackDeadline || null;
+        if (snapDeadline) ackDeadline = BigInt(snapDeadline);
+        else if (Number(channel.openedAt) > 0) {
+          ackDeadline = BigInt(channel.openedAt) + 600n;
+          console.log(`[force-ack] ackDeadline recovered as openedAt+600 = ${ackDeadline}`);
+        }
+        if (ackDeadline > 0n) {
+          const j = readJsonSafe(JOURNAL_PATH) || {};
+          atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed',
+            channelId: u8aToHex(channelId), ackDeadline: String(ackDeadline) });
+        }
+      }
       if (ackDeadline > 0n && block > ackDeadline) {
         // Terminal journal first: a PendingAck channel past its ack
         // deadline can never Open, and leaving state=confirmed made
@@ -555,7 +573,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           channelId: u8aToHex(channelId),
           ackTimeout: { ackDeadline: String(ackDeadline), atBlock: String(block),
             note: 'miner never acked; escrow locked until expireForceOpen, manual fee check + user approval only' } });
-        throw new Error(`miner ack timed out (PendingAck past ackDeadline ${ackDeadline}, block ${block}); escrow locked until expireForceOpen — journal expired-open, no futile resume`);
+        // Miner-attributed: never acked after escrow locked.
+        // Record + ban here so BOTH fresh and resume paths count
+        // it (resume ack timeouts recorded nothing on 2026-12-24,
+        // three miners stayed unranked/unbanned). Flags stop the
+        // candidate loop from opening a second escrow.
+        recordMinerOutcome(target, 'session-fail');
+        banMiner(target.miner, 6 * 60);
+        const ackErr = new Error(`miner ack timed out (PendingAck past ackDeadline ${ackDeadline}, block ${block}); escrow locked until expireForceOpen — journal expired-open, no futile resume`);
+        ackErr.channelOpened = true; ackErr.ackTimeout = true;
+        throw ackErr;
       }
       if (w % 30 === 0) console.log(`[force-ack] PendingAck block=${block} ackDeadline=${ackDeadline || 'unknown'}; waiting miner ack...`);
     } else if (channel && channel.state !== 'Open') {
@@ -1191,6 +1218,14 @@ async function main() {
       process.exit(EXIT_UNKNOWN);
     } else if (jd.outcome === 'resume') {
       const cp = resumeCheckpointDecision(journal, jd.channelId);
+      // Persist proven channel identity + ack deadline BEFORE
+      // continueChannel: it reads ackDeadline from the journal,
+      // and a restart during PendingAck otherwise loses it again
+      // (ackDeadline=unknown polling past deadline, 2026-12-24).
+      atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'confirmed',
+        channelId: jd.channelId,
+        ...(jd.ackDeadline || ev.ackDeadline
+          ? { ackDeadline: String(jd.ackDeadline || ev.ackDeadline) } : {}) });
       resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, operator: journal.operator || null, model: journal.model, endpoint: journal.endpoint, checkpoint: cp.mode === 'allowance_close' ? cp : null };
       console.log(`Channel ${jd.channelId} proven open — will resume ${resume.checkpoint ? 'allowance/close from checkpoint (no session-open)' : 'turns from journal seed'}.`);
     } else {

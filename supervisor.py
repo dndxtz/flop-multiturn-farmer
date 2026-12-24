@@ -185,6 +185,22 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--open-tip-flop", OPEN_TIP_FLOP]
 CLOSE_MARGIN_BLOCKS = 900  # allowance must land before this window; proven safe margin 2026-12-24
 MIN_CHANNEL_DURATION = 1800  # 32-turn recipe: 1200 windows are too short and were dominated by broken-session operators (2026-12-23)
+# Candidate quality floors (soak 2026-12-24: three force-open ack
+# timeouts, escrow 3.16 locked, voucher 0). A gate-passing miner is
+# not automatically worth escrow: the job must fit at least
+# 4 substantive turns and expect at least this voucher, and an
+# UNKNOWN miner
+# (finishTier 1: never acked+coop-settled with us, no directory
+# proof) may only be probed at the cheapest escrow, never 1.18.
+# Idle beats burning escrow on an unproven ack. Escape hatch for
+# operators who accept the gamble: FLOP_ALLOW_UNKNOWN_HIGH_ESCROW=1.
+MIN_VOUCHER_EST = 0.06
+UNKNOWN_MINER_MAX_ESCROW = 0.8
+ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
+    "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
+TERMINAL_FAIL_STATES = ("expired-open", "close-unknown",
+                        "closed-unverified", "retired-cap0",
+                        "retired-session")
 # Pre-sign SERVING gate (user rule 2026-12-23): "Check the miner
 # before you sign. Calibration active on-chain, waiting plus
 # in_progress low enough to finish, third-party miner. Announcement
@@ -385,6 +401,8 @@ def parse_spend(text):
         "closeFailed": "Cooperative close" in text and "failed" in text.lower(),
         "allowanceImpossible": "cannot cover total_Gn" in text,
         "allMinersFailed": "All candidate miners failed" in text,
+        "strictMinerFailed": "did not pass the pre-sign serving gate" in text
+            and "no escrow opened, no fallthrough" in text,
         "noMiners": "No ready miners" in text,
     }
 
@@ -670,7 +688,7 @@ def _job_efficiency(m, tier, outcomes=None):
         gn_turn = _gn_per_turn(m.get("model"))
         cap_est = int(m.get("cap_gflops") or 0) // 32
         eff_dur = min(int(m.get("maxDurationSeconds") or 0), 3600)
-        if not gn_turn or cap_est <= 0 or eff_dur < 1200:
+        if not gn_turn or cap_est <= 0 or eff_dur < MIN_CHANNEL_DURATION:
             return {"score": 0.0, "voucher": 0.0, "turns": 0,
                     "allowanceBlocks": 0}
         allowance_gn = cap_est * max(0, eff_dur - CLOSE_MARGIN_BLOCKS)
@@ -738,7 +756,7 @@ def miner_passes_gate(m, tier, banned=()):
         if float(m.get("minEscrowFlop", 9)) > tier:
             return False
         max_dur = int(m.get("maxDurationSeconds", 0))
-        if max_dur < 1200:
+        if max_dur < MIN_CHANNEL_DURATION:
             return False
         max_turns = m.get("maxTurns")
         if max_turns is not None and int(max_turns) < 4:
@@ -753,9 +771,17 @@ def miner_passes_gate(m, tier, banned=()):
         eff_dur = min(max_dur, 3600)
         allowance_gn = (int(m.get("cap_gflops") or 0) // 32) * max(0, eff_dur - CLOSE_MARGIN_BLOCKS)
         gn_per_turn = _gn_per_turn(m.get("model"))
-        if gn_per_turn and allowance_gn >= gn_per_turn * 4:
-            return True
-        return allowance_gn >= GN_TARGET
+        if not (gn_per_turn and allowance_gn >= gn_per_turn * 4
+                or allowance_gn >= GN_TARGET):
+            return False
+        # Job-quality floor: a 1200-window / voucherEst 0.0109 pick
+        # passed this gate on 2026-12-24 and tied up a slot for a
+        # job that could never pay its open fee back. Require at
+        # least 4 substantive turns and a minimum expected voucher
+        # at THIS tier (0.06 keeps the proven 4b 8-turn 0.0728 job
+        # class, rejects 0.01-class picks) before escrow counts.
+        job = _job_efficiency(m, tier)
+        return job["turns"] >= 4 and job["voucher"] >= MIN_VOUCHER_EST
     except Exception:
         return False
 
@@ -842,6 +868,13 @@ def select_escrow_tier(miners, tiers, banned=()):
     empty = []
     for tier in tiers:
         pool = [m for m in miners if miner_passes_gate(m, tier, banned)]
+        if not ALLOW_UNKNOWN_HIGH_ESCROW and tier > UNKNOWN_MINER_MAX_ESCROW:
+            # Unknown ack is a probe, not a 1.18 bet (2026-12-24:
+            # ft1 flpfyi + mowan233 both PendingAck to deadline at
+            # escrow 1.18). Proven/directory-credited miners only
+            # above the cheapest tier.
+            pool = [m for m in pool
+                    if miner_finish_tier(m, outcomes) >= 2]
         if not pool:
             empty.append(tier)
             continue
@@ -1007,11 +1040,95 @@ def journal_escrow(slot):
     except Exception:
         return ESCROW_TIERS[0]
 
+def pick_from_pool(pool, tier, slot, attempt, outcomes=None, exclude=()):
+    """Rotate ONLY inside the quality band: same finish tier as the
+    best miner and at least half its efficiency score. The old
+    pool[(slot+attempt) % len(pool)] rotation walked the whole
+    sorted pool and landed on the worst gate-passer (voucherEst
+    0.0109, maxDur 1200, 2026-12-24) while better miners sat at
+    the head. Parallel slots still spread across the band."""
+    if not pool:
+        return None
+    # Never stack parallel slots on one miner: a quality band of
+    # one made slot0+slot1 pick the identical miner (dry-run
+    # 2026-12-24), doubling ack/queue risk on one endpoint. The
+    # caller passes miners already in other slots' journals; an
+    # exhausted band returns None and the worker waits/re-picks.
+    excluded = {str(x).lower() for x in exclude if x}
+    if excluded:
+        pool = [m for m in pool
+                if str(m.get("miner") or "").lower() not in excluded]
+        if not pool:
+            return None
+    outcomes = outcomes if outcomes is not None else load_miner_outcomes()
+    best = pool[0]
+    best_ft = miner_finish_tier(best, outcomes)
+    best_score = _job_efficiency(best, tier, outcomes)["score"]
+    band = [m for m in pool
+            if miner_finish_tier(m, outcomes) == best_ft
+            and (best_score <= 0
+                 or _job_efficiency(m, tier, outcomes)["score"] >= 0.5 * best_score)]
+    if not band:
+        band = [best]
+    return band[(slot + attempt) % len(band)]
+
+def journal_miner(slot):
+    try:
+        with open(journal_path(slot)) as f:
+            j = json.load(f)
+        if j.get("state") in TERMINAL_FAIL_STATES or j.get("state") in ("dead", "settled"):
+            return None
+        return j.get("miner")
+    except Exception:
+        return None
+
+def journal_state(slot):
+    try:
+        with open(journal_path(slot)) as f:
+            j = json.load(f)
+        return j.get("state"), j.get("channelId")
+    except Exception:
+        return None, None
+
+def record_channel_failure(slot, reason, channel_id=None):
+    """Count a terminal channel failure toward the circuit
+    breaker, deduped by channelId so a supervisor restart between
+    the terminal journal write and this count cannot double-count
+    or lose it. Ack timeout on the RESUME path previously counted
+    nothing (consecFail stayed 0 through two ack fails and the
+    supervisor opened a replacement before any evaluation,
+    2026-12-24). Returns True when the breaker tripped."""
+    tripped = False
+    with state_lock:
+        st = load_state()
+        counted = st.get("countedFailureChannels") or []
+        if channel_id and channel_id in counted:
+            return False
+        if channel_id:
+            counted = (counted + [channel_id])[-50:]
+            st["countedFailureChannels"] = counted
+        st["channelsFailed"] = st.get("channelsFailed", 0) + 1
+        st["consecFail"] = st.get("consecFail", 0) + 1
+        if st["consecFail"] >= 2:
+            st["stopUntil"] = time.time() + 3600
+            st["consecFail"] = 0
+            tripped = True
+        save_state(st)
+    log(f"w{slot} channel failure counted ({reason})"
+        + ("; circuit breaker: pause opens 1 jam" if tripped else ""))
+    return tripped
+
 def spend_cmd(slot, miner=None, escrow=None):
     if escrow is None:
         escrow = journal_escrow(slot)
     cmd = ["node", "spend_multiturn.mjs", *spend_args(escrow), "--slot", str(slot), "--journal", journal_path(slot)]
-    if miner: cmd += ["--miner", miner]
+    if miner:
+        # Strict: the supervisor ranked THIS miner; spend fallthrough
+        # to an unranked miner invalidates the pick's gate/efficiency
+        # accounting (2026-12-24 pick ubuntu-server, actual
+        # ambitiouslabs, ack timeout). A strict pick that flaps out
+        # of the gate fails pre-open and the supervisor re-picks.
+        cmd += ["--miner", miner, "--strict-miner"]
     return cmd
 
 def worker(slot):
@@ -1058,15 +1175,20 @@ def worker(slot):
                 if r["allowanceImpossible"]:
                     log(f"w{slot} channel expired allowance impossible: clear journal")
                     run_segment(f"clear-w{slot}", cmd + ["--clear-pending", "--dry-run"], timeout=300)
-                    with state_lock:
-                        st = load_state()
-                        st["channelsFailed"] = st.get("channelsFailed", 0) + 1
-                        st["consecFail"] = st.get("consecFail", 0) + 1
-                        if st["consecFail"] >= 2:
-                            st["stopUntil"] = time.time() + 3600; st["consecFail"] = 0
-                            log("circuit breaker: pause opens 1 jam")
-                        save_state(st)
+                    record_channel_failure(slot, "allowance-impossible",
+                                           journal_state(slot)[1])
                     continue
+                jstate, jchannel = journal_state(slot)
+                if jstate in TERMINAL_FAIL_STATES or "ack timed out" in text:
+                    # Terminal resume failure (ack timeout / expired /
+                    # close-unknown): count it toward the breaker and
+                    # back off. The old path logged "retry 60s", the
+                    # journal was terminal so the next loop opened a
+                    # replacement, and consecFail never moved.
+                    record_channel_failure(
+                        slot, f"resume terminal {jstate or 'ack-timeout'}",
+                        jchannel)
+                    time.sleep(300); continue
                 log(f"w{slot} resume belum settle, retry 60s")
                 time.sleep(60); continue
             # Finality precheck (new opens only; pending resume above
@@ -1104,7 +1226,13 @@ def worker(slot):
                             "lowestMinEscrow": lowest, "ready": len(ready)})
                     time.sleep(600); continue
                 escrow = tier
-                pick = pool[(slot + attempt) % len(pool)]
+                other_miners = [journal_miner(s2) for s2 in range(8)
+                                if s2 != slot]
+                pick = pick_from_pool(pool, tier, slot, attempt,
+                                      exclude=other_miners)
+                if pick is None:
+                    log(f"w{slot} quality band habis / miner dipakai slot lain; tunggu 60s")
+                    time.sleep(60); continue
                 chosen_miner = pick.get("miner")
                 skip_note = (f"tier {skipped} dilewati: 0 miner lolos gate; "
                              if skipped else "")
@@ -1199,6 +1327,12 @@ def worker(slot):
             if r.get("pendingStop"):
                 log(f"w{slot} pending-channel guard (reader lag/paralel penuh), transient retry 180s")
                 time.sleep(180); continue
+            if r.get("strictMinerFailed"):
+                # Pick flapped out of the gate before any signature:
+                # no escrow moved, not a channel failure. Re-pick
+                # from a fresh directory at the same tier.
+                log(f"w{slot} strict pick flap pre-open, no escrow; re-pick 60s")
+                time.sleep(60); continue
             if r["allMinersFailed"] or r["noMiners"]:
                 tier_offset = next_tier_offset(tier_offset, ESCROW_TIERS)
                 log(f"w{slot} pre-open gagal (offer/miner) escrow={escrow}; "
@@ -1206,14 +1340,8 @@ def worker(slot):
                 time.sleep(120); continue
             if journal_pending(slot):
                 log(f"w{slot} spend gagal journal pending: loop resume"); continue
-            with state_lock:
-                st = load_state()
-                st["channelsFailed"] = st.get("channelsFailed", 0) + 1
-                st["consecFail"] = st.get("consecFail", 0) + 1
-                if st["consecFail"] >= 2:
-                    st["stopUntil"] = time.time() + 3600; st["consecFail"] = 0
-                    log("circuit breaker: pause opens 1 jam")
-                save_state(st)
+            record_channel_failure(slot, "spend terminal failure",
+                                   journal_state(slot)[1])
             time.sleep(300)
         except Exception as e:
             log(f"w{slot} error: {e!r}"); time.sleep(120)

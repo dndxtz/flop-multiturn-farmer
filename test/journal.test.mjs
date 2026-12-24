@@ -132,3 +132,19 @@ test('journal: close-unknown and expired-open are terminal for automated resume'
     assert.equal(journalDecision({ journal: j, channelId: j.channelId, channelState: 'open' }).outcome, 'terminal');
   }
 });
+
+test('journal: resume carries ackDeadline from evidence, journal fallback', () => {
+  // Resume PendingAck with ackDeadline=unknown polled past the
+  // deadline on 2026-12-24 because the decision dropped it.
+  const d = journalDecision({ journal: J, channelId: '0xcc',
+    channelState: 'pendingAck', ackDeadline: '1919370' });
+  assert.equal(d.outcome, 'resume');
+  assert.equal(d.ackDeadline, '1919370');
+  const fallback = journalDecision({
+    journal: { ...J, ackDeadline: '1919105' }, channelId: '0xcc',
+    channelState: 'pendingAck' });
+  assert.equal(fallback.ackDeadline, '1919105');
+  const none = journalDecision({ journal: J, channelId: '0xcc',
+    channelState: 'open' });
+  assert.equal(none.ackDeadline, null);
+});
