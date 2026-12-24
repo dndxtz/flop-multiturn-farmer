@@ -176,14 +176,14 @@ QUALITY_TARGET_TURNS = 16
 GN_TARGET = QUALITY_TARGET_TURNS * GN_PER_TURN
 SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--min-turns", str(MIN_TURNS), "--max-tokens", "8",
-              "--max-fee", "105", "--safe-blocks", "1750",
+              "--max-fee", "105", "--safe-blocks", "1500",
               "--prompt-tokens", "31000", "--repeat-prompt",
-              "--max-duration", "3600", "--min-duration", "1200",
+              "--max-duration", "3600", "--min-duration", "1800",
               "--max-parallel", str(MAX_PARALLEL),
-              "--target-gn", str(GN_TARGET), "--close-margin-blocks", "650",
+              "--target-gn", str(GN_TARGET), "--close-margin-blocks", "900",
               "--open-era-period", str(OPEN_ERA_PERIOD),
               "--open-tip-flop", OPEN_TIP_FLOP]
-CLOSE_MARGIN_BLOCKS = 650  # allowance must land before this window
+CLOSE_MARGIN_BLOCKS = 900  # allowance must land before this window; proven safe margin 2026-12-24
 MIN_CHANNEL_DURATION = 1800  # 32-turn recipe: 1200 windows are too short and were dominated by broken-session operators (2026-12-23)
 # Pre-sign SERVING gate (user rule 2026-12-23): "Check the miner
 # before you sign. Calibration active on-chain, waiting plus
@@ -698,8 +698,8 @@ def miner_passes_gate(m, tier, banned=()):
     """Gate penuh satu miner untuk satu tier escrow: ready, slot
     bebas, tidak diban, minEscrow <= tier, window maxDuration >= 1800
     (adaptif: 1800 hanya lolos bila formula allowance di bawah lolos
-    dengan margin tutup 650 yang sama; 1200 tetap ditolak),
-    dan allowance cap cukup: floor(cap_gflops/32) * (maxDuration-650)
+    dengan margin tutup 900 yang sama; 1200 tetap ditolak),
+    dan allowance cap cukup: floor(cap_gflops/32) * (maxDuration-900)
     >= targetGn min-turn. Miner murah window pendek TIDAK lolos,
     jadi tidak memicu tier rendah yang channel-nya expire."""
     try:
@@ -990,12 +990,12 @@ def spend_args(escrow=None, max_turns=None, min_turns=None):
     min_turns = MIN_TURNS if min_turns is None else min_turns
     return ["--escrow", str(escrow), "--turns", str(max_turns),
             "--min-turns", str(min_turns), "--max-tokens", "8",
-            "--max-fee", "105", "--safe-blocks", "1750",
+            "--max-fee", "105", "--safe-blocks", "1500",
             "--prompt-tokens", "31000", "--repeat-prompt",
-            "--max-duration", "3600", "--min-duration", "1200",
+            "--max-duration", "3600", "--min-duration", "1800",
               "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(QUALITY_TARGET_TURNS * GN_PER_TURN),
-            "--close-margin-blocks", "650",
+            "--close-margin-blocks", "900",
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
 def journal_escrow(slot):

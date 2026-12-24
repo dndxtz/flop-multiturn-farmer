@@ -47,3 +47,12 @@ test('audit: coop-settle attribution only after mintDelta proof in main', () => 
   assert.match(spend, /verification\.verdict === 'settled-verified' &&[\s\S]{0,200}recordMinerOutcome\(result\.target, 'coop-settle', result\.totalGn\)/);
   assert.match(spend, /outcomeRecorded/);
 });
+
+
+test('ack timeout journals expired-open terminal before exiting (no resume loop)', () => {
+  const src = spend;
+  const ackBlock = src.slice(src.indexOf('miner ack timed out') - 900, src.indexOf('miner ack timed out') + 200);
+  assert.match(ackBlock, /state: 'expired-open'/);
+  assert.match(ackBlock, /ackTimeout/);
+  assert.match(src, /closeDeliveryBudget\(remainingBlocks\)/);
+});

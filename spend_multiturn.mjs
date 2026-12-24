@@ -20,7 +20,7 @@ import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeDeliveryBudget, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -545,11 +545,25 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
     if (channel && channel.state === 'PendingAck') {
       if (ackDeadline > 0n && block > ackDeadline) {
-        throw new Error(`miner ack timed out (PendingAck past ackDeadline ${ackDeadline}, block ${block}); escrow locked until expireForceOpen`);
+        // Terminal journal first: a PendingAck channel past its ack
+        // deadline can never Open, and leaving state=confirmed made
+        // supervisors resume-loop it every minute (boarders9 +
+        // local w0, 2026-12-24). Escrow recovery stays manual,
+        // exact-channel, fee-checked, user-approved only.
+        const j = readJsonSafe(JOURNAL_PATH) || {};
+        atomicWriteJson(JOURNAL_PATH, { ...j, state: 'expired-open',
+          channelId: u8aToHex(channelId),
+          ackTimeout: { ackDeadline: String(ackDeadline), atBlock: String(block),
+            note: 'miner never acked; escrow locked until expireForceOpen, manual fee check + user approval only' } });
+        throw new Error(`miner ack timed out (PendingAck past ackDeadline ${ackDeadline}, block ${block}); escrow locked until expireForceOpen — journal expired-open, no futile resume`);
       }
       if (w % 30 === 0) console.log(`[force-ack] PendingAck block=${block} ackDeadline=${ackDeadline || 'unknown'}; waiting miner ack...`);
     } else if (channel && channel.state !== 'Open') {
-      throw new Error(`channel state ${channel.state} before Open`);
+      const j = readJsonSafe(JOURNAL_PATH) || {};
+      atomicWriteJson(JOURNAL_PATH, { ...j, state: 'expired-open',
+        channelId: u8aToHex(channelId),
+        closeEvidence: { reason: `channel state ${channel.state} before Open`, block: String(block), at: new Date().toISOString() } });
+      throw new Error(`channel state ${channel.state} before Open — journal expired-open, no futile resume`);
     }
     await rt.pause();
   }
@@ -567,7 +581,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   const effectiveMaxTurns = turnPlan.effectiveMaxTurns;
   const allowanceCap = effectiveAllowanceCap(opened);
   // Dynamic budget: window minus close margin when age is known
-  // (proof channel: 3600-650=2950 blocks, not fixed safe 1750);
+  // (proof channel: 3600-900=2700 blocks, not fixed safe-blocks);
   // safe-blocks remains the fail-closed fallback for unknown age.
   const budgetAtOpen = allowanceBudgetBlocks({
     safeBlocks: BigInt(opts.safeBlocks),
@@ -688,7 +702,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     messages.push({ role: 'user', content: userPrompt });
 
     // Pre-turn allowance brake (machine profile): total Gn must fit
-    // cap x 650 safe blocks, or allowance outlives the channel window
+    // cap x safe-blocks budget, or allowance outlives the channel window
     // (24-25 turns at cap 7,419-8,390 retired before settle).
     // Conservative current-block estimate: 1 block/sec from the open
     // snapshot (observed ~1.35s/block, so age is over-estimated and
@@ -1035,7 +1049,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // + 60s, so RECONCILIATION_UNKNOWN can arrive well before real
   // expiry. Ambiguous failures never ban/record close-fail. A miner
   // 409 "close is in progress" means poll chain state only. Other
-  // reconciliation failures may resubmit at most 5 deliveries, each
+  // reconciliation failures may resubmit bounded deliveries (8 while
+  // >300 blocks remain, else 5; closeDeliveryBudget), each
   // with a fresh scan block, only while >120 blocks of lifetime
   // remain; near/past expiry, poll through expiry + 90-block grace,
   // then journal close-unknown for manual fee-checked recover.
@@ -1060,7 +1075,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
       }
       const remainingBlocks = snap?.block !== undefined ? expiryBlock - BigInt(snap.block) : null;
-      if (decision.category === 'in-progress' || closeAttempt >= 5 ||
+      if (decision.category === 'in-progress' || closeAttempt >= closeDeliveryBudget(remainingBlocks) ||
           (remainingBlocks !== null && remainingBlocks <= 120n)) {
         const label = decision.category === 'in-progress'
           ? 'miner close in progress'
@@ -1091,7 +1106,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
       scanFrom = closeScanFromBlock({ allowanceBlock: scanFrom, freshBlock: polled.snap?.block });
-      console.log(`   [close] resubmitting delivery ${closeAttempt + 1}/5 with fresh scanFrom=${scanFrom} (remainingBlocks=${remainingBlocks})...`);
+      console.log(`   [close] resubmitting delivery ${closeAttempt + 1}/${closeDeliveryBudget(remainingBlocks)} with fresh scanFrom=${scanFrom} (remainingBlocks=${remainingBlocks})...`);
     }
   }
 
