@@ -564,6 +564,32 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIsNone(self.sup.pick_from_pool(
             [best], 0.8, 1, 1, exclude=[best["miner"]]))
 
+    def test_worker_rechecks_other_slot_miner_inside_open_lock(self):
+        import inspect
+        src = inspect.getsource(self.sup.worker)
+        lock_at = src.index("with open_lock:")
+        recheck_at = src.index("raise RepickMiner")
+        spend_at = src.index("run_spend")
+        self.assertLess(lock_at, recheck_at)
+        self.assertLess(recheck_at, spend_at)
+
+    def test_other_slot_open_pending_blocks_new_open(self):
+        import json as _json
+        with open(self.sup.journal_path(1), "w") as f:
+            _json.dump({"state": "prepared", "miner": "5" + "C" * 47,
+                        "txHash": "0x" + "ab" * 32,
+                        "accountNonce": "78", "channelId": None}, f)
+        self.assertEqual(self.sup.other_slot_open_pending(0), 1)
+        self.assertIsNone(self.sup.other_slot_open_pending(1))
+        # Confirmed channel releases the stagger.
+        with open(self.sup.journal_path(1), "w") as f:
+            _json.dump({"state": "confirmed", "miner": "5" + "C" * 47,
+                        "channelId": "0x" + "cd" * 32}, f)
+        self.assertIsNone(self.sup.other_slot_open_pending(0))
+        import inspect
+        src = inspect.getsource(self.sup.worker)
+        self.assertIn("other_slot_open_pending(slot)", src)
+
     def test_spend_cmd_strict_miner_no_fallthrough(self):
         cmd = self.sup.spend_cmd(0, miner="5" + "B" * 47, escrow=0.8)
         self.assertIn("--strict-miner", cmd)

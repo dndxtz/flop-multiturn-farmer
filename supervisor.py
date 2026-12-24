@@ -1072,6 +1072,21 @@ def pick_from_pool(pool, tier, slot, attempt, outcomes=None, exclude=()):
         band = [best]
     return band[(slot + attempt) % len(band)]
 
+def other_slot_open_pending(slot):
+    """Slot whose open tx outcome is unproven (journal prepared/
+    submitted, no channelId yet), or None. New opens must wait:
+    open_lock is in-process only, so a supervisor restart orphaning
+    a spend loses the stagger and the next slot can prepare with
+    the same nonce (2026-12-24 w1 nonce78 prepared, w0 launched).
+    Confirmed channels do not block: stagger releases at proof."""
+    for s2 in range(8):
+        if s2 == slot:
+            continue
+        state, channel_id = journal_state(s2)
+        if state in ("prepared", "submitted") and not channel_id:
+            return s2
+    return None
+
 def journal_miner(slot):
     try:
         with open(journal_path(slot)) as f:
@@ -1130,6 +1145,10 @@ def spend_cmd(slot, miner=None, escrow=None):
         # of the gate fails pre-open and the supervisor re-picks.
         cmd += ["--miner", miner, "--strict-miner"]
     return cmd
+
+class RepickMiner(Exception):
+    """Chosen miner was taken by another slot between pick and
+    open_lock; re-pick from a fresh directory, no escrow moved."""
 
 def worker(slot):
     attempt = 0
@@ -1196,6 +1215,11 @@ def worker(slot):
             # guard refuses signing when finalized age >16s, which a
             # lag >7 blocks at ~2s/block almost always means. Wait
             # here instead of burning a launch on a certain refusal.
+            pending_open = other_slot_open_pending(slot)
+            if pending_open is not None:
+                log(f"w{slot} tunggu open w{pending_open} terbukti "
+                    f"(journal prepared, nonce stagger); 30s")
+                time.sleep(30); continue
             lag = finality_lag_blocks()
             if lag is not None and lag > 7:
                 log(f"w{slot} finality lag {lag} blocks >7; tunggu 60s "
@@ -1248,6 +1272,17 @@ def worker(slot):
                 log(f"w{slot} miner gate check gagal ({e}); coba tier terendah {escrow} via filter spend")
             # Reserve gate + stagger open
             with open_lock:
+                # Race recheck: both slots can pick the same miner
+                # before either journal is written (2026-12-24 m11
+                # picked by w0+w1). Inside the lock the other
+                # slot's journal is authoritative; conflict means
+                # re-pick, never stack parallel channels on one
+                # miner.
+                if chosen_miner and chosen_miner in [
+                        journal_miner(s2) for s2 in range(8) if s2 != slot]:
+                    raise RepickMiner(chosen_miner)
+                if other_slot_open_pending(slot) is not None:
+                    raise RepickMiner("other-slot-open-pending")
                 bal = balance()
                 if bal is None:
                     time.sleep(120); continue
@@ -1343,6 +1378,9 @@ def worker(slot):
             record_channel_failure(slot, "spend terminal failure",
                                    journal_state(slot)[1])
             time.sleep(300)
+        except RepickMiner:
+            log(f"w{slot} pick dipakai slot lain di open_lock; re-pick 60s")
+            time.sleep(60)
         except Exception as e:
             log(f"w{slot} error: {e!r}"); time.sleep(120)
 
