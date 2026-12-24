@@ -28,6 +28,7 @@ import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
+import { normalizeTurnRecords, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
 // loaded through the pinned-version adapter in lib/sdk.mjs.
@@ -38,7 +39,7 @@ const { signOfferAcceptance } = cc.offers;
 const { ChannelSession } = cc.session;
 const { STRUCTURED_CHAT_TURN_VERSION, encodeChatTurnEnvelope, u8aEq } = cc.protocol;
 const { decodeTextTurnOutput } = cc.transportHttp;
-const { forceSettlePayable, receiptMessage } = cc.transcript;
+const { forceSettlePayable, receiptMessage, MerkleAccumulator, reconstructLeafVersioned } = cc.transcript;
 const { createDirectSessionRuntime } = cc.directSessionChain;
 const { renderDirectChat } = cc.directChat;
 const { assertFeeMultiplierWithin } = cc.feeGuard;
@@ -623,12 +624,21 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   let totalGn = 0n;
   let checkpointClaim = null;
   let session = null;
+  let resumeTurns = false;
+  let turnRecords = [];
   if (resumeCheckpoint) {
-    // Verified turns already checkpointed in the journal: go straight
-    // to allowance/cooperative close. Session-open here is what hit
-    // 409 retirement on 2026-12-21; never repeat it.
+    // Verified prefix checkpointed in the journal. Keep its claim as
+    // the fallback, then try to continue turns when the persisted
+    // turn records rebuild the accumulator root exactly and the
+    // window still fits close margin + buffer. Restart truncation
+    // (40-turn channel settled at turn 5, 2026-12-24) is the bug
+    // this fixes; any resume-turn failure falls back to this claim.
+    // Never session-open again here: the miner host is already bound
+    // to the channel, and session-open after verified turns hit 409
+    // retirement on 2026-12-21.
     turnsOk = resumeCheckpoint.turnsOk;
     totalGn = resumeCheckpoint.totalGn;
+    turnRecords = resumeCheckpoint.turnRecords || [];
     checkpointClaim = {
       channelId,
       finalRoot: hexToU8a(resumeCheckpoint.finalRoot),
@@ -638,8 +648,17 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       claimedMeasuredRoot: hexToU8a(resumeCheckpoint.claimedMeasuredRoot),
       transcriptRef: null,
     };
-    console.log(`[checkpoint] resume allowance/close: ${turnsOk} verified turns, total_Gn=${totalGn} (no session-open)`);
-  } else {
+    const decision = resumeTurnDecision({
+      checkpoint: resumeCheckpoint, effectiveMaxTurns,
+      remainingBlocks, closeMarginBlocks: opts.closeMarginBlocks,
+    });
+    resumeTurns = decision.resume;
+    console.log(resumeTurns
+      ? `[checkpoint] resume-turns from ${turnsOk} verified turns, total_Gn=${totalGn} (${decision.reason}; no session-open)`
+      : `[checkpoint] resume allowance/close: ${turnsOk} verified turns, total_Gn=${totalGn} (${decision.reason}; no session-open)`);
+  }
+  if (!resumeCheckpoint || resumeTurns) {
+  try {
   const info = await stage('session-info', () => rt.info(channelId, key, opened.enclaveKey));
   if (!info.isReady || !info.modelIdentity) {
     throw new Error('Miner /session/info not ready after channel open');
@@ -667,8 +686,14 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     pricePerGn: opened.pricePerGn,
   });
 
+  if (resumeTurns) {
+    const seeded = seedSessionFromCheckpoint(session, resumeCheckpoint, channelId, {
+      MerkleAccumulator, reconstructLeafVersioned, hexToU8a, u8aToHex,
+    });
+    console.log(`[checkpoint] accumulator rebuilt root=${seeded.finalRoot}; continuing at turn ${seeded.turnsOk + 1}/${effectiveMaxTurns} without session-open`);
+  }
   try {
-    await stage('session-open', () => rt.open(channelId, key));
+    if (!resumeTurns) await stage('session-open', () => rt.open(channelId, key));
   } catch (e) {
     // cap0 + 409 retirement + 0 turns: channel can never earn; mark
     // journal retired-cap0 (evidence kept, escrow tracked to expiry)
@@ -716,14 +741,22 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
     throw e;
   }
-
+  } catch (setupErr) {
+    if (!resumeTurns) throw setupErr;
+    // Prefix claim stays untouched in checkpointClaim/journal.
+    console.log(`[checkpoint] resume-turns setup failed (${String(setupErr?.message || setupErr).slice(0, 160)}); falling back to allowance/close of ${turnsOk}-turn prefix`);
+    resumeTurns = false;
+    session = null;
+  }
+  }
+  if (!resumeCheckpoint || resumeTurns) {
   const messages = [];
   let lastTurnTokens = 0;
   const repeatPromptText = opts.repeatPrompt ? buildRepeatPrompt(opts.promptTokens || 30000) : null;
   if (repeatPromptText) console.log(`[repeat-prompt] ${repeatPromptText.length} chars (~${Math.round(repeatPromptText.length / 3.3)} tokens) fresh context every turn, max_tokens=${opts.maxTokens}`);
 
   const turnsStartedAt = Date.now();
-  for (let t = 0; t < effectiveMaxTurns; t++) {
+  for (let t = turnsOk; t < effectiveMaxTurns; t++) {
     const userPrompt = repeatPromptText || PROMPTS[t % PROMPTS.length];
     if (repeatPromptText) messages.length = 0; // fresh ~30k context per turn, no accumulation
     messages.push({ role: 'user', content: userPrompt });
@@ -782,6 +815,13 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           // WSS death after this turn resumes at allowance/close.
           const claim = checkpoint();
           const j = readJsonSafe(JOURNAL_PATH) || {};
+          const prior = normalizeTurnRecords(
+            j.checkpoint?.turnRecords, j.checkpoint?.turnsOk, j.checkpoint?.totalGn) || turnRecords;
+          const rec = serializeTurnRecord(receipt);
+          const records = rec && rec.turnIndex === prior.length
+            ? [...prior, rec]
+            : (rec && prior[rec.turnIndex] ? prior : null);
+          if (records) turnRecords = records;
           atomicWriteJson(JOURNAL_PATH, {
             ...j, state: 'confirmed', channelId: u8aToHex(channelId),
             checkpoint: {
@@ -789,6 +829,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
               turnsOk: session.turnsVerified(), totalGn: String(claim.aggregateGn),
               finalRoot: u8aToHex(claim.finalRoot),
               claimedMeasuredRoot: u8aToHex(claim.claimedMeasuredRoot),
+              ...(records && records.length === session.turnsVerified()
+                ? { turnRecords: records } : {}),
               at: new Date().toISOString(),
             },
           });
@@ -879,10 +921,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     await sleep(1500);
   }
 
-  } // end session/turns (skipped on checkpoint resume)
+  } // end session/turns (skipped only on prefix-only checkpoint resume)
 
   if (turnsOk === 0) {
     throw new Error('No turns succeeded before settlement');
+  }
+  if (checkpointClaim && session && turnsOk > (resumeCheckpoint?.turnsOk || 0)) {
+    // Resume-turns added verified turns past the prefix: close with
+    // the full session claim, not the prefix fallback.
+    checkpointClaim = null;
+    console.log(`[checkpoint] resume-turns advanced ${resumeCheckpoint.turnsOk} -> ${turnsOk} turns, total_Gn=${totalGn}`);
   }
   if (!checkpointClaim && session) {
     const claim = session.forceSettlement();
@@ -894,6 +942,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         turnsOk, totalGn: String(totalGn),
         finalRoot: u8aToHex(claim.finalRoot),
         claimedMeasuredRoot: u8aToHex(claim.claimedMeasuredRoot),
+        ...(normalizeTurnRecords(turnRecords, turnsOk, totalGn)
+          ? { turnRecords } : {}),
         at: new Date().toISOString(),
       },
     });
@@ -1227,7 +1277,7 @@ async function main() {
         ...(jd.ackDeadline || ev.ackDeadline
           ? { ackDeadline: String(jd.ackDeadline || ev.ackDeadline) } : {}) });
       resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, operator: journal.operator || null, model: journal.model, endpoint: journal.endpoint, checkpoint: cp.mode === 'allowance_close' ? cp : null };
-      console.log(`Channel ${jd.channelId} proven open — will resume ${resume.checkpoint ? 'allowance/close from checkpoint (no session-open)' : 'turns from journal seed'}.`);
+      console.log(`Channel ${jd.channelId} proven open — will resume ${resume.checkpoint ? (resume.checkpoint.turnRecords ? 'turns from checkpoint records, prefix claim fallback (no session-open)' : 'allowance/close from checkpoint (no session-open)') : 'turns from journal seed'}.`);
     } else {
       console.error(`STOP [unknown]: previous open outcome unproven. Journal preserved at ${JOURNAL_PATH}; no new channel.`);
       process.exit(EXIT_UNKNOWN);
