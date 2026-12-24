@@ -6,7 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
-  createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerServingGate,
+  createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   gnPerTurnEstimate, jobEfficiencyScore, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
@@ -855,11 +855,48 @@ test('serving risk: headroom beats raw cap at the queue limit', () => {
     cap_gflops: 419400, maxDurationSeconds: 2400, in_progress: 9,
     capacity_free_slots: 23, minEscrowFlop: 1.15, offerOnly: false,
     endpoint: 'https://m55.example.com' });
-  assert.ok(Math.abs(servingRiskFactor(boarders) - 0.25 * 0.85) < 1e-9);
-  assert.ok(Math.abs(servingRiskFactor(m55) - (23 / 32) * 0.85) < 1e-9);
+  // No signed_offer announcement + offerOnly=false = force-open
+  // inclusion/ack risk factor 0.70 (2026-12-24 pool evidence).
+  assert.ok(Math.abs(servingRiskFactor(boarders) - 0.25 * 0.70) < 1e-9);
+  assert.ok(Math.abs(servingRiskFactor(m55) - (23 / 32) * 0.70) < 1e-9);
+  // signed_offer=true removes the penalty but is only an
+  // announcement; spend still verifies a live matching offer.
+  assert.ok(Math.abs(servingRiskFactor({ ...m55, signed_offer: true }) - 23 / 32) < 1e-9);
+  assert.ok(Math.abs(servingRiskFactor({ ...m55, offerOnly: true }) - (23 / 32) * 0.85) < 1e-9);
   const ranked = filterAndRankMiners([boarders, m55], {
     maxEscrow: 1.18, targetGn: 18320704, maxDuration: 3600,
     minDuration: 1200, closeMarginBlocks: 650,
   });
   assert.deepEqual(ranked.map((m) => m.miner), ['5M55', '5Boarders']);
+});
+
+
+test('history factor: ack-truncated settle ranks below full settle in same tier', () => {
+  const now = 1_800_000_000_000;
+  const outcomes = { miners: {
+    // m35 shape: 25 turns settled, 28.6m Gn.
+    '5Full': { coopSettles: 1, coopGn: 28_626_100, lastCoopGn: 28_626_100 },
+    // boarders12 shape: ack 502 cut turn 8, 9.16m Gn settled.
+    '5Cut': { coopSettles: 1, coopGn: 9_160_352, lastCoopGn: 9_160_352,
+      ackTruncates: 1, lastAckTruncateAt: now - 3600_000 },
+    '5Seeded': { coopSettles: 2 },
+  }, operators: {} };
+  assert.equal(minerHistoryFactor({ miner: '5Full' }, outcomes, now), 1);
+  const cut = minerHistoryFactor({ miner: '5Cut' }, outcomes, now);
+  assert.ok(cut > 0.4 && cut < 0.55, `cut factor ${cut}`);
+  // Ack penalty expires after 24h; Gn yield factor remains.
+  assert.ok(minerHistoryFactor({ miner: '5Cut' }, outcomes, now + 25 * 3600_000) > cut);
+  assert.equal(minerHistoryFactor({ miner: '5Seeded' }, outcomes, now), 0.65);
+  assert.equal(minerHistoryFactor({ miner: '5Unknown' }, outcomes, now), 1);
+  // Same row economics, same ft4: full settler ranks first.
+  const base = { model: 'qwen/qwen3-14b', cap_gflops: 647097,
+    maxDurationSeconds: 2400, in_progress: 10, capacity_free_slots: 6,
+    minEscrowFlop: 1.0, offerOnly: false, signed_offer: true,
+    calibrationActive: true, waiting: 0, ready: true };
+  const ranked = filterAndRankMiners([
+    miner({ ...base, miner: '5Cut', endpoint: 'https://cut.example.com' }),
+    miner({ ...base, miner: '5Full', endpoint: 'https://full.example.com' }),
+  ], { maxEscrow: 1.18, targetGn: 18320704, maxDuration: 3600,
+    minDuration: 1200, closeMarginBlocks: 650, outcomes });
+  assert.deepEqual(ranked.map((m) => m.miner), ['5Full', '5Cut']);
 });

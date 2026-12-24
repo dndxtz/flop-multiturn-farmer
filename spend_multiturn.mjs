@@ -106,7 +106,11 @@ function recordMinerOutcome(target, kind, totalGn = 0) {
       if (kind === 'coop-settle') {
         e.coopSettles = (e.coopSettles || 0) + 1;
         e.coopGn = (e.coopGn || 0) + Number(totalGn || 0);
+        e.lastCoopGn = Number(totalGn || 0);
         e.lastCoopAt = now;
+      } else if (kind === 'ack-truncate') {
+        e.ackTruncates = (e.ackTruncates || 0) + 1;
+        e.lastAckTruncateAt = now;
       } else if (kind === 'close-fail') {
         e.closeFails = (e.closeFails || 0) + 1; e.lastFailAt = now;
       } else if (kind === 'session-fail') {
@@ -294,7 +298,8 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     console.log(`Resuming journaled channel ${resume.channelId} with persisted session seed...`);
     return continueChannel(api, pair, target, opts, rt, identity, key, hexToU8a(resume.channelId), makeRt, liveApi, wireVersion, rendered, resume.checkpoint || null);
   }
-  const offers = (await rt.offers(identity)).filter(({ offer }) =>
+  const mailboxOffers = await rt.offers(identity);
+  const offers = mailboxOffers.filter(({ offer }) =>
     !offer.forward &&
     sameSessionAccount(offer.miner, target.miner) &&
     u8aEq(offer.modelHash, identity.modelHash) &&
@@ -303,6 +308,24 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     offer.maxDuration >= rt.maxDuration &&
     offerSupportsTurns(offer, opts.minTurns)
   );
+  // Directory signed_offer is an announcement (boarders12
+  // advertised one, no live matching offer, force-opened
+  // 2026-12-24). Log why mailbox offers did not match so the
+  // next audit sees the exact filter instead of guessing.
+  if (!offers.length) {
+    const mine = mailboxOffers.filter(({ offer }) =>
+      sameSessionAccount(offer.miner, target.miner));
+    const why = { forward: 0, model: 0, precision: 0, minEscrow: 0, duration: 0, turns: 0 };
+    for (const { offer } of mine) {
+      if (offer.forward) why.forward++;
+      else if (!u8aEq(offer.modelHash, identity.modelHash)) why.model++;
+      else if (offer.precision !== identity.precision) why.precision++;
+      else if (!(offer.minEscrow <= maxFlop)) why.minEscrow++;
+      else if (!(offer.maxDuration >= rt.maxDuration)) why.duration++;
+      else if (!offerSupportsTurns(offer, opts.minTurns)) why.turns++;
+    }
+    console.log(`[offers] mailbox=${mailboxOffers.length} thisMiner=${mine.length} matching=0 rejected=${JSON.stringify(why)} wantDuration>=${rt.maxDuration} escrow=${opts.escrow} minTurns=${opts.minTurns} directorySignedOffer=${target.signed_offer === true}`);
+  }
   // Prefer newest offers (highest expiry) and check usedOfferNonces on-chain (free, 0 gas)
   offers.sort((a, b) => (b.offer.expiry > a.offer.expiry ? 1 : b.offer.expiry < a.offer.expiry ? -1 : 0));
   let signed = null;
@@ -731,6 +754,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           totalGn = session.aggregateGn();
           messages.pop();
           console.log(`  -> Turn verified (${turnsOk}) but ack failed (${String(turnErr?.message || turnErr).slice(0, 100)}) — proceeding to settle, not re-sending. Miner banned 60m for new channels.`);
+          recordMinerOutcome(target, 'ack-truncate', totalGn);
           banMiner(target.miner, 60);
           stopAll = true;
           break;

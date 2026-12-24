@@ -495,10 +495,29 @@ class SupervisorStateTest(unittest.TestCase):
         boarders.update({"in_progress": 12, "offerOnly": False})
         m55 = self._miner("m55", 1.15, cap=419400, max_dur=2400, free=23)
         m55.update({"in_progress": 9, "offerOnly": False})
-        self.assertAlmostEqual(self.sup._serving_risk_factor(boarders), 0.25 * 0.85)
-        self.assertAlmostEqual(self.sup._serving_risk_factor(m55), 23 / 32 * 0.85)
+        self.assertAlmostEqual(self.sup._serving_risk_factor(boarders), 0.25 * 0.70)
+        self.assertAlmostEqual(self.sup._serving_risk_factor(m55), 23 / 32 * 0.70)
+        m55_signed = dict(m55, signed_offer=True)
+        self.assertAlmostEqual(self.sup._serving_risk_factor(m55_signed), 23 / 32)
         self.assertGreater(self.sup._job_efficiency(m55, 1.18)["score"],
                            self.sup._job_efficiency(boarders, 1.18)["score"])
+
+    def test_history_factor_ack_truncated_below_full_settle(self):
+        now = 1_800_000_000_000
+        outcomes = {"miners": {
+            "5Full": {"coopSettles": 1, "lastCoopGn": 28_626_100},
+            "5Cut": {"coopSettles": 1, "lastCoopGn": 9_160_352,
+                     "ackTruncates": 1, "lastAckTruncateAt": now - 3600_000},
+            "5Seeded": {"coopSettles": 2},
+        }, "operators": {}}
+        self.assertEqual(self.sup._miner_history_factor(
+            {"miner": "5Full"}, outcomes, now), 1.0)
+        cut = self.sup._miner_history_factor({"miner": "5Cut"}, outcomes, now)
+        self.assertTrue(0.4 < cut < 0.55, cut)
+        self.assertEqual(self.sup._miner_history_factor(
+            {"miner": "5Seeded"}, outcomes, now), 0.65)
+        self.assertEqual(self.sup._miner_history_factor(
+            {"miner": "5Unknown"}, outcomes, now), 1.0)
 
 if __name__ == "__main__":
     unittest.main()

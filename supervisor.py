@@ -617,7 +617,13 @@ def _serving_risk_factor(m):
     2026-12-24: queue 12/free 4 cap winner had a fenced signer,
     42x session-open 503, 0 turns). Headroom
     free/(in_progress+free) multiplies efficiency; force-open
-    miners (offerOnly=false) take 0.85. Missing queue = 0.5."""
+    Signed-offer presence matters for inclusion (2026-12-24 pool
+    ~5.9k: profiled-offer opens 24-37/block vs forceOpen ~1/block),
+    but directory signed_offer is an announcement (boarders12
+    advertised one, no live matching offer, channel force-opened):
+    signed_offer removes the penalty (1.0), offerOnly=false
+    without it takes 0.70, offerOnly=true without it 0.85.
+    Missing queue = 0.5."""
     try:
         in_progress = float(m.get("in_progress"))
         free = float(m.get("capacity_free_slots"))
@@ -625,9 +631,35 @@ def _serving_risk_factor(m):
             if in_progress + free > 0 else 0.5
     except (TypeError, ValueError):
         headroom = 0.5
-    return headroom * (0.85 if m.get("offerOnly") is False else 1.0)
+    signed = m.get("signed_offer") is True or m.get("signedOffer") is True
+    offer_factor = 1.0 if signed else 0.70 if m.get("offerOnly") is False else 0.85
+    return headroom * offer_factor
 
-def _job_efficiency(m, tier):
+def _miner_history_factor(m, outcomes=None, now_ms=None):
+    """Mirror of minerHistoryFactor in lib/common.mjs: inside a
+    finish tier, scale by last cooperative Gn vs 16-turn 14b
+    reference; m35 28.6m Gn settled vs boarders12 9.16m after ack
+    502 cut turn 8, both ft4, different voucher per cost. Recent
+    ack truncation x0.7/24h; seeded settle without Gn 0.65; no
+    history neutral 1 (tier already separates proven/unknown)."""
+    outcomes = outcomes if outcomes is not None else {}
+    own = (outcomes.get("miners") or {}).get(str(m.get("miner") or "")) or {}
+    if not own.get("coopSettles"):
+        return 1.0
+    if float(own.get("lastCoopGn") or 0) > 0:
+        gn_ref = float(own["lastCoopGn"])
+    elif float(own.get("coopGn") or 0) > 0:
+        gn_ref = float(own["coopGn"]) / float(own["coopSettles"])
+    else:
+        gn_ref = 0.0
+    factor = 0.35 + 0.65 * min(1.0, gn_ref / 18_320_704) if gn_ref > 0 else 0.65
+    now_ms = now_ms if now_ms is not None else time.time() * 1000
+    if own.get("ackTruncates") and float(own.get("lastAckTruncateAt") or 0) > 0 \
+            and now_ms - float(own["lastAckTruncateAt"]) < 24 * 3600_000:
+        factor *= 0.7
+    return max(0.25, min(1.0, factor))
+
+def _job_efficiency(m, tier, outcomes=None):
     """Expected voucher per (escrow+open fee) per allowance-hour
     for one miner at one escrow tier. Mirror of servingJobPlan
     efficiencyScore in lib/common.mjs. Respects offer maxTurns
@@ -655,7 +687,7 @@ def _job_efficiency(m, tier):
         voucher = min(float(tier), aggregate * 2e-8)
         allowance_blocks = -(-int(aggregate) // cap_est)
         hours = max(allowance_blocks, 1) * BLOCK_SECONDS_EST / 3600
-        score = _serving_risk_factor(m) * voucher / ((float(tier) + OPEN_FEE_EST) * hours)
+        score = _serving_risk_factor(m) * _miner_history_factor(m, outcomes) * voucher / ((float(tier) + OPEN_FEE_EST) * hours)
         return {"score": score, "voucher": voucher, "turns": turns,
                 "allowanceBlocks": allowance_blocks}
     except Exception:
@@ -814,7 +846,7 @@ def select_escrow_tier(miners, tiers, banned=()):
             empty.append(tier)
             continue
         pool.sort(key=lambda m: (-miner_finish_tier(m, outcomes),
-                                 -_job_efficiency(m, tier)["score"],
+                                 -_job_efficiency(m, tier, outcomes)["score"],
                                  (m.get("waiting") or 0) + (m.get("in_progress") or 0),
                                  (m.get("in_progress") or 0) / max(1, (m.get("in_progress") or 0) + (m.get("capacity_free_slots") or 0)),
                                  -(1 if m.get("maxDurationSeconds", 0) >= 3600 else 0),
@@ -824,7 +856,7 @@ def select_escrow_tier(miners, tiers, banned=()):
         best = pool[0]
         candidates.append({
             "group": _finish_group(miner_finish_tier(best, outcomes)),
-            "score": _job_efficiency(best, tier)["score"],
+            "score": _job_efficiency(best, tier, outcomes)["score"],
             "tier": tier, "pool": pool,
         })
     if not candidates:
