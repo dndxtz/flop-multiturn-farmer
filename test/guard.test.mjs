@@ -106,7 +106,7 @@ test('spend balance gate does not block journal resume (escrow already locked)',
 });
 
 test('default channel duration leaves room for session-open stalls', () => {
-  assert.equal(DEFAULT_MAX_DURATION_SECONDS, 1800);
+  assert.equal(DEFAULT_MAX_DURATION_SECONDS, 3600);
 });
 
 test('default RPC profile falls back WSS then HTTPS; env override wins', () => {

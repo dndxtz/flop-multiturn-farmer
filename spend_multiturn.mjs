@@ -1202,7 +1202,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 async function main() {
   const opts = parseSpendArgs(process.argv.slice(2), { defaultMaxDuration: DEFAULT_MAX_DURATION_SECONDS });
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs [--escrow 0.55] [--turns 25] [--min-turns N] [--max-tokens 16] [--max-fee 45]  [--miner SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
+    console.log('Usage: node spend_multiturn.mjs [--escrow 0.8] [--turns 40] [--min-turns 8] [--max-tokens 8] [--max-fee 105]  [--miner SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
     process.exit(0);
   }
   opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);

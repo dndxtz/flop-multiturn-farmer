@@ -94,6 +94,7 @@ test('isSafeEndpoint rejects private/local/non-https', () => {
 
 const miner = (over) => ({
   miner: '5MinerA', endpoint: 'https://a.example.com', ready: true,
+  model: 'qwen/qwen3-14b',
   capacity_free_slots: 5, waiting: 0, minEscrowFlop: 0.5,
   cap_gflops: 150000, in_progress: 3, maxDurationSeconds: 3600, latencyMs: 100,
   ...over,
@@ -101,7 +102,7 @@ const miner = (over) => ({
 
 test('miner filter and ranking preserve intent', () => {
   const rows = [
-    miner({ miner: '5LowCap', cap_gflops: 50000, endpoint: 'https://low.example.com' }),
+    miner({ miner: '5LowCap', cap_gflops: 120000, endpoint: 'https://low.example.com' }),
     miner({ miner: '5HighCap' }),
     miner({ miner: '5Busy', waiting: 2, endpoint: 'https://busy.example.com' }),
     miner({ miner: '5Blacklisted', endpoint: 'https://bl.example.com' }),
@@ -502,14 +503,14 @@ test('miner ranking prefers allowance cap over cap_gflops/load', () => {
   const rows = [
     miner({
       miner: '5BigGflopsLowAllowance', endpoint: 'https://big.example.com',
-      cap_gflops: 200000, allowanceCapGnPerBlock: 7000, in_progress: 1,
+      model: undefined, cap_gflops: 200000, allowanceCapGnPerBlock: 7000, in_progress: 1,
     }),
     miner({
       miner: '5HighAllowance', endpoint: 'https://allow.example.com',
-      cap_gflops: 150000, allowanceCapGnPerBlock: 12000, in_progress: 8,
+      model: undefined, cap_gflops: 150000, allowanceCapGnPerBlock: 12000, in_progress: 8,
     }),
   ];
-  const ranked = filterAndRankMiners(rows, { maxEscrow: 0.55 });
+  const ranked = filterAndRankMiners(rows, { maxEscrow: 0.55, minVoucherEstimate: 0 });
   assert.equal(ranked[0].miner, '5HighAllowance');
 });
 
@@ -782,7 +783,12 @@ test('miner ranking by voucher per fee per allowance-hour', () => {
   ];
   assert.ok(jobEfficiencyScore(rows[0], { escrow: 0.69 }) >
     jobEfficiencyScore(rows[1], { escrow: 0.69 }));
-  const ranked = filterAndRankMiners(rows, { maxEscrow: 0.69, targetGn: 7_500_000 });
+  // Both jobs are below the default 0.18 voucher floor and idle;
+  // minVoucherEstimate: 0 isolates the efficiency ranking itself.
+  assert.deepEqual(filterAndRankMiners(rows, { maxEscrow: 0.69, targetGn: 7_500_000 }), []);
+  const ranked = filterAndRankMiners(rows, {
+    maxEscrow: 0.69, targetGn: 7_500_000, minVoucherEstimate: 0,
+  });
   assert.deepEqual(ranked.map((m) => m.miner), ['5EightB', '5FourteenB']);
 });
 
@@ -827,7 +833,8 @@ test('efficiency ranking: 14b job beats low-cap maxTurns=12 4b job', () => {
     maxEscrow: 0.8, targetGn: 18_320_704, maxDuration: 3600,
     minDuration: 1200, closeMarginBlocks: 650, requireCalibration: true,
   });
-  assert.deepEqual(ranked.map((m) => m.miner), ['5Big14b', '5Amb4b']);
+  // 4b voucherEst 0.0728 is below the 0.18 default floor: excluded.
+  assert.deepEqual(ranked.map((m) => m.miner), ['5Big14b']);
 });
 
 test('signer-fenced 503 is a miner session failure, generic 503 is not', () => {
@@ -903,8 +910,17 @@ test('history factor: ack-truncated settle ranks below full settle in same tier'
 });
 
 
-test('safe defaults: spend args carry close margin 900 / safe-blocks 1500 / era256 tip0.25', () => {
+test('safe defaults: direct spend carries supervisor recipe', () => {
   const opts = parseSpendArgs([]);
+  assert.equal(opts.escrow, 0.8);
+  assert.equal(opts.turns, 40);
+  assert.equal(opts.minTurns, 8);
+  assert.equal(opts.maxTokens, 8);
+  assert.equal(opts.maxFee, 105);
+  assert.equal(opts.maxDuration, 3600);
+  assert.equal(opts.maxParallel, 2);
+  assert.equal(opts.promptTokens, 31000);
+  assert.equal(opts.repeatPrompt, true);
   assert.equal(opts.safeBlocks, 1500);
   assert.equal(opts.closeMarginBlocks, 900);
   assert.equal(opts.minDuration, 1800);

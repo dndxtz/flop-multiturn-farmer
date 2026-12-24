@@ -2,11 +2,12 @@
 """FLOP testnet farm supervisor (24/7 orchestration).
 
 Drives this repo's spend_multiturn.mjs / claim_async.mjs workers with
-the recipe defaults: ~30k-token repeat prompt, adaptive 8-16 turns
+the recipe defaults: ~31k-token repeat prompt, adaptive 8-40 turns
 (FLOP_MIN_TURNS-FLOP_TURNS), max_tokens 8
 (+ /no_think in the prompt), adaptive escrow tiers
 0.8 -> 0.96 -> 1.18 FLOP (lowest tier with a gate-passing miner
-wins per new channel), up to 3 parallel
+wins per new channel; jobs expecting <0.18 voucher are rejected),
+up to 2 parallel
 workers, a 5 FLOP balance reserve that is never spent, and a faucet
 refill claim immediately after each settle. Miners are picked per
 worker (minEscrow <= escrow and allowance cap sufficient for the
@@ -43,13 +44,17 @@ Configuration is via environment variables — fill in your own:
   FLOP_ESCROW            legacy single escrow tier; honored as a
                          one-tier list when set explicitly and
                          FLOP_ESCROW_TIERS is unset
-  FLOP_MAX_PARALLEL      parallel workers (default: 3)
+  FLOP_MAX_PARALLEL      parallel workers (default: 2; parallel 3
+                         is unproven and three ack failures can
+                         lock three escrows at once)
   FLOP_RESERVE           untouchable balance reserve (default: 5.0)
-  FLOP_TURNS             maximum turns per channel (default: 16)
+  FLOP_TURNS             maximum turns per channel (default: 40;
+                         allowance/window/tariff brakes stop
+                         weaker channels earlier)
   FLOP_MIN_TURNS         minimum turns the miner gate/offer filter
-                         require (default: 8). With FLOP_TURNS=16 a
-                         fast miner runs up to 16 turns while a slow
-                         miner brakes at ~8 and settles safely.
+                         require (default: 8). A fast miner runs
+                         toward 40 turns while a slow miner brakes
+                         near the floor and settles safely.
 Individual paths can also be overridden: FLOP_FARM_LOG,
 FLOP_SUPERVISOR_LOG, FLOP_SEGMENT_DIR, FLOP_SUPERVISOR_STATE,
 FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
@@ -80,7 +85,7 @@ LOCK = _env("FLOP_SUPERVISOR_LOCK", f"{SUP_DIR}/supervisor.lock")
 PASSPHRASE_FILE = _env("FLOP_PASSPHRASE_FILE", f"{FLOP_DIR}/passphrase")
 ADDR = os.environ.get("FLOP_ADDRESS", "").strip()  # required, your own
 RESERVE = float(os.environ.get("FLOP_RESERVE", "5.0"))
-MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL", "3"))
+MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL", "2"))
 def parse_escrow_tiers_env(env):
     """Adaptive escrow tiers: each new channel uses the lowest tier
     with a miner passing the full gate, so cheap miners are used at
@@ -122,9 +127,11 @@ def channel_cost(escrow):
     return float(escrow) + OPEN_FEE_EST
 def parse_turns_env(env):
     """Adaptive turns: FLOP_TURNS is the ceiling, FLOP_MIN_TURNS the
-    floor (miner gate + offer filter). Defaults keep the proven fixed
-    8-turn recipe; FLOP_TURNS=16 lets fast miners run longer while
-    slow miners brake at the floor. Invalid values refuse to start."""
+    floor (miner gate + offer filter). Default 40/8: a 39-turn 14b
+    channel minted 0.893 voucher for the same fixed open fee a
+    16-turn cap would have truncated to ~0.37 (2026-12-24), while
+    allowance/window/tariff brakes stop weaker channels near the
+    floor. Invalid values refuse to start."""
     def _parse(name, default):
         raw = env.get(name)
         if raw is None or str(raw).strip() == "":
@@ -136,7 +143,7 @@ def parse_turns_env(env):
         if str(value) != str(raw).strip() or not 1 <= value <= 40:
             raise SystemExit(f"{name} harus integer 1..40, dapat: {raw!r}")
         return value
-    max_turns = _parse("FLOP_TURNS", 16)
+    max_turns = _parse("FLOP_TURNS", 40)
     min_turns = _parse("FLOP_MIN_TURNS", 8)
     if min_turns > max_turns:
         raise SystemExit(
@@ -194,7 +201,7 @@ MIN_CHANNEL_DURATION = 1800  # 32-turn recipe: 1200 windows are too short and we
 # proof) may only be probed at the cheapest escrow, never 1.18.
 # Idle beats burning escrow on an unproven ack. Escape hatch for
 # operators who accept the gamble: FLOP_ALLOW_UNKNOWN_HIGH_ESCROW=1.
-MIN_VOUCHER_EST = 0.06
+MIN_VOUCHER_EST = 0.18
 UNKNOWN_MINER_MAX_ESCROW = 0.8
 ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
     "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
@@ -784,12 +791,12 @@ def miner_passes_gate(m, tier, banned=()):
         if not (gn_per_turn and allowance_gn >= gn_per_turn * 4
                 or allowance_gn >= GN_TARGET):
             return False
-        # Job-quality floor: a 1200-window / voucherEst 0.0109 pick
-        # passed this gate on 2026-12-24 and tied up a slot for a
-        # job that could never pay its open fee back. Require at
-        # least 4 substantive turns and a minimum expected voucher
-        # at THIS tier (0.06 keeps the proven 4b 8-turn 0.0728 job
-        # class, rejects 0.01-class picks) before escrow counts.
+        # Job-quality floor: voucherEst 0.0109 and 4b 8-turn 0.0728
+        # jobs tie up a slot + ~1.1 FLOP open fee for voucher that
+        # cannot justify ack/close risk (2026-12-24). Require at
+        # least 4 substantive turns and voucherEst >= 0.18 at THIS
+        # tier (14b 8 turns = 0.183 passes; ambitiouslabs 4b
+        # maxTurns=8 = 0.0728 idles instead of burning escrow).
         job = _job_efficiency(m, tier)
         return job["turns"] >= 4 and job["voucher"] >= MIN_VOUCHER_EST
     except Exception:
@@ -1432,7 +1439,7 @@ def main():
         print("supervisor already running"); return
     with state_lock:
         st = load_state()
-        st.setdefault("maxParallel", MAX_PARALLEL)
+        st["maxParallel"] = MAX_PARALLEL  # env/default authoritative; stale state 3 must not resurrect old default
         st["escrowTiers"] = list(ESCROW_TIERS)
         st["escrow"] = ESCROW_TIERS[0]  # tier terendah; per-channel bisa naik adaptif
         st.setdefault("lastVoucherTotal", 0)

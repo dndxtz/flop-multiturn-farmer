@@ -103,7 +103,7 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn("chmod 600", str(ctx.exception))
 
     def test_turns_env_defaults_and_adaptive(self):
-        self.assertEqual(self.sup.parse_turns_env({}), (16, 8))
+        self.assertEqual(self.sup.parse_turns_env({}), (40, 8))
         self.assertEqual(
             self.sup.parse_turns_env({"FLOP_TURNS": "16"}), (16, 8))
         self.assertEqual(
@@ -162,14 +162,13 @@ class SupervisorStateTest(unittest.TestCase):
     def test_tier_selection_lowest_gate_passing(self):
         sel = self.sup.select_escrow_tier
         tiers = (0.69, 0.96, 1.18)
-        # One miner passes every tier: at the default 16-turn
-        # ceiling the job voucher is ~0.366, uncapped at every
-        # tier, so the lowest escrow is most efficient here.
-        # (Cross-tier efficiency only escalates when the higher
-        # tier's job actually mints more per fee/hour; see
-        # test_cross_tier_efficiency_beats_lowest_tier_trap.)
+        # One miner passes every tier: at the default 40-turn
+        # ceiling the job voucher is ~0.916, so escrow 0.69 caps
+        # the voucher and tier 0.96 (voucher uncapped, same
+        # allowance time) is most efficient. Tier 1.18 adds cost
+        # without adding voucher.
         tier, pool, skipped = sel([self._miner("mA", 0.45)], tiers)
-        self.assertEqual(tier, 0.69); self.assertEqual(len(pool), 1)
+        self.assertEqual(tier, 0.96); self.assertEqual(len(pool), 1)
         self.assertEqual(skipped, [])
         # Only 0.96 passes -> 0.96, 0.69 skipped with reason.
         tier, pool, skipped = sel([self._miner("mB", 0.96)], tiers)
@@ -275,12 +274,10 @@ class SupervisorStateTest(unittest.TestCase):
         gate = self.sup.miner_passes_gate
         # 1800 high-cap: floor(570000/32)=17812; 17812*1150 >= target.
         self.assertTrue(gate(self._miner("m1800hi", 0.45, cap=570000, max_dur=1800), 0.69))
-        # 1800 m56-class cap 211286: allowance 7,592,300 Gn fits
-        # 6 turns of the serving 14b model (>= 4): passes. The gate
-        # is sized to the model actually serving, not a fixed
-        # 16-turn Gn target.
-        self.assertTrue(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
-        # Same cap at 2400 passes (margin unchanged at 650).
+        # 1800 m56-class cap 211286: allowance fits 5 turns,
+        # voucherEst ~0.114 < 0.18 floor: idles.
+        self.assertFalse(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
+        # Same cap at 2400 fits 8 turns, voucherEst 0.183: passes.
         self.assertTrue(gate(self._miner("m2400lo", 0.45, cap=211286, max_dur=2400), 0.69))
         # 1200 never passes, even with huge cap: MIN_CHANNEL_DURATION
         # is 1800 and the gate must enforce it (2026-12-24 pick was
@@ -336,7 +333,8 @@ class SupervisorStateTest(unittest.TestCase):
         m["maxTurns"] = 3
         self.assertFalse(gate(m, 0.69))
         m["maxTurns"] = 4
-        self.assertTrue(gate(m, 0.69))
+        # 4 turns x 14b voucherEst 0.0916 < 0.18 floor: rejected.
+        self.assertFalse(gate(m, 0.69))
         # Pool order: 14b (8 turns to target Gn) before 8b (14 turns)
         # even when the 8b cap_gflops is higher (m31 vs amb-m19,
         # 2026-12-23 ack failures).
@@ -346,7 +344,8 @@ class SupervisorStateTest(unittest.TestCase):
         big.update({"model": "qwen/qwen3-14b", "maxTurns": 8})
         tier, pool, _ = self.sup.select_escrow_tier([small, big], (0.69,))
         self.assertEqual(tier, 0.69)
-        self.assertEqual([m["name"] for m in pool], ["m14b", "m8b"])
+        # 8b job voucherEst ~0.147 < 0.18 floor; only 14b pool.
+        self.assertEqual([m["name"] for m in pool], ["m14b"])
 
     def test_pending_claim_must_resume_despite_balance(self):
         import json as _json
@@ -483,9 +482,9 @@ class SupervisorStateTest(unittest.TestCase):
             [cheap, dear], (0.8, 0.96, 1.18))
         self.assertEqual(tier, 1.18)
         self.assertEqual(pool[0]["name"], "bigDear")
-        # 0.96 pool is empty now: cheap is unknown (capped at 0.8)
-        # and dear's minEscrow 1.15 exceeds the tier.
-        self.assertEqual(skipped, [0.96])
+        # Cheap 4b voucherEst 0.0728 is below the 0.18 floor at
+        # every tier; dear minEscrow 1.15 only fits 1.18.
+        self.assertEqual(skipped, [0.8, 0.96])
 
     def test_finish_group_beats_efficiency_across_tiers(self):
         # Proven cooperative signer (finishTier 3 via outcomes
@@ -496,8 +495,8 @@ class SupervisorStateTest(unittest.TestCase):
         with open(_os.path.join(self.tmp, "miner-outcomes.json"), "w") as f:
             _json.dump({"miners": {},
                         "operators": {"amb-op": {"coopSettles": 3}}}, f)
-        cheap = self._miner("ambCheap", 0.25, cap=44054, max_dur=3600)
-        cheap.update({"model": "qwen/qwen3-4b", "maxTurns": 12,
+        cheap = self._miner("ambCheap", 0.25, cap=220000, max_dur=2400)
+        cheap.update({"model": "qwen/qwen3-14b", "maxTurns": 8,
                       "operator": "amb-op"})
         dear = self._miner("bigDear", 1.15, cap=648699, max_dur=3600)
         dear.update({"operator": "dear-op"})
@@ -624,11 +623,16 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(st["channelsFailed"], 2)
 
     def test_gate_voucher_floor_rejects_tiny_job(self):
-        # voucherEst 0.01-class pick (2026-12-24 ubuntu-server):
-        # low cap + short window can never pay the open fee back.
+        # Default floor 0.18: 4b maxTurns=8 voucherEst 0.0728 idles
+        # instead of burning escrow + open fee (2026-12-24).
+        self.assertEqual(self.sup.MIN_VOUCHER_EST, 0.18)
         tiny = self._miner("mTiny", 0.0, cap=90000, max_dur=1800)
         tiny.update({"model": "qwen/qwen3-4b", "maxTurns": 8})
         self.assertFalse(self.sup.miner_passes_gate(tiny, 1.18))
+        # 14b 8 turns = 0.183 clears the floor.
+        big = self._miner("mBig8", 0.0, cap=660175, max_dur=2400)
+        big.update({"maxTurns": 8})
+        self.assertTrue(self.sup.miner_passes_gate(big, 1.18))
 
     def test_operator_ack_fail_cooldown_and_demotion(self):
         # ambitiouslabs 2026-12-24: coop long ago, two miners
