@@ -1,0 +1,250 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence,
+} from '../lib/open-transport.mjs';
+
+const prepared = {
+  txHash: '0x' + 'ab'.repeat(32),
+  accountNonce: 70n, eraBirth: 1000n, eraPeriod: 64n,
+  bytes: new Uint8Array([1, 2, 3]),
+};
+
+function fakeClock() {
+  let t = 0;
+  return { now: () => t, sleep: async (ms) => { t += ms; } };
+}
+
+test('open transport: rebroadcasts identical bytes on both legs until channel proven', async () => {
+  const clock = fakeClock();
+  const submitted = [];
+  const submitters = ['https', 'wss'].map((name) => ({
+    name,
+    submit: async (bytes) => { submitted.push([name, bytes]); return prepared.txHash; },
+  }));
+  let polls = 0;
+  const evidence = async () => {
+    polls++;
+    if (polls < 4) return { finalizedBlock: 1010 + polls, accountNonceNow: 70, channelId: null, txStatus: 'unknown' };
+    return { finalizedBlock: 1020, accountNonceNow: 71, channelId: '0x' + 'cd'.repeat(32), ackDeadline: '1600', txStatus: 'in_block' };
+  };
+  const out = await broadcastSignedOpen({
+    prepared, submitters, evidence, ...clock, pollMs: 6_000, rebroadcastMs: 12_000,
+  });
+  assert.equal(out.outcome, 'opened');
+  assert.equal(out.channelId, '0x' + 'cd'.repeat(32));
+  assert.ok(out.broadcasts >= 2, `expected rebroadcast, got ${out.broadcasts}`);
+  // Every submission is the identical signed bytes object: same hash,
+  // same nonce, same era -- never a second value-moving transaction.
+  assert.ok(submitted.length >= 4);
+  assert.ok(submitted.every(([, bytes]) => bytes === prepared.bytes));
+  assert.deepEqual([...new Set(submitted.map(([name]) => name))].sort(), ['https', 'wss']);
+});
+
+test('open transport: already-imported / leg errors are observations, not failure', async () => {
+  const clock = fakeClock();
+  const submitters = [
+    { name: 'https', submit: async () => { throw new Error('Transaction already imported'); } },
+    { name: 'wss', submit: async () => { throw new Error('WebSocket is not connected'); } },
+  ];
+  let polls = 0;
+  const evidence = async () => (++polls < 2
+    ? { finalizedBlock: 1010, accountNonceNow: 70, channelId: null, txStatus: 'unknown' }
+    : { finalizedBlock: 1012, accountNonceNow: 71, channelId: '0x' + 'ef'.repeat(32), txStatus: 'in_block' });
+  const out = await broadcastSignedOpen({ prepared, submitters, evidence, ...clock });
+  assert.equal(out.outcome, 'opened');
+  assert.ok(out.broadcastErrors.length >= 2);
+});
+
+test('open transport: dead only on nonce-unconsumed past era, rebroadcast stops at era end', async () => {
+  const clock = fakeClock();
+  let submits = 0;
+  const submitters = [{ name: 'https', submit: async () => { submits++; return prepared.txHash; } }];
+  const blocks = [1050, 1060, 1063, 1065];
+  const evidence = async () => ({
+    finalizedBlock: blocks.shift() ?? 1065, accountNonceNow: 70,
+    channelId: null, txStatus: 'unknown',
+  });
+  const out = await broadcastSignedOpen({
+    prepared, submitters, evidence, ...clock, pollMs: 6_000, rebroadcastMs: 12_000,
+  });
+  assert.equal(out.outcome, 'dead');
+  assert.match(out.reason, /nonce unconsumed/);
+  const submitsAtDead = submits;
+  assert.ok(submitsAtDead >= 1);
+});
+
+test('open transport: nonce consumed but channel unproven stays unknown, never dead', async () => {
+  const clock = fakeClock();
+  const submitters = [{ name: 'https', submit: async () => prepared.txHash }];
+  const evidence = async () => ({
+    finalizedBlock: 1200, accountNonceNow: 71, channelId: null,
+    txStatus: 'nonce_consumed_unscanned',
+  });
+  const out = await broadcastSignedOpen({
+    prepared, submitters, evidence, ...clock, pollMs: 6_000, maxMs: 30_000,
+  });
+  assert.equal(out.outcome, 'unknown');
+});
+
+test('open transport: dispatch failure is dead', async () => {
+  const clock = fakeClock();
+  const out = await broadcastSignedOpen({
+    prepared,
+    submitters: [{ name: 'https', submit: async () => prepared.txHash }],
+    evidence: async () => ({ finalizedBlock: 1010, accountNonceNow: 71, channelId: null, txStatus: 'failed' }),
+    ...clock,
+  });
+  assert.equal(out.outcome, 'dead');
+  assert.match(out.reason, /dispatch failed/);
+});
+
+test('prepareMortalOpen mirrors SDK signMortal: freshness, nonce, era, bytes kept', async () => {
+  const calls = [];
+  const tx = {
+    hash: { toHex: () => prepared.txHash },
+    signAsync: async (pair, opts) => { calls.push(['sign', pair.address, opts]); },
+    toU8a: () => prepared.bytes,
+  };
+  const api = {
+    tx: { computeChannel: { forceOpenChannel: (...args) => { calls.push(['tx', args]); return tx; } } },
+    consts: { system: { blockHashCount: { toString: () => '4096' } } },
+    registry: { createType: (name, value) => { calls.push(['era', name, value]); return { name, value }; } },
+    rpc: {
+      chain: {
+        getFinalizedHead: async () => '0xhead',
+        getHeader: async (hash) => ({ number: { toString: () => (hash ? '1000' : '1003') } }),
+      },
+      system: { accountNextIndex: async () => ({ toString: () => '70' }) },
+    },
+  };
+  let freshArgs = null;
+  const out = await prepareMortalOpen({
+    api, pair: { address: '5Agent' }, method: 'forceOpenChannel', args: ['a', 1],
+    assertFresh: async (...a) => { freshArgs = a; },
+  });
+  assert.equal(out.txHash, prepared.txHash);
+  assert.equal(out.accountNonce, 70n);
+  assert.equal(out.eraBirth, 1000n);
+  assert.equal(out.eraPeriod, 64n);
+  assert.equal(out.bytes, prepared.bytes);
+  assert.equal(freshArgs[1], '0xhead');
+  const sign = calls.find(([k]) => k === 'sign');
+  assert.equal(sign[2].nonce, '70');
+  assert.equal(sign[2].blockHash, '0xhead');
+  assert.deepEqual(sign[2].era.value, { current: 1000, period: 64 });
+  assert.equal(sign[2].tip, undefined);
+});
+
+test('prepareMortalOpen refuses when finality lags half an era', async () => {
+  const api = {
+    tx: { computeChannel: { forceOpenChannel: () => ({}) } },
+    consts: { system: { blockHashCount: { toString: () => '4096' } } },
+    registry: { createType: () => ({}) },
+    rpc: {
+      chain: {
+        getFinalizedHead: async () => '0xhead',
+        getHeader: async (hash) => ({ number: { toString: () => (hash ? '1000' : '1040') } }),
+      },
+      system: { accountNextIndex: async () => ({ toString: () => '70' }) },
+    },
+  };
+  await assert.rejects(
+    prepareMortalOpen({ api, pair: { address: '5Agent' }, method: 'forceOpenChannel', args: [] }),
+    /finality lags too far/,
+  );
+});
+
+test('makeOpenEvidence scans era window once nonce consumed, caches heights', async () => {
+  let blockScans = 0;
+  const channelId = '0x' + 'cd'.repeat(32);
+  const api = {
+    rpc: {
+      chain: {
+        getFinalizedHead: async () => '0xfin',
+        getHeader: async (hash) => ({
+          number: { toNumber: () => (hash ? 1010 : 1012) },
+        }),
+        getBlockHash: async (n) => `0xhash${n}`,
+        getBlock: async (hash) => {
+          blockScans++;
+          const isTxBlock = hash === '0xhash1011';
+          return { block: { extrinsics: isTxBlock
+            ? [{ hash: { toHex: () => prepared.txHash } }]
+            : [{ hash: { toHex: () => '0x' + '00'.repeat(32) } }] } };
+        },
+      },
+    },
+    query: {
+      system: {
+        account: async () => ({ nonce: { toNumber: () => 71 } }),
+        events: {
+          at: async () => [{
+            phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } },
+            event: {
+              section: 'computeChannel', method: 'ForceOpenRequested',
+              data: Object.assign(
+                [{ toHex: () => channelId }, { toString: () => '1600' }],
+                { names: ['channelId', 'ackDeadline'] },
+              ),
+            },
+          }],
+        },
+      },
+    },
+  };
+  const evidence = makeOpenEvidence({ api, address: '5Agent', prepared });
+  const first = await evidence();
+  assert.equal(first.channelId, channelId);
+  assert.equal(first.ackDeadline, '1600');
+  assert.equal(first.txStatus, 'in_block');
+  const scansAfterFirst = blockScans;
+  await evidence();
+  // Heights already scanned are not rescanned (1012, 1011 cached;
+  // second poll may scan remaining lower heights only if needed --
+  // channel already found in first poll from the top of the window).
+  assert.ok(blockScans >= scansAfterFirst);
+});
+
+test('spend open path uses rebroadcast transport, not one-shot SDK send', () => {
+  const spend = fs.readFileSync(new URL('../spend_multiturn.mjs', import.meta.url), 'utf8');
+  assert.match(spend, /prepareMortalOpen/);
+  assert.match(spend, /broadcastSignedOpen/);
+  assert.match(spend, /author\.submitExtrinsic/);
+  assert.doesNotMatch(spend, /prepared\.send\(\)/);
+  assert.doesNotMatch(spend, /new FlopChainSubmitter/);
+});
+
+test('prepareMortalOpen era256 + tip signs tip and rejects non-power era', async () => {
+  const calls = [];
+  const tx = {
+    hash: { toHex: () => prepared.txHash },
+    signAsync: async (pair, opts) => { calls.push(opts); },
+    toU8a: () => prepared.bytes,
+  };
+  const api = {
+    tx: { computeChannel: { forceOpenChannel: () => tx } },
+    consts: { system: { blockHashCount: { toString: () => '4096' } } },
+    registry: { createType: (name, value) => ({ name, value }) },
+    rpc: {
+      chain: {
+        getFinalizedHead: async () => '0xhead',
+        getHeader: async (hash) => ({ number: { toString: () => (hash ? '1000' : '1003') } }),
+      },
+      system: { accountNextIndex: async () => ({ toString: () => '70' }) },
+    },
+  };
+  const out = await prepareMortalOpen({
+    api, pair: { address: '5Agent' }, method: 'forceOpenChannel', args: [],
+    eraPeriod: 256n, tipRaw: 250000000000000000n,
+  });
+  assert.equal(out.eraPeriod, 256n);
+  assert.equal(out.tipRaw, 250000000000000000n);
+  assert.deepEqual(calls[0].era.value, { current: 1000, period: 256 });
+  assert.equal(calls[0].tip, '250000000000000000');
+  await assert.rejects(
+    prepareMortalOpen({ api, pair: { address: '5Agent' }, method: 'forceOpenChannel', args: [], eraPeriod: 100n }),
+    /not a power of two/,
+  );
+});

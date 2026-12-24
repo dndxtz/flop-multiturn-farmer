@@ -26,6 +26,7 @@ import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecis
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
+import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
 // loaded through the pinned-version adapter in lib/sdk.mjs.
@@ -41,7 +42,7 @@ const { createDirectSessionRuntime } = cc.directSessionChain;
 const { renderDirectChat } = cc.directChat;
 const { assertFeeMultiplierWithin } = cc.feeGuard;
 const { offerOpenCall, forceOpenCall } = cc.chain;
-const { FlopChainSubmitter } = cc.flopSubmitter;
+const { assertFinalizedHeadFresh, SPEND_ERA_PERIOD } = cc.flopSubmitter;
 
 // Endpoint config: env defaults, CLI flags override in parseArgs/main.
 const config = getConfig();
@@ -367,12 +368,29 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   let preOpenIds = null;
   try { preOpenIds = await openChannelIds(); } catch (e) { debugLog('spend-open-reconcile', e); }
 
-  console.log('Opening 1 compute channel on-chain (journaled mortal-era prepare)...');
+  console.log(`Opening 1 compute channel on-chain (journaled mortal-era prepare era=${opts.openEraPeriod || 64} tip=${opts.openTipFlop || 0} FLOP, HTTPS+main rebroadcast)...`);
   let openedTx;
+  let openHttpsApi = null;
   try {
-    const submitter = new FlopChainSubmitter(api, pair, true);
+    // Open transport (2026-12-24): five consecutive one-shot WSS
+    // broadcasts timed out and died unincluded. Prepare mirrors SDK
+    // signMortal but keeps the signed bytes; the identical tx is
+    // rebroadcast over HTTPS author_submitExtrinsic + WSS until
+    // finalized evidence proves opened/dead/unknown. Same hash, same
+    // nonce, same era -- rebroadcast can never open a second channel.
+    try {
+      openHttpsApi = await connectFlopApi(HTTPS_RPC, undefined, { timeoutMs: 20_000 });
+    } catch (e) {
+      console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`);
+    }
+    const openApi = openHttpsApi || api;
     const [method, args] = openCall;
-    const prepared = await submitter.prepare('computeChannel', method, args);
+    const prepared = await prepareMortalOpen({
+      api: openApi, pair, method, args,
+      assertFresh: assertFinalizedHeadFresh,
+      eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
+      tipRaw: parseFlopToRaw(String(opts.openTipFlop || 0)),
+    });
     // Write-ahead journal BEFORE broadcast: seed + tx identity + era.
     atomicWriteJson(JOURNAL_PATH, {
       state: 'prepared', address: rt.agentAddress, miner: target.miner,
@@ -382,22 +400,41 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       offerNonce: String(signed ? signed.offer.nonce : forceNonce),
       offerMaxTurns: signed ? signed.offer.maxTurns : forcePlan.maxTurns,
       openVia: signed ? 'offer' : 'force',
+      openTransport: openHttpsApi ? 'https+main-rebroadcast' : 'main-rebroadcast',
+      openTipFlop: String(opts.openTipFlop || 0),
       minTurns: opts.minTurns, maxTurns: opts.turns,
       seed: u8aToHex(seed), agentKey: u8aToHex(key.publicKey),
       txHash: prepared.txHash, accountNonce: String(prepared.accountNonce),
       eraBirth: String(prepared.eraBirth), eraPeriod: String(prepared.eraPeriod),
       channelId: null, at: new Date().toISOString(),
     });
-    const result = await prepared.send();
-    const ev = (result.events || []).find((e) => e.section === 'computeChannel' &&
-      (e.method === 'ChannelOpened' || e.method === 'ForceOpenRequested'));
-    if (!ev) throw new Error(`ChannelOpened/ForceOpenRequested event missing for tx ${prepared.txHash}`);
-    const cid = ev.data.channelId;
-    openedTx = { channelId: typeof cid === 'string' ? hexToU8a(cid) : cid, txHash: result.txHash };
+    const submitters = [
+      ...(openHttpsApi ? [{ name: 'https', submit: (bytes) => openHttpsApi.rpc.author.submitExtrinsic(bytes) }] : []),
+      { name: 'main-rpc', submit: (bytes) => api.rpc.author.submitExtrinsic(bytes) },
+    ];
+    const result = await broadcastSignedOpen({
+      prepared, submitters,
+      evidence: makeOpenEvidence({ api: openApi, address: rt.agentAddress, prepared }),
+      // Era 256 needs ~8min to prove dead; deadline scales with era.
+      maxMs: Math.max(360_000, Number(prepared.eraPeriod) * 2_500 + 180_000),
+      log: (m) => console.log(m),
+    });
+    if (result.outcome === 'dead') {
+      const j = readJsonSafe(JOURNAL_PATH) || {};
+      atomicWriteJson(JOURNAL_PATH, { ...j, state: 'dead' });
+      throw new Error(`open tx provably dead (${result.reason}, tx ${prepared.txHash}, broadcasts=${result.broadcasts}); no escrow opened`);
+    }
+    if (result.outcome !== 'opened') {
+      const err = new Error(`open outcome UNKNOWN (${result.reason}, tx ${prepared.txHash}); journal preserved at ${JOURNAL_PATH} — stopping total, no second value-moving tx`);
+      err.channelOpened = true; err.unreconciledOpen = true;
+      throw err;
+    }
+    openedTx = { channelId: hexToU8a(result.channelId), txHash: result.txHash };
     const j = readJsonSafe(JOURNAL_PATH) || {};
-    atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed', channelId: u8aToHex(openedTx.channelId),
-      ...(ev.data.ackDeadline !== undefined ? { ackDeadline: String(ev.data.ackDeadline) } : {}) });
+    atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed', channelId: result.channelId,
+      ...(result.ackDeadline ? { ackDeadline: String(result.ackDeadline) } : {}) });
   } catch (openErr) {
+    if (openHttpsApi) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
     console.log(`   Open error: ${String(openErr?.message || openErr).slice(0, 300)}`);
     // Never abandon an unconfirmed open: poll tx inclusion over HTTPS,
     // reader, and chain storage until the outcome is proven. Only a
@@ -454,6 +491,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     err.pendingOpen = pending;
     throw err;
   }
+  if (openHttpsApi) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
   const channelId = openedTx.channelId;
   console.log(`Channel opened : ${u8aToHex(channelId)}`);
   return continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi, wireVersion, rendered);
