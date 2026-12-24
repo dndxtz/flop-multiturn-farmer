@@ -340,7 +340,7 @@ async function main() {
     return pollReceipt();
   }
 
-  console.log(`\nStarting async claim: nonce=${nonce} (max ${opts.maxTries} tries)`);
+  console.log(`\nStarting async claim (max ${opts.maxTries} tries; nonce persisted in claim state, not logged)`);
   const startedAt = Date.now();
   let busyCount = 0;
 
@@ -363,7 +363,7 @@ async function main() {
       console.log(`Balance before : ${formatFlop(balBefore)} FLOP`);
       console.log(`Balance now    : ${formatFlop(balAfter)} FLOP (est. +${r.json.amount} FLOP)`);
       console.log(`Attempts       : ${busyCount}x busy in ~${elapsedMin} min (total ${attempt} reqs)`);
-      console.log(`Nonce          : ${nonce}`);
+      console.log('Nonce          : (persisted in claim state, not logged)');
       console.log('------------------------------------------------');
       return;
     }
@@ -398,7 +398,7 @@ async function main() {
     nonce = nextClaimNonce(nonce, decision);
     if (nonce !== oldNonce) {
       receipt = null;
-      console.log(`   ${reason}: nonce ${oldNonce} -> ${nonce} (${decision})`);
+      console.log(`   ${reason}: nonce rotated (${decision}; values in claim state, not logged)`);
     }
     persist();
     const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);

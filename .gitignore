@@ -29,3 +29,4 @@ metrics.jsonl
 segments/
 .flop-supervisor/
 __pycache__/
+miner-outcomes.json

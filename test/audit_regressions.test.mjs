@@ -1,0 +1,49 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { journalDecision, isTerminalJournal } from '../lib/journal.mjs';
+
+const spend = fs.readFileSync(new URL('../spend_multiturn.mjs', import.meta.url), 'utf8');
+const minerCaps = fs.readFileSync(new URL('../lib/miner_caps.mjs', import.meta.url), 'utf8');
+
+test('audit: candidate order keeps finishTier ranking, no durTier re-sort', () => {
+  assert.doesNotMatch(spend, /durTier/);
+  assert.match(spend, /candidateOrder\(miners,/);
+});
+
+test('audit: EXIT_UNKNOWN exitCode is not overwritten with 0', () => {
+  assert.match(spend, /main\(\)\.then\(\(\) => process\.exit\(process\.exitCode \|\| 0\)\)/);
+});
+
+test('audit: ban/outcomes ledgers are written atomically', () => {
+  assert.match(spend, /atomicWriteJson\(BAN_CACHE_PATH, j\)/);
+  assert.match(spend, /atomicWriteJson\(OUTCOMES_PATH, outcomes\)/);
+  assert.doesNotMatch(spend, /writeFileSync\(BAN_CACHE_PATH/);
+  assert.doesNotMatch(spend, /writeFileSync\(OUTCOMES_PATH/);
+});
+
+test('audit: miner_caps CLI guard survives spaces/Windows paths', () => {
+  assert.match(minerCaps, /pathToFileURL\(path\.resolve\(process\.argv\[1\]\)\)\.href/);
+  assert.doesNotMatch(minerCaps, /`file:\/\/\$\{process\.argv\[1\]\}`/);
+});
+
+test('audit: close-unverified + channel closed is terminal, not unknown loop', () => {
+  const journal = { state: 'close-unverified', txHash: '0x' + 'ab'.repeat(32), channelId: '0x' + 'cd'.repeat(32) };
+  const d = journalDecision({ journal, channelId: journal.channelId, channelState: 'closed' });
+  assert.equal(d.outcome, 'closed-unverified');
+  assert.equal(isTerminalJournal({ ...journal, state: 'closed-unverified' }), true);
+  // Still unknown while channel state is unproven: fail closed.
+  assert.equal(journalDecision({ journal, channelId: journal.channelId, channelState: null }).outcome, 'unknown');
+});
+
+test('audit: coop-settle attribution only after mintDelta proof in main', () => {
+  // Exactly one coop-settle recording site, gated on settled-verified,
+  // using the result target returned by the channel runner. Channel
+  // leaving Open (Expired/ForceSettled) or close delivery returning
+  // must never raise a miner to finishTier 4 without a voucher mint.
+  const sites = [...spend.matchAll(/recordMinerOutcome\([^)]*'coop-settle'/g)];
+  assert.equal(sites.length, 1);
+  assert.doesNotMatch(spend, /recordMinerOutcome\(target, 'coop-settle'/);
+  assert.match(spend, /verification\.verdict === 'settled-verified' &&[\s\S]{0,200}recordMinerOutcome\(result\.target, 'coop-settle', result\.totalGn\)/);
+  assert.match(spend, /outcomeRecorded/);
+});

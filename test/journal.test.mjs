@@ -82,4 +82,53 @@ test('cap0 alone or 409 with turns/checkpoint never retires', () => {
   assert.equal(retiredCap0Decision({ ...base, turnsOk: 8, sessionOpenError: '409 channel retirement' }).retire, false);
   assert.equal(retiredCap0Decision({ ...base, hasCheckpoint: true, sessionOpenError: '409 channel retirement' }).retire, false);
   assert.equal(retiredCap0Decision({ ...base, sessionOpenError: '503 service unavailable' }).retire, false);
+  // Later snapshot cap0 must not retire a channel whose open cap was positive.
+  assert.equal(retiredCap0Decision({ ...base, journalSnapshotCap: '9656', sessionOpenError: '409 channel retirement' }).retire, false);
+});
+
+import { isTerminalJournal } from '../lib/journal.mjs';
+test('journal: retired-cap0 journal is terminal, never resumes even if channel open', () => {
+  const j = { ...J, state: 'retired-cap0', channelId: '0xcc' };
+  assert.equal(isTerminalJournal(j), true);
+  assert.equal(journalDecision({ journal: j, channelId: '0xcc', channelState: 'open' }).outcome, 'terminal');
+});
+test('journal: clobbered confirmed state with retired evidence is terminal (2026-12-22 w1)', () => {
+  const j = { ...J, state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc', snapshotCap: 0 } };
+  assert.equal(isTerminalJournal(j), true);
+  assert.equal(journalDecision({ journal: j, channelId: '0xcc', channelState: 'open' }).outcome, 'terminal');
+});
+test('journal: retired evidence for another channel or with checkpoint is not terminal', () => {
+  assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xdd', retired: { channelId: '0xcc' } }), false);
+  assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc' }, checkpoint: { stage: 'allowance_close' } }), false);
+  assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xcc' }), false);
+});
+
+import { retiredSessionDecision } from '../lib/journal.mjs';
+test('session-open 409 retirement x3 + 0 turns -> retired-session', () => {
+  const base = {
+    sessionOpenError: 'https://miner.example/session/open → 409 {"error":"channel retirement requires reconciliation"}',
+    turnsOk: 0, hasCheckpoint: false,
+    channelId: '0x' + '22'.repeat(32), escrow: '1.18', openedAt: 1875109, maxDuration: 2400,
+  };
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 0 }).retire, false);
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 0 }).attempts, 1);
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 1 }).retire, false);
+  const d = retiredSessionDecision({ ...base, priorAttempts: 2 });
+  assert.equal(d.retire, true);
+  assert.equal(d.state, 'retired-session');
+  assert.equal(d.expiryBlock, 1877509);
+  // Verified turns/checkpoint never retire; other errors never count.
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 2, turnsOk: 1 }).retire, false);
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 2, hasCheckpoint: true }).retire, false);
+  assert.equal(retiredSessionDecision({ ...base, priorAttempts: 2, sessionOpenError: '503 unavailable' }).attempts, 2);
+  assert.equal(isTerminalJournal({ state: 'retired-session', channelId: base.channelId }), true);
+});
+
+
+test('journal: close-unknown and expired-open are terminal for automated resume', () => {
+  for (const state of ['close-unknown', 'expired-open']) {
+    const j = { ...J, state, channelId: '0x' + 'cd'.repeat(32) };
+    assert.equal(isTerminalJournal(j), true);
+    assert.equal(journalDecision({ journal: j, channelId: j.channelId, channelState: 'open' }).outcome, 'terminal');
+  }
 });
