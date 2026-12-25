@@ -60,6 +60,10 @@ Configuration is via environment variables — fill in your own:
                          other slots still farm (total concurrency
                          = manual slot + active supervisor slots)
   FLOP_RESERVE           untouchable balance reserve (default: 5.0)
+  FLOP_FALLBACK_MIN_VOUCHER_EST
+                         second-pass voucher floor (default: 0.09;
+                         set 0.15 to make medium jobs the minimum
+                         serving band at every balance)
   FLOP_LOW_BALANCE_GUARD 1 enables low-balance mode (default: off):
                          below FLOP_LOW_BALANCE_THRESHOLD (8) only
                          medium jobs at/above
@@ -253,7 +257,39 @@ def parse_min_voucher_est_env(env):
         raise SystemExit(f"FLOP_MIN_VOUCHER_EST harus angka 0..2, dapat: {raw!r}")
     return value
 MIN_VOUCHER_EST = parse_min_voucher_est_env(os.environ)
-FALLBACK_MIN_VOUCHER_EST = 0.09
+
+
+def parse_fallback_min_voucher_est_env(env, first_pass=None):
+    """Second-pass voucher floor, default 0.09.
+
+    The fallback exists so a healthy balance does not idle while
+    waiting for a first-pass job. Operators whose data shows tiny
+    jobs are fee-dominated can raise it (for example 0.15) and
+    make medium jobs the permanent minimum serving band without
+    making the first pass stricter. Invalid values refuse to
+    start; a fallback above the first pass is a configuration
+    error, not a silent single-pass change.
+    """
+    first = MIN_VOUCHER_EST if first_pass is None else float(first_pass)
+    raw = str(env.get("FLOP_FALLBACK_MIN_VOUCHER_EST") or "").strip()
+    if not raw:
+        return 0.09
+    try:
+        value = float(raw)
+    except ValueError:
+        raise SystemExit(
+            f"FLOP_FALLBACK_MIN_VOUCHER_EST must be a number 0..2, got: {raw!r}")
+    if not 0 <= value <= 2:
+        raise SystemExit(
+            f"FLOP_FALLBACK_MIN_VOUCHER_EST must be a number 0..2, got: {raw!r}")
+    if first > 0 and value > first:
+        raise SystemExit(
+            "FLOP_FALLBACK_MIN_VOUCHER_EST must not exceed "
+            "FLOP_MIN_VOUCHER_EST")
+    return value
+
+
+FALLBACK_MIN_VOUCHER_EST = parse_fallback_min_voucher_est_env(os.environ)
 
 
 def parse_low_balance_guard_env(env):
@@ -1992,7 +2028,8 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     Return (tier, pool_terurut, tier_kosong, voucher_floor_used).
     Simple two-pass same scan: first pass at MIN_VOUCHER_EST
     (default 0.20) across all escrow tiers; only when nothing
-    serves, fallback pass at 0.09 (adu-proven small jobs).
+    serves, fallback pass at FALLBACK_MIN_VOUCHER_EST
+    (default 0.09; operators can raise it to a medium-job floor).
     A 0.20 job always outranks a fallback job. The returned
     floor goes to spend --min-voucher-est so pick and pre-sign
     use the same floor (no flap loop). Nothing serves ->

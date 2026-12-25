@@ -807,6 +807,42 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertNotIn(key, sup.load_state().get(
             "strictFlapCooldowns", {}))
 
+    def test_fallback_voucher_floor_can_be_medium_minimum(self):
+        sup = self.sup
+        parse = sup.parse_fallback_min_voucher_est_env
+        self.assertEqual(parse({}, first_pass=0.20), 0.09)
+        self.assertEqual(
+            parse({"FLOP_FALLBACK_MIN_VOUCHER_EST": "0.15"},
+                  first_pass=0.20), 0.15)
+        with self.assertRaises(SystemExit):
+            parse({"FLOP_FALLBACK_MIN_VOUCHER_EST": "0.25"},
+                  first_pass=0.20)
+        with self.assertRaises(SystemExit):
+            parse({"FLOP_FALLBACK_MIN_VOUCHER_EST": "abc"},
+                  first_pass=0.20)
+
+        # With fallback raised to 0.15, a 0.109 tiny job no longer
+        # serves at any balance, while a 0.183 medium job serves
+        # on the second pass. First pass remains 0.20.
+        tiny = self._miner("mTinyFloor", 0.0, cap=90000, max_dur=3600)
+        tiny.update({"model": "qwen/qwen3-4b", "maxTurns": 12})
+        medium = self._miner("mMediumFloor", 0.0, cap=660175,
+                             max_dur=3600)
+        medium.update({"maxTurns": 8})
+        old = sup.FALLBACK_MIN_VOUCHER_EST
+        try:
+            sup.FALLBACK_MIN_VOUCHER_EST = 0.15
+            tier, pool, _, floor = sup.select_escrow_tier([tiny], (0.8,))
+            self.assertIsNone(tier)
+            self.assertEqual(pool, [])
+            self.assertEqual(floor, 0.15)
+            tier, pool, _, floor = sup.select_escrow_tier([medium], (0.8,))
+            self.assertEqual(tier, 0.8)
+            self.assertEqual([m["name"] for m in pool], ["mMediumFloor"])
+            self.assertEqual(floor, 0.15)
+        finally:
+            sup.FALLBACK_MIN_VOUCHER_EST = old
+
     def test_low_balance_guard_policy_and_medium_floor(self):
         sup = self.sup
         # Disabled by default: existing users keep normal two-pass.
