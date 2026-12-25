@@ -861,7 +861,7 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(args[args.index("--close-margin-blocks") + 1], "900")
 
     def test_two_pass_fallback_simple(self):
-        # Simple -> jalan: 0.20 first, 0.09 fallback same scan
+        # Simple -> run: 0.20 first, 0.09 fallback same scan
         # only when nothing serves at 0.20. Core safety unchanged.
         sup = self.sup
         amb = self._miner("mAmbB", 0.10, cap=240000, max_dur=2400)
