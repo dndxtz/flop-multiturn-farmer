@@ -25,7 +25,10 @@ Configuration is via environment variables — fill in your own:
   FLOP_ADDRESS           (required) your testnet SS58 address
   FLOP_REPO_DIR          repo checkout dir (default: this file's dir)
   FLOP_SUPERVISOR_DIR    state/log/segment/lock dir
-                         (default: ~/.flop-supervisor)
+                         (default: ~/.flop-supervisor). An
+                         OPEN_PAUSED file in this dir pauses NEW
+                         opens only; journal-proven channels keep
+                         resuming/closing. Remove it to resume opens.
   FLOP_HOME              journals/passphrase dir (default: ~/.flop)
   FLOP_PASSPHRASE_FILE   passphrase file read locally, passed to
                          children via stdin only
@@ -89,6 +92,12 @@ STATE = _env("FLOP_SUPERVISOR_STATE", f"{SUP_DIR}/supervisor-state.json")
 METRICS = _env("FLOP_SUPERVISOR_METRICS", f"{SUP_DIR}/metrics.jsonl")
 LOCK = _env("FLOP_SUPERVISOR_LOCK", f"{SUP_DIR}/supervisor.lock")
 PASSPHRASE_FILE = _env("FLOP_PASSPHRASE_FILE", f"{FLOP_DIR}/passphrase")
+OPEN_PAUSED_FILE = _env("FLOP_OPEN_PAUSED_FILE", f"{SUP_DIR}/OPEN_PAUSED")
+def open_paused(path=None):
+    """Operator brake for a pool that keeps locking escrow
+    (ack/session failures) or a host restarting mid-ack:
+    pause new opens, never resume/close of proven channels."""
+    return os.path.exists(path or OPEN_PAUSED_FILE)
 ADDR = os.environ.get("FLOP_ADDRESS", "").strip()  # required, your own
 RESERVE = float(os.environ.get("FLOP_RESERVE", "5.0"))
 MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL", "2"))
@@ -549,6 +558,7 @@ def parse_spend(text):
         "allMinersFailed": "All candidate miners failed" in text,
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
+        "endpointUnreachable": "endpoint unreachable" in text.lower(),
         "noMiners": "No ready miners" in text,
     }
 
@@ -1932,6 +1942,10 @@ def worker(slot):
             # (observed 2026-12-22 w2 blocked behind stopUntil).
             if not pending and time.time() < st.get("stopUntil", 0):
                 time.sleep(300); continue
+            if not pending and open_paused():
+                log(f"w{slot} OPEN_PAUSED: new opens paused, "
+                    f"resume/close tetap jalan; cek lagi 300s")
+                time.sleep(300); continue
             if pending:
                 # Resume close segera; journal lama slot0 tanpa --journal custom
                 cmd = spend_cmd(slot) if pending == journal_path(slot) else \
@@ -2220,17 +2234,20 @@ def worker(slot):
             if r.get("pendingStop"):
                 log(f"w{slot} pending-channel guard (reader lag/paralel penuh), transient retry 180s")
                 time.sleep(180); continue
-            if r.get("strictMinerFailed"):
-                # Pick flapped out of the gate before any signature:
-                # no escrow moved, not a channel failure. But the
-                # directory still ranks this miner first, so a bare
-                # re-pick loops on it (live 2026-12-25 mowan233).
+            if r.get("strictMinerFailed") or (
+                    r.get("allMinersFailed")
+                    and r.get("endpointUnreachable")):
+                # Pick flapped out of the gate, or its endpoint was
+                # unreachable, before any signature: no escrow moved,
+                # not a channel failure. But the directory still
+                # ranks this miner first, so a bare re-pick loops on
+                # it (live 2026-12-25 mowan233, addr.tools).
                 # Cool the flapped candidate(s) down 10 minutes:
                 # next scans pick other miners, or idle-scan
                 # without spawning spend if it was the only one.
                 flapped = record_strict_flap(
                     chosen_candidates or [chosen_miner])
-                log(f"w{slot} strict pick flap pre-open, no escrow; "
+                log(f"w{slot} pick flap/unreachable pre-open, no escrow; "
                     f"cooldown {STRICT_FLAP_COOLDOWN_SECONDS}s miner="
                     f"{','.join(m[:14] for m in flapped) or '?'}; "
                     f"re-pick {SCAN_INTERVAL_SECONDS}s")

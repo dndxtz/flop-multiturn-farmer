@@ -682,6 +682,17 @@ class SupervisorStateTest(unittest.TestCase):
         import inspect
         src = inspect.getsource(sup.worker)
         self.assertIn("record_strict_flap(", src)
+        parsed = sup.parse_spend(
+            "Skip miner X (endpoint unreachable: aborted)\n"
+            "ERROR: All candidate miners failed before opening a channel")
+        self.assertTrue(parsed["allMinersFailed"])
+        self.assertTrue(parsed["endpointUnreachable"])
+        self.assertIn('r.get("endpointUnreachable")', src)
+        self.assertFalse(sup.open_paused("/nonexistent/OPEN_PAUSED"))
+        flag = os.path.join(self.tmp, "OPEN_PAUSED")
+        open(flag, "w").close()
+        self.assertTrue(sup.open_paused(flag))
+        self.assertIn("not pending and open_paused()", src)
         self.assertIn("banned = banned | flap_cooldown", src)
         self.assertIn("not in flap_cooldown", src)
 
