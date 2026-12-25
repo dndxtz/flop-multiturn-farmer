@@ -60,6 +60,15 @@ Configuration is via environment variables — fill in your own:
                          other slots still farm (total concurrency
                          = manual slot + active supervisor slots)
   FLOP_RESERVE           untouchable balance reserve (default: 5.0)
+  FLOP_LOW_BALANCE_GUARD 1 enables low-balance mode (default: off):
+                         below FLOP_LOW_BALANCE_THRESHOLD (8) only
+                         medium jobs at/above
+                         FLOP_LOW_BALANCE_MIN_VOUCHER (0.15) with
+                         planned escrow at most
+                         FLOP_LOW_BALANCE_MAX_PLANNED_ESCROW (0.35);
+                         below FLOP_LOW_BALANCE_PAUSE (6.5) new
+                         opens pause while resume/close and claim
+                         keep running
   FLOP_TURNS             maximum turns per channel (default: 40;
                          allowance/window/tariff brakes stop
                          weaker channels earlier)
@@ -245,6 +254,78 @@ def parse_min_voucher_est_env(env):
     return value
 MIN_VOUCHER_EST = parse_min_voucher_est_env(os.environ)
 FALLBACK_MIN_VOUCHER_EST = 0.09
+
+
+def parse_low_balance_guard_env(env):
+    """Optional runway guard for a delayed claim refill.
+
+    Normal mode keeps the two-pass 0.20 -> 0.09 gate so slots do
+    not idle while the balance is healthy. Below the threshold,
+    tiny fallback jobs are poor value because the fixed open fee
+    dominates their debit, so only medium jobs serve. Below the
+    pause balance, new opens stop entirely; proven channels still
+    resume/close and the claim engine keeps running. Disabled by
+    default so existing users keep their current behavior.
+    """
+    enabled = str(env.get("FLOP_LOW_BALANCE_GUARD") or "").strip() == "1"
+
+    def _number(name, default, low, high):
+        raw = str(env.get(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            raise SystemExit(f"{name} must be a number {low}..{high}, got: {raw!r}")
+        if not low <= value <= high:
+            raise SystemExit(f"{name} must be a number {low}..{high}, got: {raw!r}")
+        return value
+
+    threshold = _number("FLOP_LOW_BALANCE_THRESHOLD", 8.0, 0, 1000)
+    pause = _number("FLOP_LOW_BALANCE_PAUSE", 6.5, 0, 1000)
+    min_voucher = _number("FLOP_LOW_BALANCE_MIN_VOUCHER", 0.15, 0, 2)
+    max_planned = _number(
+        "FLOP_LOW_BALANCE_MAX_PLANNED_ESCROW", 0.35, 0.01, 10)
+    if enabled and not pause < threshold:
+        raise SystemExit(
+            "FLOP_LOW_BALANCE_PAUSE must be below "
+            "FLOP_LOW_BALANCE_THRESHOLD")
+    return enabled, threshold, pause, min_voucher, max_planned
+
+
+(LOW_BALANCE_GUARD, LOW_BALANCE_THRESHOLD,
+ LOW_BALANCE_PAUSE_BALANCE, LOW_BALANCE_MIN_VOUCHER_EST,
+ LOW_BALANCE_MAX_PLANNED_ESCROW) = parse_low_balance_guard_env(os.environ)
+
+
+def low_balance_open_policy(balance_value, enabled=None):
+    """Return the new-open policy for a proven balance.
+
+    Unknown balance fails closed only when the guard is enabled:
+    guessing healthy could spend the last runway on a tiny job,
+    while the reserve gate already requires a balance read before
+    any open can launch.
+    """
+    guard = LOW_BALANCE_GUARD if enabled is None else bool(enabled)
+    normal_floors = [MIN_VOUCHER_EST]
+    if MIN_VOUCHER_EST > FALLBACK_MIN_VOUCHER_EST:
+        normal_floors.append(FALLBACK_MIN_VOUCHER_EST)
+    if not guard:
+        return {"mode": "normal", "floors": tuple(normal_floors),
+                "maxPlannedEscrow": None}
+    if balance_value is None:
+        return {"mode": "unknown", "floors": (),
+                "maxPlannedEscrow": 0.0}
+    bal = float(balance_value)
+    if bal < LOW_BALANCE_PAUSE_BALANCE:
+        return {"mode": "paused", "floors": (),
+                "maxPlannedEscrow": 0.0}
+    if bal < LOW_BALANCE_THRESHOLD:
+        return {"mode": "hemat",
+                "floors": (LOW_BALANCE_MIN_VOUCHER_EST,),
+                "maxPlannedEscrow": LOW_BALANCE_MAX_PLANNED_ESCROW}
+    return {"mode": "normal", "floors": tuple(normal_floors),
+            "maxPlannedEscrow": None}
 GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
 # Miner gate quality target: at least 16 turns of allowance potential.
 # Gating only on MIN_TURNS (8) traps the farm in the cheapest tier even
@@ -695,6 +776,31 @@ def balance():
         return float(r.stdout.strip().splitlines()[-1])
     except Exception as e:
         log(f"balance check failed: {e}"); return None
+
+_balance_cache = {"at": 0.0, "value": None}
+_balance_cache_lock = threading.Lock()
+
+
+def cached_balance(max_age_seconds=60, now_ts=None, reader=None):
+    """Share one balance read across workers for policy checks.
+
+    The reserve gate still re-reads the balance inside open_lock
+    before launch; this cache only decides which voucher floor a
+    scan uses, so a minute-old value cannot authorize an open by
+    itself. Failed reads are cached briefly to avoid spawning an
+    RPC process on every scan during an outage.
+    """
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _balance_cache_lock:
+        age = ts - float(_balance_cache.get("at") or 0)
+        ttl = max_age_seconds if _balance_cache.get("value") is not None else 15
+        if age < ttl:
+            return _balance_cache.get("value")
+        value = (reader or balance)()
+        _balance_cache["at"] = ts
+        _balance_cache["value"] = value
+        return value
+
 
 def parse_spend(text):
     turns = re.findall(r"Turn\s+(\d+)/\d+ OK \| turn_Gn=(\d+) \| total_Gn=(\d+)", text)
@@ -1879,7 +1985,8 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     return 0 if session_failed else 1
 
 def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
-                       exclude_operators=()):
+                       exclude_operators=(), voucher_floors=None,
+                       max_planned_escrow=None):
     """Pilih tier+pool berdasarkan efisiensi lintas tier.
 
     Return (tier, pool_terurut, tier_kosong, voucher_floor_used).
@@ -1890,6 +1997,8 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     floor goes to spend --min-voucher-est so pick and pre-sign
     use the same floor (no flap loop). Nothing serves ->
     (None, [], semua tier, floor): tunggu pasar, jangan paksa.
+    Low-balance mode passes one medium floor (0.15) and a planned
+    escrow cap instead of the normal two floors.
     """
     outcomes = load_miner_outcomes()
     def _rank_cmp(a, b, tier):
@@ -1953,6 +2062,11 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
             # non-acker, at the fallback pass too.
             pool = [m for m in pool
                     if miner_finish_tier(m, outcomes) >= 1]
+            if max_planned_escrow is not None:
+                pool = [m for m in pool
+                        if (_job_efficiency(m, tier, outcomes)
+                            .get("plannedEscrow") or 9)
+                        <= float(max_planned_escrow)]
             if not ALLOW_UNKNOWN_HIGH_ESCROW:
                 # Unknown ack is a probe, not a big bet (2026-12-24:
                 # ft1 miners PendingAcked to deadline at escrow
@@ -1976,9 +2090,14 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
                 "tier": tier, "pool": pool,
             })
         return candidates, empty
-    floors = [MIN_VOUCHER_EST]
-    if MIN_VOUCHER_EST > FALLBACK_MIN_VOUCHER_EST:
-        floors.append(FALLBACK_MIN_VOUCHER_EST)
+    if voucher_floors is None:
+        floors = [MIN_VOUCHER_EST]
+        if MIN_VOUCHER_EST > FALLBACK_MIN_VOUCHER_EST:
+            floors.append(FALLBACK_MIN_VOUCHER_EST)
+    else:
+        floors = [float(floor) for floor in voucher_floors]
+        if not floors:
+            return None, [], list(tiers), FALLBACK_MIN_VOUCHER_EST
     candidates, empty, floor_used = [], [], floors[-1]
     for floor in floors:
         candidates, empty = _candidates_for(floor)
@@ -2006,7 +2125,8 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     skipped = [t for t in tiers if t < tier and t in empty]
     return tier, pool, skipped, floor_used
 
-def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None):
+def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None,
+                             voucher_floor=None):
     """Sequential funnel at the highest tier considered, so an idle
     scan logs WHY qualifying=0 instead of a blind count (P0 audit:
     pool saturation vs calibration vs voucher floor need different
@@ -2043,9 +2163,11 @@ def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None):
             # Breakdown reflects the loosest pass that could
             # serve (0.09 fallback), so pass counts match the
             # two-pass select; calibration/queue counts unchanged.
-            breakdown_floor = (min(MIN_VOUCHER_EST,
-                                   FALLBACK_MIN_VOUCHER_EST)
-                               if MIN_VOUCHER_EST > 0 else 0)
+            breakdown_floor = (float(voucher_floor)
+                               if voucher_floor is not None else
+                               (min(MIN_VOUCHER_EST,
+                                    FALLBACK_MIN_VOUCHER_EST)
+                                if MIN_VOUCHER_EST > 0 else 0))
             if not miner_passes_gate(m, tier, banned, outcomes,
                                      min_voucher_est=breakdown_floor):
                 bump("allowance_voucher"); continue
@@ -2797,6 +2919,22 @@ def worker(slot):
                 log(f"w{slot} finality lag {lag} blocks >7; tunggu {SCAN_INTERVAL_SECONDS}s "
                     f"(SDK guard would refuse to sign)")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
+            balance_policy = low_balance_open_policy(None, enabled=False)
+            policy_balance = None
+            if LOW_BALANCE_GUARD:
+                policy_balance = cached_balance()
+                balance_policy = low_balance_open_policy(policy_balance)
+                if balance_policy["mode"] == "unknown":
+                    log(f"w{slot} low-balance guard: balance unreadable; "
+                        "new opens held, resume/claim unaffected; "
+                        "retry 60s")
+                    time.sleep(60); continue
+                if balance_policy["mode"] == "paused":
+                    log(f"w{slot} low-balance pause: balance="
+                        f"{policy_balance:.4f} < {LOW_BALANCE_PAUSE_BALANCE}; "
+                        "new opens paused, resume/close and claim "
+                        "keep running; retry 60s")
+                    time.sleep(60); continue
             # Escrow adaptif: tier terendah yang punya miner lolos
             # gate penuh. Offer gagal pre-open menaikkan tier satu
             # tingkat per retry (pool murah tanpa signed offer tidak
@@ -2832,12 +2970,15 @@ def worker(slot):
                 tier, pool, skipped, gate_floor = select_escrow_tier(
                     data, ESCROW_TIERS[tier_offset:], banned,
                     exclude_miners=reserved_miners,
-                    exclude_operators=reserved_ops)
+                    exclude_operators=reserved_ops,
+                    voucher_floors=balance_policy["floors"],
+                    max_planned_escrow=balance_policy["maxPlannedEscrow"])
                 ready = [m for m in data if m.get("ready") and not m.get("gasPaused")]
                 lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
                 if tier is None:
                     breakdown = gate_rejection_breakdown(
-                        data, ESCROW_TIERS[tier_offset:], banned)
+                        data, ESCROW_TIERS[tier_offset:], banned,
+                        voucher_floor=min(balance_policy["floors"]))
                     log(f"w{slot} tidak ada miner lolos gate di tier {list(ESCROW_TIERS[tier_offset:])} "
                         f"(minEscrow terendah={lowest}, reject={breakdown}); "
                         f"scan lagi {SCAN_INTERVAL_SECONDS}s")
@@ -2873,7 +3014,8 @@ def worker(slot):
                     f"ratio={_job_efficiency(pick, escrow)['allowanceRatio']:.0f} "
                     f"offerProbe={len(chosen_candidates)} kandidat "
                     f"({len(pool)} miner lolos gate tier {escrow}, "
-                    f"floor={gate_floor})")
+                    f"floor={gate_floor}, balanceMode="
+                    f"{balance_policy['mode']})")
             except Exception as e:
                 # Fail closed: an unreadable directory/gate must not
                 # launch an unpinned spend that can land on another
@@ -2922,6 +3064,15 @@ def worker(slot):
                 bal = balance()
                 if bal is None:
                     time.sleep(120); continue
+                if LOW_BALANCE_GUARD:
+                    fresh_policy = low_balance_open_policy(bal)
+                    if fresh_policy["mode"] in ("paused", "unknown"):
+                        raise RepickMiner("low-balance-pause")
+                    if fresh_policy["mode"] == "hemat" and (
+                            gate_floor < LOW_BALANCE_MIN_VOUCHER_EST
+                            or planned_max
+                            > LOW_BALANCE_MAX_PLANNED_ESCROW):
+                        raise RepickMiner("low-balance-hemat-repick")
                 # Reserve/intent accounting at the largest PLANNED
                 # escrow in the band, not the tier ceiling: spend
                 # locks job-sized escrow per candidate.
@@ -3080,7 +3231,7 @@ def main():
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
     active_slots = [i for i in range(MAX_PARALLEL) if i not in SKIP_SLOTS]
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8")
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8 lowBalanceGuard={LOW_BALANCE_GUARD} hematBelow={LOW_BALANCE_THRESHOLD} hematFloor={LOW_BALANCE_MIN_VOUCHER_EST} pauseBelow={LOW_BALANCE_PAUSE_BALANCE}")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in active_slots]
     for t in threads: t.start()
