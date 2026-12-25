@@ -1643,7 +1643,7 @@ async function main() {
       const target = { miner: resume.miner, operator: resume.operator || null, model: resume.model, endpoint: resume.endpoint };
       // Resume --escrow is the journal's locked escrow (supervisor
       // passes journal_escrow): a >=1.10 channel keeps its 1800
-      // close buffer even though fresh opens now start at 900 and
+      // close buffer even though fresh opens now start at 1200 and
       // upgrade only when the planned escrow reaches 1.10.
       const resumeOpts = opts.escrow >= 1.10
         ? { ...opts, closeMarginBlocks: Math.max(opts.closeMarginBlocks, 1800) }

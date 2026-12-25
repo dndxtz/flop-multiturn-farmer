@@ -749,7 +749,7 @@ test('serving job plan respects the configured turn ceiling when sizing escrow',
   // Regression: a miner can fit more turns than the configured
   // ceiling; pre-sign planning must size escrow for the ceiling.
   const row = miner({ miner: '5Ceiling24', operator: 'ceiling-op',
-    cap_gflops: 144128, model: 'qwen/qwen3-4b', minEscrowFlop: 0.10,
+    cap_gflops: 160000, model: 'qwen/qwen3-4b', minEscrowFlop: 0.10,
     maxDurationSeconds: 3600, maxTurns: 40,
     endpoint: 'https://ceiling.example.com' });
   const plan = servingJobPlan(row, { escrowTarget: 0.8, escrowCap: 0.8,
@@ -1065,15 +1065,15 @@ test('Gn/turn calibration: observed per-model values at 31k prompt', () => {
   assert.equal(gnPerTurnEstimate('qwen/qwen3-4b', 62_000), 910_036);
   assert.ok(gnPerTurnEstimate('qwen/qwen3-32b-fp8') > 2_000_000);
   assert.equal(gnPerTurnEstimate('mystery-model'), 0);
-  // amb-m11 job plan now fits 8 turns in its allowance window
-  // (cap 1376 x 2950 blocks), voucher 0.0728 not 0.0455-at-5.
+  // amb-m11 job plan fits 8 turns in its allowance window
+  // at the 1200-block close margin, voucher 0.0728.
   const amb = servingJobPlan(miner({
     model: 'qwen/qwen3-4b', minEscrowFlop: 0.25, maxDurationSeconds: 5400,
-    cap_gflops: 44054, maxTurns: 12,
+    cap_gflops: 50000, maxTurns: 12,
   }));
   assert.equal(amb.turns, 8);
   assert.ok(Math.abs(amb.voucherEstimate - 0.07280288) < 1e-9);
-  assert.equal(amb.allowanceBlocks, 2646);
+  assert.equal(amb.allowanceBlocks, 2331);
 });
 
 test('efficiency ranking: 14b job beats low-cap maxTurns=12 4b job', () => {
@@ -1185,7 +1185,7 @@ test('safe defaults: direct spend carries supervisor recipe', () => {
   assert.equal(opts.promptTokens, 31000);
   assert.equal(opts.repeatPrompt, true);
   assert.equal(opts.safeBlocks, 1500);
-  assert.equal(opts.closeMarginBlocks, 900);
+  assert.equal(opts.closeMarginBlocks, 1200);
   assert.equal(opts.minDuration, 1800);
   assert.equal(opts.openEraPeriod, 256);
   // Tip 0.065 saturates verified priority ceilings (forceOpen
@@ -1368,7 +1368,7 @@ test('job-sized escrow: tier is ceiling, small 4b job locks 0.15', () => {
   assert.equal(plan.turns, 12);
   assert.ok(Math.abs(plan.voucherEstimate - 0.10920432) < 1e-9);
   assert.equal(plan.plannedEscrow, 0.15);
-  assert.equal(plan.closeMarginBlocks, 900);
+  assert.equal(plan.closeMarginBlocks, 1200);
   const ranked = filterAndRankMiners([amb], {
     maxEscrow: 1.18, targetGn: 18_320_704, maxDuration: 3600,
     requireCalibration: true,
@@ -1378,15 +1378,15 @@ test('job-sized escrow: tier is ceiling, small 4b job locks 0.15', () => {
   assert.equal(ranked[0].gateVoucherFloor, 0.09);
   // Floor job: 22x4b = 0.2002 voucher, planned escrow
   // ceil(0.20/0.75*100)/100 = 0.27, accepted by default. No
-  // model/duration-3600 requirement: 2400 window, 4b, ft1.
+  // model requirement: 3600 window at margin 1200, 4b, ft1.
   assert.equal(jobSizedEscrow({ voucherPotential: 0.20, minEscrow: 0.10, effectiveCap: 0.8 }), 0.27);
   const floorJob = miner({
     miner: '5Floor4b', model: 'qwen/qwen3-4b', minEscrowFlop: 0.10,
-    maxDurationSeconds: 2400, cap_gflops: 240000, maxTurns: 22,
+    maxDurationSeconds: 3600, cap_gflops: 240000, maxTurns: 22,
     endpoint: 'https://floor.example.com', calibrationActive: true,
     in_progress: 0, capacity_free_slots: 10, offerOnly: false,
   });
-  const floorPlan = servingJobPlan(floorJob, { escrowCap: 1.18, durationSeconds: 2400 });
+  const floorPlan = servingJobPlan(floorJob, { escrowCap: 1.18, durationSeconds: 3600 });
   assert.equal(floorPlan.turns, 22);
   assert.ok(floorPlan.voucherEstimate >= 0.20);
   assert.equal(floorPlan.plannedEscrow, 0.27);

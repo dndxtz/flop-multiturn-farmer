@@ -295,9 +295,9 @@ class SupervisorStateTest(unittest.TestCase):
         # voucherEst ~0.137 below first-pass 0.20 (fallback band;
         # default gate call here is first-pass only).
         self.assertFalse(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
-        # 2400 cap 240000 fits 9 turns, voucherEst 0.206: passes.
-        # No duration-3600 requirement to reach the floor.
-        self.assertTrue(gate(self._miner("m2400lo", 0.45, cap=240000, max_dur=2400), 0.69))
+        # 3600 cap 240000 fits 9 turns at margin 1200,
+        # voucherEst 0.206: passes the first-pass floor.
+        self.assertTrue(gate(self._miner("m3600lo", 0.45, cap=240000, max_dur=3600), 0.69))
         # 1200 never passes: duration floor stays 1800
         # (2026-12-24 pick was maxDur 1200 voucherEst 0.0109
         # through a 1200 gate floor).
@@ -421,7 +421,7 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(args[args.index("--max-duration") + 1], "3600")
         self.assertEqual(args[args.index("--min-duration") + 1], "1800")
         self.assertEqual(args[args.index("--safe-blocks") + 1], "1500")
-        self.assertEqual(args[args.index("--close-margin-blocks") + 1], "900")
+        self.assertEqual(args[args.index("--close-margin-blocks") + 1], "1200")
 
 
     def test_serving_gate_queue_calibration_third_party(self):
@@ -549,14 +549,14 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(self.sup._gn_per_turn("qwen/qwen3-8b"), 671363)
         self.assertEqual(self.sup._gn_per_turn("qwen/qwen3-14b"), 1145044)
         self.assertGreater(self.sup._gn_per_turn("qwen/qwen3-32b-fp8"), 2000000)
-        amb = self._miner("ambM11", 0.25, cap=44054, max_dur=5400)
+        amb = self._miner("ambM11", 0.25, cap=50000, max_dur=5400)
         amb.update({"model": "qwen/qwen3-4b", "maxTurns": 12})
         eff = self.sup._job_efficiency(amb, 0.8)
         # maxTurns respected and allowance window caps turns at 8:
-        # voucher 0.0728 over 2646 allowance blocks.
+        # voucher 0.0728 over 2331 allowance blocks.
         self.assertEqual(eff["turns"], 8)
         self.assertAlmostEqual(eff["voucher"], 0.07280288, places=8)
-        self.assertEqual(eff["allowanceBlocks"], 2646)
+        self.assertEqual(eff["allowanceBlocks"], 2331)
         big = self._miner("big14b", 1.15, cap=648699, max_dur=3600)
         self.assertGreater(self.sup._job_efficiency(big, 1.18)["score"],
                            5 * eff["score"])
@@ -595,7 +595,7 @@ class SupervisorStateTest(unittest.TestCase):
             _json.dump({"miners": {big["miner"]: {
                             "coopSettles": 1, "lastCoopGn": 18320704}},
                         "operators": {}}, f)
-        small = self._miner("smallFast", 0.10, cap=240000, max_dur=2400)
+        small = self._miner("smallFast", 0.10, cap=240000, max_dur=3600)
         small.update({"model": "qwen/qwen3-4b", "maxTurns": 22,
                       "operator": "small-op", "offerOnly": False,
                       "in_progress": 0, "capacity_free_slots": 10})
@@ -965,9 +965,9 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(floor, 0.09)
         # Floor job: 22x4b voucher 0.2002, planned escrow
         # ceil(0.20/0.75*100)/100 = 0.27, gate accepts by
-        # default (4b, 2400 window: no model/duration-3600 rule).
+        # default (4b, 3600 window at margin 1200).
         self.assertEqual(jse(0.20, 0.10, 0.8), 0.27)
-        floor_job = self._miner("mFloor4b", 0.10, cap=240000, max_dur=2400)
+        floor_job = self._miner("mFloor4b", 0.10, cap=240000, max_dur=3600)
         floor_job.update({"model": "qwen/qwen3-4b", "maxTurns": 22,
                           "offerOnly": False, "in_progress": 0,
                           "capacity_free_slots": 10})
@@ -1039,11 +1039,11 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertAlmostEqual(eff["voucher"], 0.48091848, places=7)
         self.assertTrue(
             self.sup.miner_passes_gate(pale, 1.18, outcomes=pale_outcomes))
-        # spend_args carries base margin 900 at every ceiling;
+        # spend_args carries base margin 1200 at every ceiling;
         # spend upgrades to 1800 at signing when planned >= 1.10.
         self.assertEqual(eff["plannedEscrow"], 1.0)
         args = self.sup.spend_args(1.18)
-        self.assertEqual(args[args.index("--close-margin-blocks") + 1], "900")
+        self.assertEqual(args[args.index("--close-margin-blocks") + 1], "1200")
 
     def test_two_pass_fallback_simple(self):
         # Simple -> run: 0.20 first, 0.09 fallback same scan
@@ -1053,7 +1053,7 @@ class SupervisorStateTest(unittest.TestCase):
         amb.update({"model": "qwen/qwen3-4b", "maxTurns": 12,
                     "operator": "amb-op", "in_progress": 0,
                     "capacity_free_slots": 10})
-        big_a = self._miner("mBigA", 0.10, cap=240000, max_dur=2400)
+        big_a = self._miner("mBigA", 0.10, cap=240000, max_dur=3600)
         big_a.update({"model": "qwen/qwen3-4b", "maxTurns": 22,
                       "operator": "big-op", "in_progress": 0,
                       "capacity_free_slots": 10})
@@ -1384,10 +1384,10 @@ class SupervisorStateTest(unittest.TestCase):
     def test_adaptive_ev_gate_disproportionate_min_escrow(self):
         import time as _time
         sup = self.sup
-        # minEscrow 1.0, cap 300000, 2400 window: ~12 turns /
-        # 0.275 voucher for ~2.23 capital. Unknown/legacy-operator
+        # minEscrow 1.0, cap 420000, 2400 window: ~13 turns /
+        # 0.298 voucher for ~2.23 capital at margin 1200. Unknown/legacy-operator
         # evidence must not pass at the default 0.20 floor.
-        dear = self._miner("dearweak", 1.0, cap=300000, max_dur=2400)
+        dear = self._miner("dearweak", 1.0, cap=420000, max_dur=2400)
         job = sup._job_efficiency(dear, 1.18, {"miners": {},
                                                 "operators": {}},
                                   ratio_mode="conservative")
@@ -1409,7 +1409,7 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertTrue(sup.miner_passes_gate(dear, 1.18,
                                               outcomes=proven))
         # Ordinary floor job is not disproportionate.
-        floor = self._miner("floorok", 0.45, cap=240000, max_dur=2400)
+        floor = self._miner("floorok", 0.45, cap=240000, max_dur=3600)
         fjob = sup._job_efficiency(floor, 0.69, {"miners": {},
                                                  "operators": {}},
                                    ratio_mode="conservative")

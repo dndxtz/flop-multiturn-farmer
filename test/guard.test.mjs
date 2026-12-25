@@ -505,8 +505,8 @@ test('dynamic allowance brake: near-expiry and short window brake earlier', () =
 });
 
 
-test('safe defaults: close margin 900, close delivery budget by remaining lifetime', () => {
-  assert.equal(CLOSE_MARGIN_BLOCKS, 900n);
+test('safe defaults: close margin 1200, close delivery budget by remaining lifetime', () => {
+  assert.equal(CLOSE_MARGIN_BLOCKS, 1200n);
   assert.equal(closeDeliveryBudget(2102n), 8); // boarders13p2 margin: absorbs session/close 502 resubmits
   assert.equal(closeDeliveryBudget(301n), 8);
   assert.equal(closeDeliveryBudget(300n), 5);
