@@ -66,8 +66,10 @@ class SupervisorStateTest(unittest.TestCase):
     def test_claim_gate_unchanged(self):
         d = self.sup.claim_gate_decision
         self.assertEqual(d("settle", 100, 0.69), "run")
-        self.assertEqual(d("reserve", 6.86, 0.69), "skip_sufficient")
-        self.assertEqual(d("reserve", 6.85, 0.69), "run")
+        # Worst-path cost 0.69+1.166537+0.065 = 1.921537; reserve
+        # 5 + cost = 6.921537 boundary.
+        self.assertEqual(d("reserve", 6.93, 0.69), "skip_sufficient")
+        self.assertEqual(d("reserve", 6.92, 0.69), "run")
         self.assertEqual(d("reserve", None, 0.69), "skip_unknown")
 
     def test_balance_passes_address_via_argv(self):
@@ -162,13 +164,15 @@ class SupervisorStateTest(unittest.TestCase):
     def test_tier_selection_lowest_gate_passing(self):
         sel = self.sup.select_escrow_tier
         tiers = (0.69, 0.96, 1.18)
-        # One miner passes every tier: at the default 40-turn
-        # ceiling the job voucher is ~0.916, so escrow 0.69 caps
-        # the voucher and tier 0.96 (voucher uncapped, same
-        # allowance time) is most efficient. Tier 1.18 adds cost
-        # without adding voucher.
+        # One miner passes every tier. Efficiency is voucher per
+        # capital per allowance-hour with the 75% tariff brake:
+        # tier 0.69 plans 22 turns/0.504 voucher/planned 0.69,
+        # tier 0.96 plans 31/0.710/0.96, tier 1.18 plans
+        # 38/0.870/1.17. Allowance wait grows with turns while
+        # capital also grows, so the smallest ceiling that clears
+        # the floor is most capital-efficient per hour and wins.
         tier, pool, skipped = sel([self._miner("mA", 0.45)], tiers)
-        self.assertEqual(tier, 0.96); self.assertEqual(len(pool), 1)
+        self.assertEqual(tier, 0.69); self.assertEqual(len(pool), 1)
         self.assertEqual(skipped, [])
         # Only 0.96 passes -> 0.96, 0.69 skipped with reason.
         tier, pool, skipped = sel([self._miner("mB", 0.96)], tiers)
@@ -209,15 +213,16 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIsNone(tier)
 
     def test_reserve_and_claim_gate_per_tier(self):
-        # Reserve gate follows selected tier: reserve 5 + tier + fee 1.17.
-        self.assertAlmostEqual(self.sup.channel_cost(0.69), 1.86)
-        self.assertAlmostEqual(self.sup.channel_cost(0.96), 2.13)
-        self.assertAlmostEqual(self.sup.channel_cost(1.18), 2.35)
+        # Reserve accounting prices worst path: escrow + signed
+        # fee 1.166537 + tip 0.065 (ranking prices expected path).
+        self.assertAlmostEqual(self.sup.channel_cost(0.69), 1.92153694749)
+        self.assertAlmostEqual(self.sup.channel_cost(0.96), 2.19153694749)
+        self.assertAlmostEqual(self.sup.channel_cost(1.18), 2.41153694749)
         d = self.sup.claim_gate_decision
-        # Balance 6.90 covers lowest tier -> no claim needed.
-        self.assertEqual(d("reserve", 6.90, 0.69), "skip_sufficient")
+        # Balance 7.0 covers reserve 5 + 0.69-tier cost -> no claim.
+        self.assertEqual(d("reserve", 7.0, 0.69), "skip_sufficient")
         # Same balance would not cover the 1.18 tier cost.
-        self.assertEqual(d("reserve", 6.90, 1.18), "run")
+        self.assertEqual(d("reserve", 7.0, 1.18), "run")
         # Claim gate uses lowest tier: large balance never claims.
         self.assertEqual(d("reserve", 161.4, 0.69), "skip_sufficient")
 
@@ -264,7 +269,8 @@ class SupervisorStateTest(unittest.TestCase):
         import inspect
         self.assertIn("escrow", inspect.signature(self.sup.claim_now).parameters)
         src = inspect.getsource(self.sup.worker)
-        self.assertIn('claim_now("reserve", escrow=escrow)', src)
+        # Reserve accounting uses planned (job-sized) escrow now.
+        self.assertIn('claim_now("reserve", escrow=planned_max)', src)
         # The gate itself: 7.10 covers 0.8 tier cost, not 1.18.
         d = self.sup.claim_gate_decision
         self.assertEqual(d("reserve", 7.10, 0.8), "skip_sufficient")
@@ -275,10 +281,11 @@ class SupervisorStateTest(unittest.TestCase):
         # 1800 high-cap: floor(570000/32)=17812; 17812*1150 >= target.
         self.assertTrue(gate(self._miner("m1800hi", 0.45, cap=570000, max_dur=1800), 0.69))
         # 1800 m56-class cap 211286: allowance fits 5 turns,
-        # voucherEst ~0.114 < 0.18 floor: idles.
+        # voucherEst ~0.114 below the 0.20 default floor: idles.
         self.assertFalse(gate(self._miner("m1800lo", 0.45, cap=211286, max_dur=1800), 0.69))
-        # Same cap at 2400 fits 8 turns, voucherEst 0.183: passes.
-        self.assertTrue(gate(self._miner("m2400lo", 0.45, cap=211286, max_dur=2400), 0.69))
+        # 2400 cap 240000 fits 9 turns, voucherEst 0.206: passes.
+        # No duration-3600 requirement to reach the floor.
+        self.assertTrue(gate(self._miner("m2400lo", 0.45, cap=240000, max_dur=2400), 0.69))
         # 1200 never passes, even with huge cap: MIN_CHANNEL_DURATION
         # is 1800 and the gate must enforce it (2026-12-24 pick was
         # maxDur 1200 voucherEst 0.0109 through a 1200 gate floor).
@@ -287,9 +294,9 @@ class SupervisorStateTest(unittest.TestCase):
 
     def test_gate_duration_capped_at_recipe_3600(self):
         gate = self.sup.miner_passes_gate
-        # 3600 window: floor(120000/32)=3750; 3750*(3600-650) =
-        # 11,062,500 Gn fits 9 turns of the serving model.
-        self.assertTrue(gate(self._miner("m3600", 0.45, cap=120000, max_dur=3600), 0.69))
+        # 3600 window cap 150000: capEst 4687 fits 11 turns,
+        # voucherEst 0.252 clears the 0.20 floor.
+        self.assertTrue(gate(self._miner("m3600", 0.45, cap=150000, max_dur=3600), 0.69))
         # Same cap in a 1200 window fits only 1 turn: rejected.
         self.assertFalse(gate(self._miner("m1200cap", 0.45, cap=120000, max_dur=1200), 0.69))
         # Missing cap (directory schema 2026-12-23) never passes raw.
@@ -333,19 +340,21 @@ class SupervisorStateTest(unittest.TestCase):
         m["maxTurns"] = 3
         self.assertFalse(gate(m, 0.69))
         m["maxTurns"] = 4
-        # 4 turns x 14b voucherEst 0.0916 < 0.18 floor: rejected.
+        # 4 turns x 14b voucherEst 0.0916 below the 0.20 floor.
         self.assertFalse(gate(m, 0.69))
         # Pool order: 14b (8 turns to target Gn) before 8b (14 turns)
         # even when the 8b cap_gflops is higher (m31 vs amb-m19,
         # 2026-12-23 ack failures).
-        small = self._miner("m8b", 0.55, cap=168417, max_dur=2400)
+        small = self._miner("m8b", 0.55, cap=300000, max_dur=2400)
         small.update({"model": "qwen/qwen3-8b", "maxTurns": 1024})
-        big = self._miner("m14b", 0.10, cap=220000, max_dur=2400)
-        big.update({"model": "qwen/qwen3-14b", "maxTurns": 8})
+        big = self._miner("m14b", 0.10, cap=330000, max_dur=2400)
+        big.update({"model": "qwen/qwen3-14b", "maxTurns": 12})
         tier, pool, _ = self.sup.select_escrow_tier([small, big], (0.69,))
         self.assertEqual(tier, 0.69)
-        # 8b job voucherEst ~0.147 < 0.18 floor; only 14b pool.
-        self.assertEqual([m["name"] for m in pool], ["m14b"])
+        # Both clear the 0.20 floor (8b 20 turns/0.269, 14b 12
+        # turns/0.275); 14b first on capital/hour efficiency.
+        # No model requirement: the 8b job is pool-eligible.
+        self.assertEqual([m["name"] for m in pool], ["m14b", "m8b"])
 
     def test_pending_claim_must_resume_despite_balance(self):
         import json as _json
@@ -365,19 +374,26 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertFalse(self.sup.claim_state_pending(path + ".missing"))
 
     def test_spend_args_carry_open_era_tip_defaults(self):
-        # Era 64/tip 0 died unincluded in a 5k+ pending pool;
-        # supervisor must pass era256+tip0.25 by default so staging
-        # users get the proven transport without manual flags.
+        # Era 64/tip 0 died unincluded in a 5k+ pending pool.
+        # Default tip 0.065 saturates verified priority ceilings
+        # (forceOpen 0.041924, signed offer 0.057466); era 256.
         for args in (self.sup.SPEND_ARGS, self.sup.spend_args(1.18)):
             self.assertEqual(args[args.index("--open-era-period") + 1], "256")
-            self.assertEqual(args[args.index("--open-tip-flop") + 1], "0.25")
-        self.assertEqual(self.sup.parse_open_transport_env({}), (256, "0.25"))
+            self.assertEqual(args[args.index("--open-tip-flop") + 1], "0.065")
+            self.assertEqual(args[args.index("--min-voucher-est") + 1], "0.2")
+        self.assertEqual(self.sup.parse_open_transport_env({}), (256, "0.065"))
         self.assertEqual(self.sup.parse_open_transport_env(
-            {"FLOP_OPEN_ERA_PERIOD": "", "FLOP_OPEN_TIP_FLOP": "  "}), (256, "0.25"))
+            {"FLOP_OPEN_ERA_PERIOD": "", "FLOP_OPEN_TIP_FLOP": "  "}), (256, "0.065"))
         self.assertEqual(
             self.sup.parse_open_transport_env(
                 {"FLOP_OPEN_ERA_PERIOD": "64", "FLOP_OPEN_TIP_FLOP": "0"}),
             (64, "0"))
+        # Voucher floor default 0.20, env override allowed.
+        self.assertEqual(self.sup.parse_min_voucher_est_env({}), 0.20)
+        self.assertEqual(self.sup.parse_min_voucher_est_env(
+            {"FLOP_MIN_VOUCHER_EST": "0.09"}), 0.09)
+        with self.assertRaises(SystemExit):
+            self.sup.parse_min_voucher_est_env({"FLOP_MIN_VOUCHER_EST": "3"})
         with self.assertRaises(SystemExit):
             self.sup.parse_open_transport_env({"FLOP_OPEN_ERA_PERIOD": "100"})
         with self.assertRaises(SystemExit):
@@ -486,24 +502,39 @@ class SupervisorStateTest(unittest.TestCase):
         # every tier; dear minEscrow 1.15 only fits 1.18.
         self.assertEqual(skipped, [0.8, 0.96])
 
-    def test_finish_group_beats_efficiency_across_tiers(self):
-        # Proven cooperative signer (finishTier 3 via outcomes
-        # ledger) at the cheap tier beats an unknown efficient
-        # miner at 1.18: finish group is primary, efficiency
-        # only decides inside the same group.
+    def test_finish_factor_bounded_small_fast_beats_big_proven(self):
+        # Finish tier is a bounded factor (ft4 1.0 vs ft1 0.75),
+        # not absolute. Small unknown 4b job at the 0.20 floor
+        # (22 turns, voucher 0.2002, planned 0.27, allowance
+        # 1335 blocks, force-open capital 1.186, raw eff ~0.303)
+        # beats a miner-proven ft4 14b job locking 1.18 (1800
+        # close margin replans it to 9 turns, voucher 0.2061,
+        # allowance 1718 blocks, capital 2.096, raw eff ~0.137).
         import json as _json, os as _os
+        big = self._miner("bigProven", 1.18, cap=192000, max_dur=3600)
+        big.update({"operator": "big-op", "offerOnly": False,
+                    "in_progress": 0, "capacity_free_slots": 10})
         with open(_os.path.join(self.tmp, "miner-outcomes.json"), "w") as f:
-            _json.dump({"miners": {},
-                        "operators": {"amb-op": {"coopSettles": 3}}}, f)
-        cheap = self._miner("ambCheap", 0.25, cap=220000, max_dur=2400)
-        cheap.update({"model": "qwen/qwen3-14b", "maxTurns": 8,
-                      "operator": "amb-op"})
-        dear = self._miner("bigDear", 1.15, cap=648699, max_dur=3600)
-        dear.update({"operator": "dear-op"})
+            _json.dump({"miners": {big["miner"]: {
+                            "coopSettles": 1, "lastCoopGn": 18320704}},
+                        "operators": {}}, f)
+        small = self._miner("smallFast", 0.10, cap=240000, max_dur=2400)
+        small.update({"model": "qwen/qwen3-4b", "maxTurns": 22,
+                      "operator": "small-op", "offerOnly": False,
+                      "in_progress": 0, "capacity_free_slots": 10})
+        outcomes = self.sup.load_miner_outcomes()
+        self.assertEqual(self.sup.miner_finish_tier(big, outcomes), 4)
+        self.assertEqual(self.sup.miner_finish_tier(small, outcomes), 1)
+        small_eff = self.sup._job_efficiency(small, 0.8, outcomes)
+        big_eff = self.sup._job_efficiency(big, 1.18, outcomes)
+        self.assertEqual(small_eff["plannedEscrow"], 0.27)
+        self.assertEqual(big_eff["plannedEscrow"], 1.18)
+        self.assertGreater(small_eff["rawScore"], 2 * big_eff["rawScore"])
+        self.assertGreater(small_eff["score"], big_eff["score"])
         tier, pool, _ = self.sup.select_escrow_tier(
-            [cheap, dear], (0.8, 0.96, 1.18))
+            [big, small], (0.8, 0.96, 1.18))
         self.assertEqual(tier, 0.8)
-        self.assertEqual(pool[0]["name"], "ambCheap")
+        self.assertEqual(pool[0]["name"], "smallFast")
 
     def test_serving_risk_headroom_beats_raw_cap(self):
         # Boarders proof2: cap 646831 queue 12/free 4 signer
@@ -622,26 +653,89 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertGreater(st["stopUntil"], 0)
         self.assertEqual(st["channelsFailed"], 2)
 
+    def test_job_sized_escrow_examples_and_small_4b_gate(self):
+        jse = self.sup.job_sized_escrow
+        # Mandatory examples: 0.1092/0.10 cap 0.8|0.96 -> 0.15;
+        # minEscrow 0.5 binds for 0.1365.
+        self.assertEqual(jse(0.1092, 0.10, 0.8), 0.15)
+        self.assertEqual(jse(0.1092, 0.10, 0.96), 0.15)
+        self.assertEqual(jse(0.1365, 0.5, 0.8), 0.5)
+        self.assertIsNone(jse(0.1, 0.9, 0.8))
+        # Ambitiouslabs-like 4b maxTurns12 dur2400 under 1.18
+        # ceiling: planned 0.15, voucher 0.1092. Sizing example
+        # only: below the 0.20 default floor, gate rejects it.
+        amb = self._miner("mAmbSmall", 0.10, cap=240000, max_dur=2400)
+        amb.update({"model": "qwen/qwen3-4b", "maxTurns": 12,
+                    "offerOnly": False, "in_progress": 0,
+                    "capacity_free_slots": 10})
+        eff = self.sup._job_efficiency(amb, 1.18)
+        self.assertEqual(eff["turns"], 12)
+        self.assertAlmostEqual(eff["voucher"], 0.10920432, places=7)
+        self.assertEqual(eff["plannedEscrow"], 0.15)
+        self.assertFalse(self.sup.miner_passes_gate(amb, 1.18))
+        tier, pool, _ = self.sup.select_escrow_tier([amb], (1.18,))
+        self.assertIsNone(tier)
+        self.assertEqual(pool, [])
+        # Floor job: 22x4b voucher 0.2002, planned escrow
+        # ceil(0.20/0.75*100)/100 = 0.27, gate accepts by
+        # default (4b, 2400 window: no model/duration-3600 rule).
+        self.assertEqual(jse(0.20, 0.10, 0.8), 0.27)
+        floor_job = self._miner("mFloor4b", 0.10, cap=240000, max_dur=2400)
+        floor_job.update({"model": "qwen/qwen3-4b", "maxTurns": 22,
+                          "offerOnly": False, "in_progress": 0,
+                          "capacity_free_slots": 10})
+        feff = self.sup._job_efficiency(floor_job, 1.18)
+        self.assertEqual(feff["turns"], 22)
+        self.assertGreaterEqual(feff["voucher"], 0.20)
+        self.assertEqual(feff["plannedEscrow"], 0.27)
+        self.assertTrue(self.sup.miner_passes_gate(floor_job, 1.18))
+        # Ranking score: small 0.1092/0.15/729-block job beats
+        # big proven 0.2061/1.18/1718-block job on raw and
+        # risk-adjusted efficiency (fee force-open 0.851137 +
+        # tip 0.065 in both capitals).
+        big = self._miner("mBigSlow", 1.18, cap=192000, max_dur=3600)
+        big.update({"offerOnly": False, "in_progress": 0,
+                    "capacity_free_slots": 10, "operator": "big-op"})
+        outcomes = {"miners": {big["miner"]: {
+                        "coopSettles": 1, "lastCoopGn": 18320704}},
+                    "operators": {}}
+        small_eff = self.sup._job_efficiency(amb, 1.18, outcomes)
+        big_eff = self.sup._job_efficiency(big, 1.18, outcomes)
+        self.assertAlmostEqual(small_eff["capitalEstimate"],
+                               1.06613744657, places=9)
+        self.assertAlmostEqual(big_eff["capitalEstimate"],
+                               2.09613744657, places=9)
+        self.assertGreater(small_eff["rawScore"], 2 * big_eff["rawScore"])
+        self.assertGreater(small_eff["score"], big_eff["score"])
+
     def test_gate_voucher_floor_rejects_tiny_job(self):
-        # Default floor 0.18: 4b maxTurns=8 voucherEst 0.0728 idles
-        # instead of burning escrow + open fee (2026-12-24).
-        self.assertEqual(self.sup.MIN_VOUCHER_EST, 0.18)
+        # Default floor 0.20: 4b maxTurns=8 voucherEst 0.0728 and
+        # 12 turns 0.1092 idle; ~22x4b / ~15x8b / ~9x14b pass.
+        self.assertEqual(self.sup.MIN_VOUCHER_EST, 0.20)
         tiny = self._miner("mTiny", 0.0, cap=90000, max_dur=1800)
         tiny.update({"model": "qwen/qwen3-4b", "maxTurns": 8})
         self.assertFalse(self.sup.miner_passes_gate(tiny, 1.18))
-        # 14b 8 turns = 0.183 clears the generic floor on a 3600
-        # window, but escrow1.18 on 2400 now plans with an
-        # 1800-block close buffer and requires a substantive
-        # shrunken job (>=16 turns, >=0.30 voucher).
+        # 14b 8 turns = 0.183 below the 0.20 floor; 12 turns =
+        # 0.275 clears it on a 3600 window.
         big = self._miner("mBig8", 0.0, cap=660175, max_dur=3600)
         big.update({"maxTurns": 8})
+        self.assertFalse(self.sup.miner_passes_gate(big, 1.18))
+        big.update({"maxTurns": 12})
         self.assertTrue(self.sup.miner_passes_gate(big, 1.18))
-        short = self._miner("mShort8", 0.0, cap=660175, max_dur=2400)
-        short.update({"maxTurns": 8})
-        self.assertFalse(self.sup.miner_passes_gate(short, 1.18))
-        # Learned ratio16 cap40434: 2400-1800=600 blocks fits
-        # 21 turns / 0.481 voucher, so the short window is allowed
-        # only as that smaller, close-buffered job.
+        short = self._miner("mShort12", 0.0, cap=660175, max_dur=2400)
+        short.update({"maxTurns": 12})
+        # Planned escrow sizes to 0.37 under the 1.18 ceiling, so
+        # the high-escrow short-window rule does not bind.
+        self.assertTrue(self.sup.miner_passes_gate(short, 1.18))
+        # minEscrow 1.18 forces planned 1.18: shrunken 1800-margin
+        # job (10 turns/0.229) fails >=16 turns / >=0.30 voucher.
+        dear = self._miner("mShortDear", 1.18, cap=660175, max_dur=2400)
+        dear.update({"maxTurns": 12})
+        self.assertFalse(self.sup.miner_passes_gate(dear, 1.18))
+        # Learned ratio16 cap40434, minEscrow 1.0: at margin 900
+        # planned would size to 1.17, same close bet as 1.18, so
+        # the >=1.10 threshold replans at margin 1800: 21 turns /
+        # 0.481 voucher, planned = minEscrow 1.0.
         pale = self._miner("mPale", 1.0, cap=646950, max_dur=2400)
         pale.update({"operator": "pale-op", "maxTurns": 40})
         pale_outcomes = {"miners": {pale["miner"]: {
@@ -653,8 +747,11 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertAlmostEqual(eff["voucher"], 0.48091848, places=7)
         self.assertTrue(
             self.sup.miner_passes_gate(pale, 1.18, outcomes=pale_outcomes))
-        self.assertIn("1800", self.sup.spend_args(1.18))
-        self.assertIn("900", self.sup.spend_args(0.8))
+        # spend_args carries base margin 900 at every ceiling;
+        # spend upgrades to 1800 at signing when planned >= 1.10.
+        self.assertEqual(eff["plannedEscrow"], 1.0)
+        args = self.sup.spend_args(1.18)
+        self.assertEqual(args[args.index("--close-margin-blocks") + 1], "900")
 
     def test_operator_ack_fail_cooldown_and_demotion(self):
         # ambitiouslabs 2026-12-24: coop long ago, two miners
@@ -726,8 +823,11 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(self.sup.allowance_ratio_estimate(row, outcomes, "conservative"), 60)
         self.assertEqual(self.sup.allowance_cap_estimate(row, outcomes, "expected"), 40434)
         eff = self.sup._job_efficiency(row, 1.18, outcomes)
-        self.assertEqual(eff["turns"], 40)
-        self.assertAlmostEqual(eff["voucher"], 0.9160352, places=7)
+        # Tariff brake at planned 1.17 caps 40-turn potential
+        # 0.916 to 38 turns / 0.870 (75% of planned escrow).
+        self.assertEqual(eff["turns"], 38)
+        self.assertAlmostEqual(eff["voucher"], 0.87023344, places=7)
+        self.assertEqual(eff["plannedEscrow"], 1.17)
         # Quality band is the exact offer-probe set; weak miner excluded.
         best = self._miner("bandBest", 0.10, cap=648699, max_dur=3600)
         best["operator"] = "band-op-best"

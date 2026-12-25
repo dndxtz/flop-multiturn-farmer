@@ -303,6 +303,8 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
     targetGn: opts.targetGn, maxDuration: opts.maxDuration,
     minDuration: opts.minDuration, closeMarginBlocks: opts.closeMarginBlocks,
     maxTurns: opts.turns, promptTokens: opts.promptTokens || 31000,
+    minVoucherEstimate: opts.minVoucherEstimate,
+    tipEstimate: opts.openTipFlop,
   });
 }
 
@@ -1532,7 +1534,14 @@ async function main() {
     let result = null;
     if (resume) {
       const target = { miner: resume.miner, operator: resume.operator || null, model: resume.model, endpoint: resume.endpoint };
-      result = await runMultiTurnChannel(api, pair, target, opts, resume);
+      // Resume --escrow is the journal's locked escrow (supervisor
+      // passes journal_escrow): a >=1.10 channel keeps its 1800
+      // close buffer even though fresh opens now start at 900 and
+      // upgrade only when the planned escrow reaches 1.10.
+      const resumeOpts = opts.escrow >= 1.10
+        ? { ...opts, closeMarginBlocks: Math.max(opts.closeMarginBlocks, 1800) }
+        : opts;
+      result = await runMultiTurnChannel(api, pair, target, resumeOpts, resume);
     }
     const miners = result ? [] : await discoverMiners(opts, api, address);
     if (!result && !miners.length) throw new Error(`No ready miners pass escrow/cap gate (targetGn=${opts.targetGn}, maxDuration=${opts.maxDuration}, closeMarginBlocks=${opts.closeMarginBlocks})`);
@@ -1583,8 +1592,29 @@ async function main() {
       const fr = fresh.row;
       target.operator = fr.operator || target.operator;
       console.log(`[pre-sign] miner=${target.miner} operator=${fr.operator || target.operator || '?'} finishTier=${minerFinishTier({ ...fr, miner: target.miner }, loadMinerOutcomes())} third-party=yes calibration=ACTIVE on-chain cap=${target.cap_gflops} leaseLeft=${target.calibrationLeaseLeftBlocks} blocks queue waiting=${fr.waiting} in_progress=${fr.in_progress} free=${fr.capacity_free_slots} challenge=${challenge.ms}ms endpoint=${target.endpoint}`);
-      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, outcomes: loadMinerOutcomes(), ratioMode: 'expected', durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
-      if (plan) console.log(`[job-plan] model=${plan.model} escrow~${plan.escrow} turnsFit=${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} singleTurnVoucher~${plan.singleTurnVoucher.toFixed(4)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
+      // Fresh job plan on the row fetched seconds ago decides the
+      // escrow actually locked: --escrow is only the tier ceiling.
+      // A candidate whose fresh plan no longer clears the voucher
+      // floor (or the high-escrow short-window rule at its PLANNED
+      // escrow) is skipped pre-sign, never signed at the ceiling.
+      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes: loadMinerOutcomes(), ratioMode: 'expected', durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
+      if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
+      const effDur = effectiveChannelDuration(fr, opts.maxDuration);
+      if (!plan || plan.turns < 4 ||
+          (opts.minVoucherEstimate > 0 &&
+            plan.voucherEstimate < opts.minVoucherEstimate) ||
+          (plan.plannedEscrow >= 1.10 && effDur < 3600 &&
+            !(plan.turns >= 16 && plan.voucherEstimate >= 0.30))) {
+        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (fresh job plan below floor: turns=${plan?.turns ?? 0} voucherEst=${plan?.voucherEstimate?.toFixed(4) ?? 'n/a'} plannedEscrow=${plan?.plannedEscrow ?? 'n/a'}); no escrow opened`);
+        return null;
+      }
+      const signingOpts = {
+        ...opts,
+        escrow: plan.plannedEscrow,
+        closeMarginBlocks: plan.plannedEscrow >= 1.10
+          ? Math.max(opts.closeMarginBlocks, 1800)
+          : opts.closeMarginBlocks,
+      };
       console.log(`\nTrying miner   : ${target.miner.slice(0, 14)}… | load=${fr.in_progress} | free=${fr.capacity_free_slots} | minEscrow=${target.minEscrowFlop} | ${target.model}`);
       if (opts.dryRun) {
         console.log(`[dry-run] Miner candidate reachable: ${target.miner} | cap=${target.cap_gflops} | allowanceCapEst=${plan?.allowanceCapEstimate ?? target.allowanceCapGnPerBlock ?? '?'} Gn/block ratio=${plan?.allowanceRatio?.toFixed(1) ?? '?'} | model=${target.model}`);
@@ -1594,7 +1624,7 @@ async function main() {
       try {
         if (!allowForce) offerProbesUsed++;
         const opened = await runMultiTurnChannel(api, pair, target, {
-          ...opts,
+          ...signingOpts,
           deferForceOpen: !allowForce && !opts.strictMiner,
           offerProbesUsed: Math.max(0, offerProbesUsed - (allowForce ? 0 : 1)),
           offerCandidatesRemaining: candidatesRemaining,

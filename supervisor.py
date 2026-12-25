@@ -6,7 +6,9 @@ the recipe defaults: ~31k-token repeat prompt, adaptive 8-40 turns
 (FLOP_MIN_TURNS-FLOP_TURNS), max_tokens 8
 (+ /no_think in the prompt), adaptive escrow tiers
 0.8 -> 0.96 -> 1.18 FLOP (lowest tier with a gate-passing miner
-wins per new channel; jobs expecting <0.18 voucher are rejected),
+are ceilings, escrow job-sized at signing; jobs expecting
+<0.20 voucher are rejected by default, FLOP_MIN_VOUCHER_EST
+overrides),
 up to 2 parallel
 workers, a 5 FLOP balance reserve that is never spent, and a faucet
 refill claim immediately after each settle. Miners are picked per
@@ -66,7 +68,7 @@ FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
 Testnet only. The passphrase never leaves this machine: it is read
 from your local file and fed to child processes over stdin.
 """
-import json, os, re, subprocess, threading, time, urllib.request
+import functools, json, math, os, re, subprocess, threading, time, urllib.request
 try:
     import fcntl  # POSIX only; supervisor lock needs it
 except ImportError:  # Windows: no fcntl, main() refuses with a clear message
@@ -144,10 +146,22 @@ def parse_escrow_tiers_env(env):
 ESCROW_TIERS = parse_escrow_tiers_env(os.environ)
 ESCROW = ESCROW_TIERS[0]  # lowest tier: defaults + claim gate cost
 
-OPEN_FEE_EST = 1.17  # observed open fee ~1.16-1.17 FLOP (fee multiplier ~100x)
+# Open-path fee estimates at fee multiplier ~100x / spec 1014058
+# (verified partialFee via payment_queryInfo, 2026-12-25). Ranking
+# prices the expected path; reserve/claim accounting prices the
+# worst path (signed offer + tip) so the reserve cannot be breached
+# by landing on the dearer extrinsic. Mirror lib/common.mjs.
+FORCE_OPEN_FEE_EST = 0.85113744657
+SIGNED_OFFER_FEE_EST = 1.16653694749
+OPEN_FEE_EST = SIGNED_OFFER_FEE_EST  # worst-path partial fee
+def open_fee_estimate(m):
+    signed = m.get("signed_offer") is True or m.get("signedOffer") is True
+    if signed or m.get("offerOnly") is not False:
+        return SIGNED_OFFER_FEE_EST
+    return FORCE_OPEN_FEE_EST
 def channel_cost(escrow):
-    # One channel costs escrow + open fee (escrow 0.69 -> ~1.86).
-    return float(escrow) + OPEN_FEE_EST
+    # Worst-path capital: escrow + signed-offer fee + tip.
+    return float(escrow) + SIGNED_OFFER_FEE_EST + float(OPEN_TIP_FLOP)
 def parse_turns_env(env):
     """Adaptive turns: FLOP_TURNS is the ceiling, FLOP_MIN_TURNS the
     floor (miner gate + offer filter). Default 40/8: a 39-turn 14b
@@ -178,7 +192,10 @@ def parse_open_transport_env(env):
     """Open era/tip for congested pools. Era 64/tip 0 died unincluded
     repeatedly at ~5k pending extrinsics (2026-12-24); era 256 + tip
     0.25 FLOP got a force-open included (block 232 of the era) and
-    mint-verified. Tip is paid only on inclusion. Invalid values
+    mint-verified. Default tip is now 0.065: verified priority
+    ceilings at spec 1014058 are 0.041924 (forceOpen) and 0.057466
+    (signed/profiled offer), so 0.065 already saturates priority;
+    0.25 only overpaid. Tip is paid only on inclusion. Invalid values
     refuse to start rather than silently signing a bad era/tip."""
     raw_era = str(env.get("FLOP_OPEN_ERA_PERIOD") or "256").strip() or "256"
     try:
@@ -187,7 +204,7 @@ def parse_open_transport_env(env):
         raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
     if era < 4 or era > 1024 or (era & (era - 1)) != 0:
         raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
-    raw_tip = str(env.get("FLOP_OPEN_TIP_FLOP") or "0.25").strip() or "0.25"
+    raw_tip = str(env.get("FLOP_OPEN_TIP_FLOP") or "0.065").strip() or "0.065"
     try:
         tip = float(raw_tip)
     except ValueError:
@@ -196,6 +213,27 @@ def parse_open_transport_env(env):
         raise SystemExit(f"FLOP_OPEN_TIP_FLOP harus angka 0..2, dapat: {raw_tip!r}")
     return era, ("%g" % tip)
 OPEN_ERA_PERIOD, OPEN_TIP_FLOP = parse_open_transport_env(os.environ)
+def parse_min_voucher_est_env(env):
+    """Default voucher-estimate floor 0.20 (user decision
+    2026-12-25: "0.2 + lah pokoknya"). ~9x14b / ~15x8b / ~22x4b
+    turns at 31k prompt; no model/finishTier/duration-3600
+    requirement is added, the turns only have to fit
+    duration-closeMargin + tariff brake + fresh core gate.
+    Planned escrow at the floor is 0.27 when
+    minEscrow is smaller. FLOP_MIN_VOUCHER_EST overrides (0
+    disables the floor); invalid values refuse to start. A
+    narrower pool may idle when only small jobs serve."""
+    raw = str(env.get("FLOP_MIN_VOUCHER_EST") or "").strip()
+    if not raw:
+        return 0.20
+    try:
+        value = float(raw)
+    except ValueError:
+        raise SystemExit(f"FLOP_MIN_VOUCHER_EST harus angka 0..2, dapat: {raw!r}")
+    if not 0 <= value <= 2:
+        raise SystemExit(f"FLOP_MIN_VOUCHER_EST harus angka 0..2, dapat: {raw!r}")
+    return value
+MIN_VOUCHER_EST = parse_min_voucher_est_env(os.environ)
 GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
 # Miner gate quality target: at least 16 turns of allowance potential.
 # Gating only on MIN_TURNS (8) traps the farm in the cheapest tier even
@@ -211,6 +249,7 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--max-duration", "3600", "--min-duration", "1800",
               "--max-parallel", str(MAX_PARALLEL),
               "--target-gn", str(GN_TARGET), "--close-margin-blocks", "900",
+              "--min-voucher-est", str(MIN_VOUCHER_EST),
               "--open-era-period", str(OPEN_ERA_PERIOD),
               "--open-tip-flop", OPEN_TIP_FLOP]
 CLOSE_MARGIN_BLOCKS = 900  # allowance must land before this window; proven safe margin 2026-12-24
@@ -222,7 +261,10 @@ CLOSE_MARGIN_BLOCKS = 900  # allowance must land before this window; proven safe
 # still fits the full 39/40-turn job; on 2400 it deliberately
 # shrinks the job (see short-duration floor below) instead of
 # betting 1.18 escrow + ~1.1 fee/tip on a clean close.
-HIGH_ESCROW_THRESHOLD = 1.18
+# Threshold is 1.10, not the 1.18 tier top: a job-sized
+# planned escrow of 1.17 is the same close bet as 1.18, so the
+# 1800 buffer must not cliff off just below the tier.
+HIGH_ESCROW_THRESHOLD = 1.10
 HIGH_ESCROW_CLOSE_MARGIN_BLOCKS = 1800
 HIGH_ESCROW_SHORT_DURATION_MIN_TURNS = 16
 HIGH_ESCROW_SHORT_DURATION_MIN_VOUCHER = 0.30
@@ -243,7 +285,10 @@ MIN_CHANNEL_DURATION = 1800  # 32-turn recipe: 1200 windows are too short and we
 # proof) may only be probed at the cheapest escrow, never 1.18.
 # Idle beats burning escrow on an unproven ack. Escape hatch for
 # operators who accept the gamble: FLOP_ALLOW_UNKNOWN_HIGH_ESCROW=1.
-MIN_VOUCHER_EST = 0.18
+# MIN_VOUCHER_EST (default 0.20) is parsed above from
+# FLOP_MIN_VOUCHER_EST; mirror MIN_VOUCHER_ESTIMATE in
+# lib/common.mjs. Smaller proven jobs (12x4b = 0.1092) need an
+# explicit override to pass again.
 UNKNOWN_MINER_MAX_ESCROW = 0.8
 ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
     "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
@@ -853,51 +898,141 @@ def allowance_cap_estimate(m, outcomes=None, mode="conservative"):
     return int(int(m.get("cap_gflops") or 0) //
                allowance_ratio_estimate(m, outcomes, mode))
 
+def job_sized_escrow(voucher_potential, min_escrow, effective_cap):
+    """Mirror jobSizedEscrow in lib/common.mjs: lock only what the
+    planned job needs for the 75% tariff brake to fit, floored by
+    minEscrow, capped by the tier ceiling. 0.1092/0.10/0.8 -> 0.15;
+    0.1365/0.5 -> 0.5. None on invalid inputs."""
+    try:
+        potential = float(voucher_potential)
+        mn = float(min_escrow)
+        cap = float(effective_cap)
+    except Exception:
+        return None
+    import math as _math
+    if not all(_math.isfinite(x) for x in (potential, mn, cap)):
+        return None
+    if potential < 0 or mn < 0 or cap < 0 or mn > cap:
+        return None
+    sized = _math.ceil((potential / 0.75) * 100 - 1e-9) / 100
+    return min(cap, max(mn, sized))
+
+def _finish_tier_factor(tier):
+    """Bounded finish-tier ranking factor, mirror
+    finishTierFactor in lib/common.mjs: proven coop-settle
+    history overcomes a modest efficiency gap (ft4 vs ft1 =
+    1.33x), never a far more efficient job. ft<=0 is excluded
+    by the pool filter, not priced."""
+    if tier >= 4:
+        return 1.0
+    return {3: 0.92, 2: 0.85, 1: 0.75}.get(tier, 0.5)
+
+def _directory_voucher_hint(m):
+    """Directory voucher hint, tiebreak only: credited counts
+    only with >=100 distinct buyers, log scale. Mirror
+    directoryVoucherHint in lib/common.mjs."""
+    v = m.get("vouchers") or {}
+    try:
+        credited = float(v.get("credited") or 0)
+        buyers = float(v.get("buyers") or 0)
+    except Exception:
+        return 0.0
+    if credited <= 0 or buyers < 100:
+        return 0.0
+    return math.log1p(credited) + math.log1p(buyers)
+
 def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected"):
-    """Expected voucher per (escrow+open fee) per allowance-hour
-    for one miner at one escrow tier. Mirror of servingJobPlan
-    efficiencyScore in lib/common.mjs. Respects offer maxTurns
-    (the old _voucher_est ignored it and overvalued maxTurns=12
-    low-cap 4b pools). Allowance blocks = aggregateGn /
-    snapshotCapEst (cap_gflops / learned ratio, /32 prior)."""
+    """Expected voucher per (planned escrow+open fee) per
+    allowance-hour. `tier` is a CEILING, not the amount locked:
+    escrow is job-sized (job_sized_escrow) from the turns that fit
+    the allowance window. Mirror of servingJobPlan. Only a job
+    whose PLANNED escrow reaches 1.18 replans with the 1800-block
+    close buffer; small jobs under a 1.18 ceiling keep margin 900.
+    Threshold 1.10 planned escrow (no 1.17/1.18 cliff)."""
+    zero = {"score": 0.0, "voucher": 0.0, "turns": 0,
+            "allowanceBlocks": 0, "plannedEscrow": None,
+            "voucherPotential": 0.0}
     try:
         gn_turn = _gn_per_turn(m.get("model"))
         cap_est = allowance_cap_estimate(m, outcomes, ratio_mode)
         eff_dur = min(int(m.get("maxDurationSeconds") or 0), 3600)
         if not gn_turn or cap_est <= 0 or eff_dur < MIN_CHANNEL_DURATION:
-            return {"score": 0.0, "voucher": 0.0, "turns": 0,
-                    "allowanceBlocks": 0}
-        allowance_gn = cap_est * max(
-            0, eff_dur - close_margin_for_tier(tier))
-        # Recipe turn ceiling (FLOP_TURNS; live wrapper sets 40)
-        # caps the job just like offer maxTurns does.
-        turns = min(TURNS, int(allowance_gn // gn_turn))
-        max_turns = m.get("maxTurns")
-        if max_turns is not None and int(max_turns) > 0:
-            turns = min(turns, int(max_turns))
-        if turns < 1:
-            return {"score": 0.0, "voucher": 0.0, "turns": 0,
-                    "allowanceBlocks": 0}
-        aggregate = turns * gn_turn
-        voucher = min(float(tier), aggregate * 2e-8)
-        allowance_blocks = -(-int(aggregate) // cap_est)
+            return zero
+        min_escrow = float(m.get("minEscrowFlop", 9))
+        def plan_at(margin):
+            allowance_gn = cap_est * max(0, eff_dur - margin)
+            turns = min(TURNS, int(allowance_gn // gn_turn))
+            max_turns = m.get("maxTurns")
+            if max_turns is not None and int(max_turns) > 0:
+                turns = min(turns, int(max_turns))
+            if turns < 1:
+                return None
+            aggregate = turns * gn_turn
+            potential = aggregate * 2e-8
+            planned = job_sized_escrow(potential, min_escrow, float(tier))
+            if planned is None:
+                return None
+            # Tariff brake: payable stops at 75% of planned escrow.
+            # Turns beyond the brake mint nothing, so plan/voucher/
+            # allowance wait stop there (mirror servingJobPlan).
+            brake_turns = int((0.75 * planned + 1e-12) // (gn_turn * 2e-8))
+            if brake_turns < turns:
+                turns = brake_turns
+                if turns < 1:
+                    return None
+                aggregate = turns * gn_turn
+                potential = aggregate * 2e-8
+                planned = job_sized_escrow(
+                    potential, min_escrow, float(tier))
+                if planned is None:
+                    return None
+            return {"turns": turns, "aggregate": aggregate,
+                    "voucherPotential": potential,
+                    "plannedEscrow": planned, "margin": margin}
+        plan = plan_at(CLOSE_MARGIN_BLOCKS)
+        if plan is None:
+            return zero
+        if (plan["plannedEscrow"] >= HIGH_ESCROW_THRESHOLD
+                and CLOSE_MARGIN_BLOCKS < HIGH_ESCROW_CLOSE_MARGIN_BLOCKS):
+            plan = plan_at(HIGH_ESCROW_CLOSE_MARGIN_BLOCKS)
+            if plan is None:
+                return zero
+        planned = plan["plannedEscrow"]
+        voucher = min(planned, 0.75 * planned, plan["voucherPotential"])
+        allowance_blocks = -(-int(plan["aggregate"]) // cap_est)
         hours = max(allowance_blocks, 1) * BLOCK_SECONDS_EST / 3600
-        score = _serving_risk_factor(m) * _miner_history_factor(m, outcomes) * voucher / ((float(tier) + OPEN_FEE_EST) * hours)
-        return {"score": score, "voucher": voucher, "turns": turns,
+        fee_est = open_fee_estimate(m)
+        tip_est = float(OPEN_TIP_FLOP)
+        capital = planned + fee_est + tip_est
+        # Raw: voucher per capital at risk per allowance-hour.
+        # Score prices ack/close evidence on top: serving headroom/
+        # offer factor, miner history, bounded finish-tier factor.
+        raw_score = voucher / (capital * hours)
+        finish_tier = miner_finish_tier(m, outcomes)
+        score = (_serving_risk_factor(m)
+                 * _miner_history_factor(m, outcomes)
+                 * _finish_tier_factor(finish_tier) * raw_score)
+        return {"score": score, "rawScore": raw_score,
+                "feeEstimate": fee_est, "tipEstimate": tip_est,
+                "capitalEstimate": capital,
+                "finishTier": finish_tier,
+                "voucher": voucher,
+                "turns": plan["turns"],
                 "allowanceBlocks": allowance_blocks, "capEst": cap_est,
-                "closeMarginBlocks": close_margin_for_tier(tier),
+                "plannedEscrow": planned,
+                "voucherPotential": plan["voucherPotential"],
+                "closeMarginBlocks": plan["margin"],
                 "effectiveDuration": eff_dur,
                 "allowanceRatio": allowance_ratio_estimate(m, outcomes, ratio_mode)}
     except Exception:
-        return {"score": 0.0, "voucher": 0.0, "turns": 0,
-                "allowanceBlocks": 0}
+        return zero
 
 def miner_passes_gate(m, tier, banned=(), outcomes=None):
     """Gate penuh satu miner untuk satu tier escrow: ready, slot
     bebas, tidak diban, minEscrow <= tier, window maxDuration >= 1800
     (adaptif: 1800 hanya lolos bila formula allowance di bawah lolos
     dengan margin tutup tier yang sama, 900 atau 1800 untuk
-    escrow >=1.18; 1200 tetap ditolak),
+    escrow >=1.10; 1200 tetap ditolak),
     dan allowance cap cukup: floor(cap_gflops/learned-ratio) *
     (maxDuration-closeMargin)
     >= targetGn min-turn. Miner murah window pendek TIDAK lolos,
@@ -951,20 +1086,19 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None):
         # Gate: at least 4 substantive turns of THIS model fit the
         # allowance window, or the old 16-turn Gn target passes.
         eff_dur = min(max_dur, 3600)
+        # Allowance entry check at the base 900 margin; _job_efficiency
+        # replans with 1800 only when PLANNED escrow reaches 1.18.
         allowance_gn = allowance_cap_estimate(m, outcomes, "conservative") * max(
-            0, eff_dur - close_margin_for_tier(tier))
+            0, eff_dur - CLOSE_MARGIN_BLOCKS)
         gn_per_turn = _gn_per_turn(m.get("model"))
         if not (gn_per_turn and allowance_gn >= gn_per_turn * 4
                 or allowance_gn >= GN_TARGET):
             return False
-        # Job-quality floor: voucherEst 0.0109 and 4b 8-turn 0.0728
-        # jobs tie up a slot + ~1.1 FLOP open fee for voucher that
-        # cannot justify ack/close risk (2026-12-24). Require at
-        # least 4 substantive turns and voucherEst >= 0.18 at THIS
-        # tier (14b 8 turns = 0.183 passes; ambitiouslabs 4b
-        # maxTurns=8 = 0.0728 idles instead of burning escrow).
+        # Job-quality floor MIN_VOUCHER_EST (default 0.20):
+        # ~9x14b / ~15x8b / ~22x4b turns, planned escrow 0.27 at
+        # the floor. No model/duration-3600 requirement added.
         job = _job_efficiency(m, tier, outcomes, ratio_mode="conservative")
-        if float(tier) >= HIGH_ESCROW_THRESHOLD and eff_dur < 3600:
+        if (job.get("plannedEscrow") or 0) >= HIGH_ESCROW_THRESHOLD and eff_dur < 3600:
             # Short high-escrow window: the 1800-block close buffer
             # already shrank the job in _job_efficiency. Only take
             # it when the shrunken job is still substantive; a
@@ -1067,25 +1201,61 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     (proof 2026-12-23: voucher 0.0455, slot ~50 menit) padahal
     tier 1.18 14b bisa ~0.35 voucher dalam allowance wait mirip.
     Sekarang semua tier dievaluasi: skor = voucher harapan per
-    (escrow+open fee) per allowance-hour (_job_efficiency,
-    menghormati maxTurns). Finish tier tetap primer secara grup:
-    proven signer (3/2) mengalahkan unknown (1) mengalahkan
-    recent-fail (<=0) berapa pun skornya; di dalam grup yang
-    sama efisiensi yang menentukan, jadi tier murah hanya menang
-    kalau job-nya memang sebagus tier mahal. Guard pool: pool
-    >=3 lebih dipilih bila skornya >= separuh skor terbaik di
-    grup sama, supaya slot paralel tidak menumpuk di satu miner.
+    (planned escrow + fee jalur open + tip) per allowance-hour
+    (_job_efficiency, menghormati maxTurns + tariff brake), dikali
+    faktor risiko serving/history dan faktor finish-tier terbatas
+    (ft4 1.0 / ft3 0.92 / ft2 0.85 / ft1 0.75). Efisiensi primer:
+    proven signer mengalahkan selisih kecil, bukan job kecil/cepat
+    yang jauh lebih efisien. Hint voucher direktori hanya
+    tiebreak dalam band skor 1%. Guard pool: pool >=3 lebih
+    dipilih bila skornya >= separuh skor terbaik, supaya slot
+    paralel tidak menumpuk di satu miner/operator.
     Offer live tetap diverifikasi spend sebelum escrow lock;
     serving gate tidak berubah.
     """
     outcomes = load_miner_outcomes()
-    def _finish_group(ft):
-        # Miner-level proven (4) outranks operator-only (3)
-        # outranks directory-proven (2) outranks unknown (1)
-        # outranks recent fail (<=0), across tiers too: a tier
-        # whose best is only operator-proven must not beat a
-        # tier with a miner-level proven settler on efficiency.
-        return ft if ft >= 1 else 0
+    def _rank_cmp(a, b):
+        # Expected voucher per capital per allowance-hour first
+        # (score already prices serving/history risk + bounded
+        # finish-tier factor). Directory hint is tiebreak only
+        # inside a 1% score band, after finish tier. Mirror
+        # filterAndRankMiners sort in lib/common.mjs.
+        score_a = _job_efficiency(a, tier, outcomes)["score"]
+        score_b = _job_efficiency(b, tier, outcomes)["score"]
+        # 1% log buckets keep the comparator transitive in big
+        # pools: same bucket = efficiency tie for ft/hint.
+        def _bucket(score):
+            return (math.floor(math.log(score) / math.log(1.01))
+                    if score > 0 else -math.inf)
+        if _bucket(score_b) != _bucket(score_a):
+            return -1 if _bucket(score_b) < _bucket(score_a) else 1
+        ft_diff = miner_finish_tier(b, outcomes) - miner_finish_tier(a, outcomes)
+        if ft_diff:
+            return -1 if ft_diff < 0 else 1
+        hint_diff = _directory_voucher_hint(b) - _directory_voucher_hint(a)
+        if hint_diff:
+            return -1 if hint_diff < 0 else 1
+        if score_b != score_a:
+            return -1 if score_b < score_a else 1
+        queue_a = (a.get("waiting") or 0) + (a.get("in_progress") or 0)
+        queue_b = (b.get("waiting") or 0) + (b.get("in_progress") or 0)
+        if queue_a != queue_b:
+            return -1 if queue_a < queue_b else 1
+        util_a = (a.get("in_progress") or 0) / max(1, (a.get("in_progress") or 0) + (a.get("capacity_free_slots") or 0))
+        util_b = (b.get("in_progress") or 0) / max(1, (b.get("in_progress") or 0) + (b.get("capacity_free_slots") or 0))
+        if util_a != util_b:
+            return -1 if util_a < util_b else 1
+        for key_a, key_b in (
+                (1 if a.get("maxDurationSeconds", 0) >= 3600 else 0,
+                 1 if b.get("maxDurationSeconds", 0) >= 3600 else 0),
+                (_model_params_b(a.get("model")),
+                 _model_params_b(b.get("model"))),
+                (a.get("cap_gflops") or 0, b.get("cap_gflops") or 0),
+                (a.get("maxDurationSeconds", 0),
+                 b.get("maxDurationSeconds", 0))):
+            if key_a != key_b:
+                return -1 if key_b < key_a else 1
+        return 0
     candidates = []
     empty = []
     excluded_miners = {str(x).lower() for x in exclude_miners if x}
@@ -1101,38 +1271,38 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
         # (tier <= 0) never enter the pool, even if they are the
         # only gate-passers: idle beats a proven non-acker.
         pool = [m for m in pool if miner_finish_tier(m, outcomes) >= 1]
-        if not ALLOW_UNKNOWN_HIGH_ESCROW and tier > UNKNOWN_MINER_MAX_ESCROW:
-            # Unknown ack is a probe, not a 1.18 bet (2026-12-24:
-            # ft1 flpfyi + mowan233 both PendingAck to deadline at
-            # escrow 1.18). Proven/directory-credited miners only
-            # above the cheapest tier.
+        if not ALLOW_UNKNOWN_HIGH_ESCROW:
+            # Unknown ack is a probe, not a big bet (2026-12-24: ft1
+            # miners PendingAcked to deadline at escrow 1.18). The
+            # cap is on PLANNED escrow now: an unknown miner whose
+            # job sizes to 0.27 under a 1.18 ceiling is a 0.27 bet
+            # and stays; locking >0.8 still needs ft>=2.
             pool = [m for m in pool
-                    if miner_finish_tier(m, outcomes) >= 2]
+                    if miner_finish_tier(m, outcomes) >= 2
+                    or (_job_efficiency(m, tier, outcomes)
+                        .get("plannedEscrow") or 9)
+                    <= UNKNOWN_MINER_MAX_ESCROW]
         if not pool:
             empty.append(tier)
             continue
-        pool.sort(key=lambda m: (-miner_finish_tier(m, outcomes),
-                                 -_job_efficiency(m, tier, outcomes)["score"],
-                                 (m.get("waiting") or 0) + (m.get("in_progress") or 0),
-                                 (m.get("in_progress") or 0) / max(1, (m.get("in_progress") or 0) + (m.get("capacity_free_slots") or 0)),
-                                 -(1 if m.get("maxDurationSeconds", 0) >= 3600 else 0),
-                                 -_model_params_b(m.get("model")),
-                                 -(m.get("cap_gflops") or 0),
-                                 -m.get("maxDurationSeconds", 0)))
+        pool.sort(key=functools.cmp_to_key(_rank_cmp))
         best = pool[0]
         candidates.append({
-            "group": _finish_group(miner_finish_tier(best, outcomes)),
             "score": _job_efficiency(best, tier, outcomes)["score"],
             "tier": tier, "pool": pool,
         })
     if not candidates:
         return None, [], list(tiers)
-    candidates.sort(key=lambda c: (-c["group"], -c["score"], c["tier"]))
+    # Cross-tier choice by best ranking score (efficiency/hour with
+    # bounded finish-tier factor), lowest ceiling on ties. Guard:
+    # a roomy pool (>=3) within half the best score is preferred
+    # over a singleton pool so parallel slots do not stack on one
+    # miner/operator; it never resurrects a far weaker job.
+    candidates.sort(key=lambda c: (-c["score"], c["tier"]))
     chosen = candidates[0]
     if len(chosen["pool"]) < 3:
         roomy = [c for c in candidates
-                 if c["group"] == chosen["group"]
-                 and len(c["pool"]) >= 3
+                 if len(c["pool"]) >= 3
                  and c["score"] >= 0.5 * chosen["score"]]
         if roomy:
             chosen = roomy[0]
@@ -1179,7 +1349,10 @@ def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None):
             ft = miner_finish_tier(m, outcomes)
             if ft < 1:
                 bump("finish_tier"); continue
-            if not ALLOW_UNKNOWN_HIGH_ESCROW and tier > UNKNOWN_MINER_MAX_ESCROW and ft < 2:
+            if (not ALLOW_UNKNOWN_HIGH_ESCROW and ft < 2
+                    and (_job_efficiency(m, tier, outcomes)
+                         .get("plannedEscrow") or 9)
+                    > UNKNOWN_MINER_MAX_ESCROW):
                 bump("unknown_high_escrow"); continue
             bump("pass")
         except Exception:
@@ -1307,7 +1480,11 @@ def spend_args(escrow=None, max_turns=None, min_turns=None):
             "--max-duration", "3600", "--min-duration", "1800",
               "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(QUALITY_TARGET_TURNS * GN_PER_TURN),
-            "--close-margin-blocks", str(close_margin_for_tier(escrow)),
+            # Base margin 900: --escrow is a ceiling, spend sizes
+            # escrow to the job and upgrades to the 1800 buffer at
+            # signing only when planned escrow reaches 1.18.
+            "--close-margin-blocks", str(CLOSE_MARGIN_BLOCKS),
+            "--min-voucher-est", str(MIN_VOUCHER_EST),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
 def journal_escrow(slot):
@@ -1322,9 +1499,11 @@ def journal_escrow(slot):
 def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
                              exclude=(), exclude_operators=(),
                              limit=OFFER_PROBE_CANDIDATES):
-    """Ordered quality band for live-offer probing: same finish tier
-    as the best miner and at least half its efficiency score, rotated
-    by slot+attempt for parallel spread, capped at `limit`. Spend
+    """Ordered quality band for live-offer probing: at least half
+    the best ranking score (finish tier already priced into the
+    score as a bounded factor, so a far more efficient lower-tier
+    job is not excluded), rotated by slot+attempt for parallel
+    spread, capped at `limit`. Spend
     probes mailbox offers inside this exact set and defers force-open
     while a later candidate may hold a live signed offer; it never
     falls through outside the band. The old whole-pool rotation
@@ -1346,26 +1525,15 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
             return []
     outcomes = outcomes if outcomes is not None else load_miner_outcomes()
     best = pool[0]
-    best_ft = miner_finish_tier(best, outcomes)
     best_score = _job_efficiency(best, tier, outcomes)["score"]
     band = [m for m in pool
-            if miner_finish_tier(m, outcomes) == best_ft
-            and (best_score <= 0
-                 or _job_efficiency(m, tier, outcomes)["score"] >= 0.5 * best_score)]
+            if best_score <= 0
+            or _job_efficiency(m, tier, outcomes)["score"] >= 0.5 * best_score]
     if not band:
         band = [best]
     start = (slot + attempt) % len(band)
     rotated = band[start:] + band[:start]
-    # Probe extras: operator-proven (ft>=3) lower-tier candidates with
-    # comparable efficiency may join ONLY as live-signed-offer probes.
-    # If one holds a mailbox offer it can beat a force-open on the
-    # best miner; if none does, spend force-opens deferred candidates
-    # in probe order, so the quality band still goes first. Unknown
-    # ft1/ft2 miners never jump a proven signer this way.
-    extras = [m for m in pool if m not in band
-              and miner_finish_tier(m, outcomes) >= 3
-              and (best_score <= 0
-                   or _job_efficiency(m, tier, outcomes)["score"] >= 0.5 * best_score)]
+    extras = []
     # Diversify the probe set itself: at most one candidate per
     # operator, so a live-offer probe is not five doors into the
     # same saturated backend. Unknown operator falls back to miner
@@ -1793,6 +1961,7 @@ def worker(slot):
             # tingkat per retry (pool murah tanpa signed offer tidak
             # boleh menjebak worker), lalu wrap ke tier terendah.
             escrow = ESCROW_TIERS[0]
+            planned_max = escrow
             chosen_miner = None
             chosen_candidates = []
             chosen_rows = []
@@ -1828,7 +1997,7 @@ def worker(slot):
                             "lowestMinEscrow": lowest, "ready": len(ready),
                             "reject": breakdown})
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
-                escrow = tier
+                escrow = tier  # ceiling handed to spend; it job-sizes
                 band = candidate_band_from_pool(
                     pool, tier, slot, attempt,
                     exclude=reserved_miners,
@@ -1843,7 +2012,10 @@ def worker(slot):
                 chosen_miner = pick.get("miner")
                 skip_note = (f"tier {skipped} dilewati: 0 miner lolos gate; "
                              if skipped else "")
-                log(f"w{slot} escrow tier {escrow} dipilih; {skip_note}"
+                planned_max = max(
+                    (_job_efficiency(m, escrow).get("plannedEscrow") or escrow)
+                    for m in chosen_rows) if chosen_rows else escrow
+                log(f"w{slot} escrow ceiling {escrow} planned<={planned_max} dipilih; {skip_note}"
                     f"miner {pick.get('endpoint')} operator={pick.get('operator')} "
                     f"reservedOps={sorted(reserved_ops)} "
                     f"minEscrow={pick.get('minEscrowFlop')} "
@@ -1896,9 +2068,12 @@ def worker(slot):
                 bal = balance()
                 if bal is None:
                     time.sleep(120); continue
-                cost = channel_cost(escrow)
+                # Reserve/intent accounting at the largest PLANNED
+                # escrow in the band, not the tier ceiling: spend
+                # locks job-sized escrow per candidate.
+                cost = channel_cost(planned_max)
                 if bal - cost < RESERVE:
-                    log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (escrow {escrow}); claim dulu")
+                    log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (planned escrow {planned_max}, ceiling {escrow}); claim dulu")
                     need_claim = True
                 else:
                     need_claim = False
@@ -1910,7 +2085,7 @@ def worker(slot):
                     write_open_intent(
                         slot,
                         chosen_rows or [{"miner": chosen_miner}],
-                        escrow=escrow)
+                        escrow=planned_max)
                     # Jalankan spend di thread ini tapi lepas open_lock setelah
                     # journal confirmed terdeteksi oleh monitor thread.
                     proc_holder = {}
@@ -1955,7 +2130,7 @@ def worker(slot):
                         except Exception: pass
                         time.sleep(5)
             if need_claim:
-                if not claim_now("reserve", escrow=escrow):
+                if not claim_now("reserve", escrow=planned_max):
                     time.sleep(300)
                 continue
             t.join()
