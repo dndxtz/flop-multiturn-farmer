@@ -391,38 +391,151 @@ MINER_CACHE_TTL_SECONDS = 25
 # it was the only candidate the slot idle-scans every 25s WITHOUT
 # spawning spend until cooldown expires. Spend gate unchanged.
 STRICT_FLAP_COOLDOWN_SECONDS = 600
-_strict_flap_until = {}  # miner.lower() -> epoch expiry
+STRICT_FLAP_MAX_COOLDOWN_SECONDS = 3600
+STRICT_FLAP_HISTORY_SECONDS = 6 * 3600
+STRICT_FLAP_ESCALATION_WINDOW_SECONDS = 2 * 3600
+_strict_flap_until = {}  # miner.lower() -> epoch expiry (cache)
 _strict_flap_lock = threading.Lock()
 
+
+def _strict_flap_entries(state):
+    """Normalize persisted strict-flap entries from supervisor state."""
+    raw = state.get("strictFlapCooldowns") if isinstance(state, dict) else None
+    entries = {}
+    if not isinstance(raw, dict):
+        return entries
+    for miner, value in raw.items():
+        key = str(miner or "").strip().lower()
+        if not key:
+            continue
+        if isinstance(value, dict):
+            try:
+                until = float(value.get("until") or 0)
+                failures = max(1, int(value.get("failures") or 1))
+                last_at = float(value.get("lastAt") or 0)
+            except (TypeError, ValueError):
+                continue
+        else:
+            try:
+                until = float(value or 0)
+            except (TypeError, ValueError):
+                continue
+            failures = 1
+            last_at = max(0.0, until - STRICT_FLAP_COOLDOWN_SECONDS)
+        if until > 0 or last_at > 0:
+            entries[key] = {
+                "until": until,
+                "failures": failures,
+                "lastAt": last_at,
+            }
+    return entries
+
+
+def _prune_strict_flap_entries(entries, ts):
+    """Drop stale history; expired cooldowns stay for escalation."""
+    stale = [
+        key for key, entry in entries.items()
+        if entry["until"] <= ts
+        and entry["lastAt"] < ts - STRICT_FLAP_HISTORY_SECONDS
+    ]
+    for key in stale:
+        del entries[key]
+    return bool(stale)
+
+
 def record_strict_flap(miners, now_ts=None):
-    """Start/refresh the strict-flap cooldown for miner(s)."""
+    """Persist a strict-flap cooldown, escalating repeated flaps.
+
+    The cooldown must survive supervisor restarts: an in-memory-only
+    cooldown let the same pre-sign-flapping miner be picked again
+    immediately after every restart. Repeated failures inside two
+    hours double the cooldown up to one hour; a proven channel open
+    clears the history. No escrow is involved in any of these paths.
+    """
     ts = time.time() if now_ts is None else float(now_ts)
-    until = ts + STRICT_FLAP_COOLDOWN_SECONDS
     recorded = []
-    with _strict_flap_lock:
-        for miner in miners or []:
-            key = str(miner or "").strip().lower()
-            if key:
+    with state_lock:
+        state = load_state()
+        entries = _strict_flap_entries(state)
+        _prune_strict_flap_entries(entries, ts)
+        with _strict_flap_lock:
+            for miner in miners or []:
+                key = str(miner or "").strip().lower()
+                if not key:
+                    continue
+                previous = entries.get(key)
+                if previous and ts - previous["lastAt"] <= \
+                        STRICT_FLAP_ESCALATION_WINDOW_SECONDS:
+                    failures = previous["failures"] + 1
+                else:
+                    failures = 1
+                cooldown = min(
+                    STRICT_FLAP_MAX_COOLDOWN_SECONDS,
+                    STRICT_FLAP_COOLDOWN_SECONDS * (2 ** (failures - 1)),
+                )
+                until = ts + cooldown
+                entries[key] = {
+                    "until": until,
+                    "failures": failures,
+                    "lastAt": ts,
+                }
                 _strict_flap_until[key] = until
                 recorded.append(key)
+        if recorded:
+            state["strictFlapCooldowns"] = entries
+            save_state(state)
     return recorded
+
 
 def strict_flap_cooldown_miners(now_ts=None):
     """Miner keys (lowercase) still in strict-flap cooldown.
 
-    Expired entries are pruned, so a miner becomes pickable again
-    on the first scan after its cooldown ends."""
+    Persisted entries are authoritative after a restart. Expired
+    cooldowns become pickable again on the first scan after expiry;
+    their recent failure history remains for escalation."""
     ts = time.time() if now_ts is None else float(now_ts)
-    with _strict_flap_lock:
-        expired = [k for k, v in _strict_flap_until.items() if v <= ts]
-        for k in expired:
-            del _strict_flap_until[k]
-        return set(_strict_flap_until)
+    with state_lock:
+        state = load_state()
+        entries = _strict_flap_entries(state)
+        changed = _prune_strict_flap_entries(entries, ts)
+        with _strict_flap_lock:
+            for key, until in list(_strict_flap_until.items()):
+                if until > ts and key not in entries:
+                    entries[key] = {
+                        "until": until,
+                        "failures": 1,
+                        "lastAt": max(
+                            0.0, until - STRICT_FLAP_COOLDOWN_SECONDS),
+                    }
+                    changed = True
+            cooling = {
+                key for key, entry in entries.items()
+                if entry["until"] > ts
+            }
+            _strict_flap_until.clear()
+            _strict_flap_until.update({
+                key: entries[key]["until"] for key in cooling
+            })
+        if changed:
+            state["strictFlapCooldowns"] = entries
+            save_state(state)
+        return cooling
+
 
 def clear_strict_flap(miner):
     """A miner that just opened a channel is serving again."""
-    with _strict_flap_lock:
-        _strict_flap_until.pop(str(miner or "").strip().lower(), None)
+    key = str(miner or "").strip().lower()
+    if not key:
+        return
+    with state_lock:
+        state = load_state()
+        entries = _strict_flap_entries(state)
+        removed = entries.pop(key, None) is not None
+        with _strict_flap_lock:
+            removed = _strict_flap_until.pop(key, None) is not None or removed
+        if removed:
+            state["strictFlapCooldowns"] = entries
+            save_state(state)
 OFFER_PROBE_CANDIDATES = 5
 ENDPOINT_BLACKLIST = tuple(
     d.strip().lower().lstrip(".")
@@ -2917,7 +3030,7 @@ def worker(slot):
                 flapped = record_strict_flap(
                     chosen_candidates or [chosen_miner])
                 log(f"w{slot} pick flap/unreachable pre-open, no escrow; "
-                    f"cooldown {STRICT_FLAP_COOLDOWN_SECONDS}s miner="
+                    f"persisted cooldown miner="
                     f"{','.join(m[:14] for m in flapped) or '?'}; "
                     f"re-pick {SCAN_INTERVAL_SECONDS}s")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue

@@ -768,6 +768,45 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn("banned = banned | flap_cooldown", src)
         self.assertIn("not in flap_cooldown", src)
 
+    def test_strict_flap_cooldown_persists_and_escalates(self):
+        sup = self.sup
+        miner = "5FlapPersist"
+        key = miner.lower()
+        t0 = 2_000_000.0
+
+        sup.record_strict_flap([miner], now_ts=t0)
+        # Simulate a supervisor restart: the in-memory cache is gone,
+        # but the persisted cooldown must still exclude the miner.
+        sup._strict_flap_until.clear()
+        self.assertIn(key, sup.strict_flap_cooldown_miners(now_ts=t0 + 25))
+        self.assertNotIn(
+            key, sup.strict_flap_cooldown_miners(now_ts=t0 + 601))
+
+        # A repeat flap inside the escalation window cools down for
+        # 20 minutes, then 40 minutes, capped at one hour.
+        sup.record_strict_flap([miner], now_ts=t0 + 700)
+        self.assertIn(
+            key, sup.strict_flap_cooldown_miners(now_ts=t0 + 700 + 1199))
+        self.assertNotIn(
+            key, sup.strict_flap_cooldown_miners(now_ts=t0 + 700 + 1201))
+        sup.record_strict_flap([miner], now_ts=t0 + 2000)
+        self.assertIn(
+            key, sup.strict_flap_cooldown_miners(now_ts=t0 + 2000 + 2399))
+        sup.record_strict_flap([miner], now_ts=t0 + 4500)
+        self.assertIn(
+            key, sup.strict_flap_cooldown_miners(now_ts=t0 + 4500 + 3599))
+        self.assertNotIn(
+            key, sup.strict_flap_cooldown_miners(now_ts=t0 + 4500 + 3601))
+
+        # A proven open clears both the cooldown and its history.
+        sup.record_strict_flap([miner], now_ts=t0 + 5000)
+        sup.clear_strict_flap(miner)
+        sup._strict_flap_until.clear()
+        self.assertNotIn(
+            key, sup.strict_flap_cooldown_miners(now_ts=t0 + 5001))
+        self.assertNotIn(key, sup.load_state().get(
+            "strictFlapCooldowns", {}))
+
     def test_record_channel_failure_breaker_and_dedupe(self):
         # Ack timeout on resume must count toward the breaker;
         # same channel counted once even across restarts.
