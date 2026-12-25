@@ -2387,15 +2387,53 @@ def reserved_miners_operators(slot, rows=None, external=None):
                 "miner unknown")
     return miners, operators, blockers
 
-def record_channel_failure(slot, reason, channel_id=None):
-    """Count a terminal channel failure toward the circuit
-    breaker, deduped by channelId so a supervisor restart between
-    the terminal journal write and this count cannot double-count
-    or lose it. Ack timeout on the RESUME path previously counted
-    nothing (consecFail stayed 0 through two ack fails and the
-    supervisor opened a replacement before any evaluation,
-    2026-12-24). Returns True when the breaker tripped."""
+def failure_class(reason):
+    """Normalize terminal channel failures for the adaptive
+    circuit breaker. Distinct classes are distinct evidence: a
+    miner inference/retirement failure and a capacity-reservation
+    release caused by delayed open evidence should not pause every
+    slot for an hour when operators also differ."""
+    text = str(reason or "").lower()
+    for name in ("retired-cap0", "retired-session", "ack-timeout",
+                 "allowance-impossible", "expired-open",
+                 "close-unknown", "closed-unverified"):
+        if name in text:
+            return name
+    if "ack timed out" in text:
+        return "ack-timeout"
+    if "spend terminal" in text:
+        return "spend-terminal"
+    return "other"
+
+def record_channel_failure(slot, reason, channel_id=None,
+                           operator=None, now_ts=None):
+    """Count a terminal channel failure toward the adaptive
+    circuit breaker, deduped by channelId so a supervisor restart
+    between the terminal journal write and this count cannot
+    double-count or lose it.
+
+    Live 2026-12-25: mtk984-hash retired-session (inference 500,
+    then retirement 409) and tlaumonier-bc retired-cap0
+    (reservation released after delayed open evidence) tripped the
+    old any-two-failures breaker and paused all opens for one hour,
+    even though operator and failure class differed and the cause
+    of the second was already fixed. Idle slots mint zero, so the
+    global pause now requires repeated evidence of the same
+    operator OR the same failure class within one hour. Unknown
+    operator evidence keeps the old fail-closed behavior. Ack
+    timeout on the RESUME path still counts; it previously counted
+    nothing and replacements opened before any evaluation
+    (2026-12-24). Returns True when the breaker tripped."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    if operator is None:
+        try:
+            operator = (journal_record(slot) or {}).get("operator")
+        except Exception:
+            operator = None
+    operator = str(operator).strip().lower() or None
+    klass = failure_class(reason)
     tripped = False
+    adaptive_no_pause = False
     with state_lock:
         st = load_state()
         counted = st.get("countedFailureChannels") or []
@@ -2404,15 +2442,36 @@ def record_channel_failure(slot, reason, channel_id=None):
         if channel_id:
             counted = (counted + [channel_id])[-50:]
             st["countedFailureChannels"] = counted
+        events = [e for e in (st.get("failureEvents") or [])
+                  if isinstance(e, dict)
+                  and now_ts - float(e.get("at") or 0) <= 3600]
+        same_operator = bool(operator and any(
+            str(e.get("operator") or "").lower() == operator
+            for e in events))
+        same_class = any(e.get("class") == klass for e in events)
+        events.append({
+            "channelId": channel_id,
+            "operator": operator,
+            "class": klass,
+            "reason": str(reason),
+            "at": now_ts,
+        })
+        st["failureEvents"] = events[-50:]
         st["channelsFailed"] = st.get("channelsFailed", 0) + 1
         st["consecFail"] = st.get("consecFail", 0) + 1
-        if st["consecFail"] >= 2:
-            st["stopUntil"] = time.time() + 3600
+        if same_operator or same_class or (
+                operator is None and st["consecFail"] >= 2):
+            st["stopUntil"] = now_ts + 3600
             st["consecFail"] = 0
             tripped = True
+        elif st["consecFail"] >= 2:
+            adaptive_no_pause = True
         save_state(st)
-    log(f"w{slot} channel failure counted ({reason})"
-        + ("; circuit breaker: pause opens 1 jam" if tripped else ""))
+    log(f"w{slot} channel failure counted ({reason}; "
+        f"operator={operator or 'unknown'} class={klass})"
+        + ("; circuit breaker: pause opens 1 jam" if tripped else
+           "; adaptive breaker: no global pause "
+           "(different operator/class)" if adaptive_no_pause else ""))
     return tripped
 
 def spend_cmd(slot, miner=None, escrow=None, candidates=None,

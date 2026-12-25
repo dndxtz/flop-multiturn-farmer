@@ -773,6 +773,34 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertGreater(st["stopUntil"], 0)
         self.assertEqual(st["channelsFailed"], 2)
 
+    def test_adaptive_breaker_different_operator_and_class_no_global_pause(self):
+        # Live 2026-12-25: mtk984 retired-session and tlaumonier
+        # retired-cap0 paused every slot for one hour despite
+        # different operators, different causes, and a deployed
+        # fix for the second cause. Idle slots mint zero.
+        self.assertFalse(self.sup.record_channel_failure(
+            2, "resume terminal retired-session", "0xmtk",
+            operator="mtk984-hash", now_ts=1000))
+        self.assertFalse(self.sup.record_channel_failure(
+            1, "resume terminal retired-cap0", "0xtla",
+            operator="tlaumonier-bc", now_ts=1100))
+        st = self.sup.load_state()
+        self.assertEqual(st["consecFail"], 2)
+        self.assertFalse(st.get("stopUntil"))
+        self.assertEqual([e["class"] for e in st["failureEvents"]],
+                         ["retired-session", "retired-cap0"])
+
+    def test_adaptive_breaker_same_operator_still_pauses(self):
+        self.assertFalse(self.sup.record_channel_failure(
+            0, "resume terminal retired-session", "0xone",
+            operator="same-operator", now_ts=1000))
+        self.assertTrue(self.sup.record_channel_failure(
+            1, "resume terminal retired-cap0", "0xtwo",
+            operator="same-operator", now_ts=1100))
+        st = self.sup.load_state()
+        self.assertGreater(st["stopUntil"], 1100)
+        self.assertEqual(st["consecFail"], 0)
+
     def test_job_sized_escrow_examples_and_small_4b_gate(self):
         jse = self.sup.job_sized_escrow
         # Mandatory examples: 0.1092/0.10 cap 0.8|0.96 -> 0.15;
