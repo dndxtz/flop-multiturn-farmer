@@ -72,6 +72,17 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(d("reserve", 6.92, 0.69), "run")
         self.assertEqual(d("reserve", None, 0.69), "skip_unknown")
 
+    def test_claim_now_does_not_block_worker_behind_running_claim(self):
+        # Live 2026-12-25: background claim held claim_lock for its
+        # long Retry-After session and w1's settle-time claim_now
+        # blocked that worker instead of scanning for a refill.
+        self.assertTrue(self.sup.claim_lock.acquire(blocking=False))
+        try:
+            self.assertFalse(self.sup.claim_now("settle"))
+            self.assertFalse(self.sup.claim_now("reserve", escrow=0.15))
+        finally:
+            self.sup.claim_lock.release()
+
     def test_balance_passes_address_via_argv(self):
         import inspect
         src = inspect.getsource(self.sup.balance)
@@ -500,8 +511,10 @@ class SupervisorStateTest(unittest.TestCase):
         # claim_now uses both cycle helpers and the long background
         # session; stale-receipt rotation lives in claim_async.mjs.
         import inspect as _inspect
-        src = _inspect.getsource(self.sup.claim_now)
+        src = _inspect.getsource(self.sup._claim_now_locked)
         self.assertIn("refill_claim_decision", src)
+        self.assertIn("acquire(blocking=False)",
+                      _inspect.getsource(self.sup.claim_now))
         self.assertIn("background_claim_decision", src)
         self.assertIn("--max-duration-sec", src)
         self.assertIn("claim-cycle", src)

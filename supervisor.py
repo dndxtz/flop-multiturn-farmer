@@ -914,6 +914,25 @@ def background_claim_decision(est=None, settled_since_last_claim=0,
     return out
 
 def claim_now(reason, escrow=None):
+    """Run one single-flight claim session without queueing callers.
+
+    The background/pending session can run for hours following exact
+    Retry-After. It already is the single claim engine, so a settle or
+    reserve caller that finds claim_lock held must return immediately
+    and keep its worker slot farming/retrying, not block behind the
+    claim session (live 2026-12-25: w1 idled after settle while the
+    background claim held the lock).
+    """
+    if not claim_lock.acquire(blocking=False):
+        log(f"claim ({reason}) skip: claim session already running; "
+            "worker tidak antre di belakang claim")
+        return False
+    try:
+        return _claim_now_locked(reason, escrow=escrow)
+    finally:
+        claim_lock.release()
+
+def _claim_now_locked(reason, escrow=None):
     """Run one single-flight claim session.
 
     Background/pending sessions are long-running (exact Retry-After
@@ -924,128 +943,126 @@ def claim_now(reason, escrow=None):
     if os.environ.get("FLOP_CLAIM_DISABLED") == "1":
         log(f"claim ({reason}) skip: FLOP_CLAIM_DISABLED=1 (user stop claim)")
         return False
-    with claim_lock:
-        st = load_state()
-        if reason == "background" and not claim_state_pending():
-            est = refill_state(st)
-            bal = balance()
-            if est is None:
-                log("claim (background) skip: refill estimate unavailable; no blind claim")
-                return False
-            decision = background_claim_decision(est, balance=bal)
+    st = load_state()
+    if reason == "background" and not claim_state_pending():
+        est = refill_state(st)
+        bal = balance()
+        if est is None:
+            log("claim (background) skip: refill estimate unavailable; no blind claim")
+            return False
+        decision = background_claim_decision(est, balance=bal)
+        if not decision["eligible"]:
+            log(f"claim (background) defer: settledSinceLastClaim="
+                f"{est['settledSinceLastClaim']:.4f} expectedRefill={est['amount']} "
+                f"balance={bal} reason={decision['reason']}")
+            return True
+        log(f"claim (background) eligible: settledSinceLastClaim="
+            f"{est['settledSinceLastClaim']:.4f} expected={est['amount']} "
+            f"capLeft={est['capLeft']:.0f} balance={bal} "
+            f"reason={decision['reason']} duration<={CLAIM_BACKGROUND_DURATION_SEC}s")
+    if reason == "settle" and not claim_state_pending():
+        # Claim-cycle target refill 20-30 (user 2026-12-25):
+        # accumulate settled >=10, claim at >=20 when the
+        # favorable-window engine admits it; min-10/0.425 is
+        # eligibility only. Supervisor claim may still be
+        # env-disabled (live wrapper) with the external
+        # favorable-window hook as the claim engine — this
+        # decision never creates a duplicate claim path, and
+        # a pending receipt resumes above regardless.
+        est = refill_state(st)
+        bal = balance()
+        if est is not None:
+            decision = refill_claim_decision(
+                est, balance=bal,
+                next_channel_cost=channel_cost(ESCROW_TIERS[-1]))
             if not decision["eligible"]:
-                log(f"claim (background) defer: settledSinceLastClaim="
-                    f"{est['settledSinceLastClaim']:.4f} expectedRefill={est['amount']} "
-                    f"balance={bal} reason={decision['reason']}")
-                return True
-            log(f"claim (background) eligible: settledSinceLastClaim="
-                f"{est['settledSinceLastClaim']:.4f} expected={est['amount']} "
-                f"capLeft={est['capLeft']:.0f} balance={bal} "
-                f"reason={decision['reason']} duration<={CLAIM_BACKGROUND_DURATION_SEC}s")
-        if reason == "settle" and not claim_state_pending():
-            # Claim-cycle target refill 20-30 (user 2026-12-25):
-            # accumulate settled >=10, claim at >=20 when the
-            # favorable-window engine admits it; min-10/0.425 is
-            # eligibility only. Supervisor claim may still be
-            # env-disabled (live wrapper) with the external
-            # favorable-window hook as the claim engine — this
-            # decision never creates a duplicate claim path, and
-            # a pending receipt resumes above regardless.
-            est = refill_state(st)
-            bal = balance()
-            if est is not None:
-                decision = refill_claim_decision(
-                    est, balance=bal,
-                    next_channel_cost=channel_cost(ESCROW_TIERS[-1]))
-                if not decision["eligible"]:
-                    log(f"claim (settle) defer claim-cycle: "
-                        f"settledSinceLastClaim="
-                        f"{est['settledSinceLastClaim']:.4f} "
-                        f"expectedRefill={est['amount']} "
-                        f"capLeft={est['capLeft']:.0f} balance={bal} "
-                        f"reason={decision['reason']} — accumulate "
-                        f"settled >=10 for refill >=20 (not min 10)")
-                    return True
-                log(f"claim (settle) claim-cycle eligible: "
+                log(f"claim (settle) defer claim-cycle: "
                     f"settledSinceLastClaim="
                     f"{est['settledSinceLastClaim']:.4f} "
-                    f"expected={est['amount']} "
-                    f"capLeft={est['capLeft']:.0f} "
-                    f"claimed24h={est['claimedRolling24h']:.0f} "
-                    f"reason={decision['reason']}")
-        if time.time() < st.get("claimPauseUntil", 0):
-            log(f"claim ({reason}) skip: ip budget pause"); return False
-        pending = claim_state_pending()
-        if pending:
-            log(f"claim ({reason}): receipt pending terdeteksi, resume wajib")
-        if reason not in ("settle", "background"):
-            # Re-check saldo DI DALAM claim_lock: keputusan need_claim
-            # worker dibuat sebelum antre, bisa basi oleh claim sukses
-            # worker lain. Bila saldo sudah cukup, batalkan claim dan
-            # biarkan worker lanjut buka channel (return True supaya
-            # tidak kena sleep 300 di jalur need_claim).
-            # Claim gate must use the escrow tier the worker actually
-            # selected: checking the lowest tier while the worker needs
-            # a higher tier returned skip_sufficient/True without
-            # claiming or sleeping, busy-spinning the worker loop
-            # (audit 2026-12-24, balance between tier costs).
-            escrow = ESCROW_TIERS[0] if escrow is None else escrow
-            bal = balance()
-            decision = claim_gate_decision(reason, bal, escrow, pending=pending)
-            if decision == "skip_sufficient":
-                log(f"claim ({reason}) skip: balance={bal:.4f} >= reserve {RESERVE}"
-                    f"+cost {channel_cost(escrow):.2f} (escrow {escrow}); lanjut buka channel")
-                if not pending:
-                    with state_lock:
-                        st = load_state(); st["claimRetry"] = False; save_state(st)
+                    f"expectedRefill={est['amount']} "
+                    f"capLeft={est['capLeft']:.0f} balance={bal} "
+                    f"reason={decision['reason']} — accumulate "
+                    f"settled >=10 for refill >=20 (not min 10)")
                 return True
-            if decision == "skip_unknown":
-                log(f"claim ({reason}) skip: balance tidak terbaca, tidak claim buta")
-                return False
-        ext = external_process("claim_async.mjs") or external_process("claim-guard.sh")
-        if ext:
-            log(f"claim ({reason}) skip: claim eksternal/guard pid={ext} masih jalan"); return False
-        if reason in ("background", "pending"):
-            claim_cmd = ["node", "claim_async.mjs", "--tries",
-                         str(CLAIM_BACKGROUND_TRIES),
-                         "--max-duration-sec",
-                         str(CLAIM_BACKGROUND_DURATION_SEC)]
-            claim_timeout = CLAIM_BACKGROUND_DURATION_SEC + 300
-        else:
-            claim_cmd = ["node", "claim_async.mjs", "--tries", "40"]
-            claim_timeout = 1500
-        ec, text = run_segment("claim", claim_cmd, timeout=claim_timeout)
-        ok = "CLAIM SUCCEEDED" in text
-        m = re.search(r"CLAIM SUCCEEDED! \+([\d.]+) FLOP", text)
-        metric({"kind": "claim", "ok": ok, "reason": reason,
-                "amount": float(m.group(1)) if m else None,
-                "ipBudget": "ip_daily_budget" in text, "exit": ec})
-        with state_lock:
-            st = load_state()
-            if ok:
-                st["claimsOk"] = st.get("claimsOk", 0) + 1; st["claimRetry"] = False
-                amount = float(m.group(1)) if m else 0
-                st["lastClaimAt"] = time.time()
-                st["lastClaimAmount"] = amount
-                hist = [c for c in st.get("claimHistory") or []
-                        if time.time() - float(c.get("at") or 0) < 86400]
-                hist.append({"at": time.time(), "amount": amount})
-                st["claimHistory"] = hist
-                sm = re.search(r"Spend settled\s+: ([\d.]+) FLOP", text)
-                if sm:
-                    st["settledTotalAtLastClaim"] = float(sm.group(1))
-                else:
-                    total = settled_spend_total()
-                    if total is not None:
-                        st["settledTotalAtLastClaim"] = total
-            elif "ip_daily_budget" in text:
-                st["claimPauseUntil"] = time.time() + 6 * 3600; st["claimRetry"] = False
-                log("claim ip_daily_budget: pause 6 jam")
-            else: st["claimRetry"] = True
-            save_state(st)
-        log(f"claim ({reason}) ok={ok}")
-        return ok
-
+            log(f"claim (settle) claim-cycle eligible: "
+                f"settledSinceLastClaim="
+                f"{est['settledSinceLastClaim']:.4f} "
+                f"expected={est['amount']} "
+                f"capLeft={est['capLeft']:.0f} "
+                f"claimed24h={est['claimedRolling24h']:.0f} "
+                f"reason={decision['reason']}")
+    if time.time() < st.get("claimPauseUntil", 0):
+        log(f"claim ({reason}) skip: ip budget pause"); return False
+    pending = claim_state_pending()
+    if pending:
+        log(f"claim ({reason}): receipt pending terdeteksi, resume wajib")
+    if reason not in ("settle", "background"):
+        # Re-check saldo DI DALAM claim_lock: keputusan need_claim
+        # worker dibuat sebelum antre, bisa basi oleh claim sukses
+        # worker lain. Bila saldo sudah cukup, batalkan claim dan
+        # biarkan worker lanjut buka channel (return True supaya
+        # tidak kena sleep 300 di jalur need_claim).
+        # Claim gate must use the escrow tier the worker actually
+        # selected: checking the lowest tier while the worker needs
+        # a higher tier returned skip_sufficient/True without
+        # claiming or sleeping, busy-spinning the worker loop
+        # (audit 2026-12-24, balance between tier costs).
+        escrow = ESCROW_TIERS[0] if escrow is None else escrow
+        bal = balance()
+        decision = claim_gate_decision(reason, bal, escrow, pending=pending)
+        if decision == "skip_sufficient":
+            log(f"claim ({reason}) skip: balance={bal:.4f} >= reserve {RESERVE}"
+                f"+cost {channel_cost(escrow):.2f} (escrow {escrow}); lanjut buka channel")
+            if not pending:
+                with state_lock:
+                    st = load_state(); st["claimRetry"] = False; save_state(st)
+            return True
+        if decision == "skip_unknown":
+            log(f"claim ({reason}) skip: balance tidak terbaca, tidak claim buta")
+            return False
+    ext = external_process("claim_async.mjs") or external_process("claim-guard.sh")
+    if ext:
+        log(f"claim ({reason}) skip: claim eksternal/guard pid={ext} masih jalan"); return False
+    if reason in ("background", "pending"):
+        claim_cmd = ["node", "claim_async.mjs", "--tries",
+                     str(CLAIM_BACKGROUND_TRIES),
+                     "--max-duration-sec",
+                     str(CLAIM_BACKGROUND_DURATION_SEC)]
+        claim_timeout = CLAIM_BACKGROUND_DURATION_SEC + 300
+    else:
+        claim_cmd = ["node", "claim_async.mjs", "--tries", "40"]
+        claim_timeout = 1500
+    ec, text = run_segment("claim", claim_cmd, timeout=claim_timeout)
+    ok = "CLAIM SUCCEEDED" in text
+    m = re.search(r"CLAIM SUCCEEDED! \+([\d.]+) FLOP", text)
+    metric({"kind": "claim", "ok": ok, "reason": reason,
+            "amount": float(m.group(1)) if m else None,
+            "ipBudget": "ip_daily_budget" in text, "exit": ec})
+    with state_lock:
+        st = load_state()
+        if ok:
+            st["claimsOk"] = st.get("claimsOk", 0) + 1; st["claimRetry"] = False
+            amount = float(m.group(1)) if m else 0
+            st["lastClaimAt"] = time.time()
+            st["lastClaimAmount"] = amount
+            hist = [c for c in st.get("claimHistory") or []
+                    if time.time() - float(c.get("at") or 0) < 86400]
+            hist.append({"at": time.time(), "amount": amount})
+            st["claimHistory"] = hist
+            sm = re.search(r"Spend settled\s+: ([\d.]+) FLOP", text)
+            if sm:
+                st["settledTotalAtLastClaim"] = float(sm.group(1))
+            else:
+                total = settled_spend_total()
+                if total is not None:
+                    st["settledTotalAtLastClaim"] = total
+        elif "ip_daily_budget" in text:
+            st["claimPauseUntil"] = time.time() + 6 * 3600; st["claimRetry"] = False
+            log("claim ip_daily_budget: pause 6 jam")
+        else: st["claimRetry"] = True
+        save_state(st)
+    log(f"claim ({reason}) ok={ok}")
+    return ok
 def claim_retry_loop():
     last = 0.0
     last_background_check = 0.0
