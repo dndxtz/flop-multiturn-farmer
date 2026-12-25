@@ -8,7 +8,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillClaimDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -243,6 +243,57 @@ test('faucet refill: floor(2x settled), minimum 10, cap 100/24h', () => {
   assert.equal(refillEstimate({
     settledSinceLastClaim: 60, claimedRolling24h: 100,
   }).amount, 0);
+});
+
+test('claim cycle: target refill 20-30, min 10 is eligibility only', () => {
+  // Refill 19 (settled 9.5): defer, keep accumulating — claiming
+  // the minimum 10 here is exactly the bolak-balik the cycle avoids.
+  const d19 = refillClaimDecision({ settledSinceLastClaim: 9.5,
+    balance: 35, reserve: 5, nextChannelCost: 2.1 });
+  assert.equal(d19.amount, 19);
+  assert.equal(d19.eligible, false);
+  assert.equal(d19.reason, 'below-target');
+  // Refill 20 (settled 10): claim at the next favorable window,
+  // do not wait for 30.
+  const d20 = refillClaimDecision({ settledSinceLastClaim: 10,
+    balance: 35, reserve: 5, nextChannelCost: 2.1 });
+  assert.equal(d20.amount, 20);
+  assert.equal(d20.eligible, true);
+  assert.equal(d20.reason, 'target-reached');
+  // Accumulation naturally reached ~28 before a window: claim 28.
+  const d28 = refillClaimDecision({ settledSinceLastClaim: 14.093,
+    balance: 35, reserve: 5, nextChannelCost: 2.1 });
+  assert.equal(d28.amount, 28);
+  assert.equal(d28.eligible, true);
+  // Rolling cap: capLeft 10 caps amount below target -> defer;
+  // capLeft 0 blocks entirely even with huge settled spend.
+  const capped = refillClaimDecision({ settledSinceLastClaim: 20,
+    claimedRolling24h: 90, balance: 35, reserve: 5,
+    nextChannelCost: 2.1 });
+  assert.equal(capped.amount, 10);
+  assert.equal(capped.eligible, false);
+  assert.equal(capped.reason, 'cap-left-below-target');
+  const cap0 = refillClaimDecision({ settledSinceLastClaim: 20,
+    claimedRolling24h: 100, balance: 35, reserve: 5,
+    nextChannelCost: 2.1 });
+  assert.equal(cap0.amount, 0);
+  assert.equal(cap0.eligible, false);
+  // Eligibility floor alone (settled 0.425 -> refill 10) defers
+  // with healthy balance; only a truly short runway (balance
+  // cannot fund next channel + reserve) claims at refill >=10.
+  const floorHealthy = refillClaimDecision({
+    settledSinceLastClaim: 0.425, balance: 35, reserve: 5,
+    nextChannelCost: 2.1 });
+  assert.equal(floorHealthy.amount, 10);
+  assert.equal(floorHealthy.eligible, false);
+  const floorShort = refillClaimDecision({
+    settledSinceLastClaim: 0.425, balance: 6, reserve: 5,
+    nextChannelCost: 2.1 });
+  assert.equal(floorShort.eligible, true);
+  assert.equal(floorShort.reason, 'runway-short');
+  // Below eligibility unlock: never eligible, even runway-short.
+  assert.equal(refillClaimDecision({ settledSinceLastClaim: 0.4,
+    balance: 1, reserve: 5, nextChannelCost: 2.1 }).eligible, false);
 });
 
 test('verify on-chain: mint delta / 2e-8 is aggregateGn, zero delta is not settled', () => {
@@ -1119,11 +1170,12 @@ test('high escrow short duration requires 16 turns and 0.30 voucher under 1800 m
   }).map((m) => m.miner);
   assert.ok(ranked.includes('5ShortGood'), ranked.join(','));
   // ShortWeak locks minEscrow 1.0 for ~0.275 voucher: the
-  // adaptive EV gate rejects it for an unknown miner at the
-  // default floor (2026-12-25 escrow1.0/voucher0.183 lesson);
-  // explicit small-job override still admits it.
+  // disproportionate EV gate rejects it for an unknown miner
+  // at every positive floor (2026-12-25 escrow1.0/voucher0.183
+  // lesson); the 0.09 fallback admits small job-sized escrow,
+  // never a lopsided lock.
   assert.ok(!ranked.includes('5ShortWeak'), ranked.join(','));
-  assert.ok(filterAndRankMiners(rows, {
+  assert.ok(!filterAndRankMiners(rows, {
     maxEscrow: 1.18, targetGn: 1, maxDuration: 3600,
     minDuration: 1800, closeMarginBlocks: 900, outcomes,
     minVoucherEstimate: 0.09,
@@ -1186,8 +1238,10 @@ test('job-sized escrow: tier is ceiling, small 4b job locks 0.15', () => {
   assert.equal(jobSizedEscrow({ voucherPotential: 0.1, minEscrow: 0.9, effectiveCap: 0.8 }), null);
   // End to end: ambitiouslabs-like 4b, maxTurns 12, duration 2400,
   // under a 1.18 ceiling plans 12 turns / 0.1092 / escrow 0.15.
-  // Sizing example only: below the 0.20 default floor, so the
-  // default pool rejects it; explicit override re-admits it.
+  // Below first-pass 0.20, but the simple two-pass fallback
+  // (0.09, same scan) serves it alone: idle mints 0, adu
+  // settled this band 3/3. A 0.20 job present outranks it
+  // (asserted below with floorJob).
   const amb = miner({
     miner: '5AmbSmall', model: 'qwen/qwen3-4b', minEscrowFlop: 0.10,
     maxDurationSeconds: 2400, cap_gflops: 240000, maxTurns: 12,
@@ -1198,16 +1252,13 @@ test('job-sized escrow: tier is ceiling, small 4b job locks 0.15', () => {
   assert.ok(Math.abs(plan.voucherEstimate - 0.10920432) < 1e-9);
   assert.equal(plan.plannedEscrow, 0.15);
   assert.equal(plan.closeMarginBlocks, 900);
-  assert.deepEqual(filterAndRankMiners([amb], {
-    maxEscrow: 1.18, targetGn: 18_320_704, maxDuration: 3600,
-    requireCalibration: true,
-  }), []);
   const ranked = filterAndRankMiners([amb], {
     maxEscrow: 1.18, targetGn: 18_320_704, maxDuration: 3600,
-    requireCalibration: true, minVoucherEstimate: 0.09,
+    requireCalibration: true,
   });
   assert.deepEqual(ranked.map((m) => m.miner), ['5AmbSmall']);
   assert.equal(ranked[0].plannedEscrow, 0.15);
+  assert.equal(ranked[0].gateVoucherFloor, 0.09);
   // Floor job: 22x4b = 0.2002 voucher, planned escrow
   // ceil(0.20/0.75*100)/100 = 0.27, accepted by default. No
   // model/duration-3600 requirement: 2400 window, 4b, ft1.
@@ -1226,6 +1277,40 @@ test('job-sized escrow: tier is ceiling, small 4b job locks 0.15', () => {
     maxEscrow: 1.18, targetGn: 18_320_704, maxDuration: 3600,
     requireCalibration: true,
   }).map((m) => m.miner), ['5Floor4b']);
+  // 0.20 candidate present: fallback job never enters pool.
+  const both = filterAndRankMiners([amb, floorJob], {
+    maxEscrow: 1.18, targetGn: 18_320_704, maxDuration: 3600,
+    requireCalibration: true,
+  });
+  assert.deepEqual(both.map((m) => m.miner), ['5Floor4b']);
+  assert.equal(both[0].gateVoucherFloor, 0.20);
+});
+
+test('two-pass fallback: 0.10 passes alone, <0.09 and dead calibration reject', () => {
+  const opts = { maxEscrow: 1.18, targetGn: 18_320_704,
+    maxDuration: 3600, requireCalibration: true };
+  // 11x4b voucher ~0.1001: fallback band, passes alone.
+  const small = miner({
+    miner: '5Fallback10', model: 'qwen/qwen3-4b', minEscrowFlop: 0.10,
+    maxDurationSeconds: 2400, cap_gflops: 240000, maxTurns: 11,
+    endpoint: 'https://fallback10.example.com',
+    calibrationActive: true,
+  });
+  const plan = servingJobPlan(small, { escrowCap: 1.18, durationSeconds: 2400 });
+  assert.ok(plan.voucherEstimate >= 0.10 && plan.voucherEstimate < 0.20,
+    plan.voucherEstimate);
+  assert.deepEqual(filterAndRankMiners([small], opts)
+    .map((m) => m.miner), ['5Fallback10']);
+  // 8x4b voucher 0.0728 < 0.09: rejects, idle beats fee burn.
+  const tiny = miner({
+    miner: '5TinyB', model: 'qwen/qwen3-4b', minEscrowFlop: 0.0,
+    maxDurationSeconds: 1800, cap_gflops: 90000, maxTurns: 8,
+    endpoint: 'https://tinyb.example.com', calibrationActive: true,
+  });
+  assert.deepEqual(filterAndRankMiners([tiny], opts), []);
+  // Calibration inactive: core gate never loosens for fallback.
+  const dead = { ...small, miner: '5DeadB', calibrationActive: false };
+  assert.deepEqual(filterAndRankMiners([dead], opts), []);
 });
 
 test('ranking: small fast job beats big 1.18 long-allowance job', () => {
@@ -1238,8 +1323,10 @@ test('ranking: small fast job beats big 1.18 long-allowance job', () => {
   // 0.2061/2.0961/0.7158h = 0.137. Big is miner-proven
   // ft4, small unknown ft1: bounded factor (1.0 vs 0.75) must
   // not overturn a >2x raw efficiency gap. Ranking isolated
-  // with minVoucherEstimate override; default floor 0.20
-  // rejects the small job (asserted in the sizing test).
+  // with explicit 0.09 floor; the big job's planned 1.18 for
+  // 0.206 voucher is disproportionate without strong adaptive
+  // proof, so the EV gate now excludes it at any positive
+  // floor and only the small job pools.
   const small = miner({
     miner: '5SmallFast', model: 'qwen/qwen3-4b', minEscrowFlop: 0.10,
     maxDurationSeconds: 2400, cap_gflops: 240000, maxTurns: 12,
@@ -1274,14 +1361,14 @@ test('ranking: small fast job beats big 1.18 long-allowance job', () => {
     maxEscrow: 1.18, targetGn: 18_320_704, maxDuration: 3600,
     requireCalibration: true, outcomes, minVoucherEstimate: 0.09,
   });
-  assert.deepEqual(ranked.map((m) => m.miner), ['5SmallFast', '5BigSlow']);
+  assert.deepEqual(ranked.map((m) => m.miner), ['5SmallFast']);
   // Directory hint is tiebreak only: a huge credited/buyers hint
   // on the big job does not overturn the efficiency gap.
   const hinted = { ...big, vouchers: { credited: 9999, buyers: 99999 } };
   assert.deepEqual(filterAndRankMiners([hinted, small], {
     maxEscrow: 1.18, targetGn: 18_320_704, maxDuration: 3600,
     requireCalibration: true, outcomes, minVoucherEstimate: 0.09,
-  }).map((m) => m.miner), ['5SmallFast', '5BigSlow']);
+  }).map((m) => m.miner), ['5SmallFast']);
 });
 
 test('adaptive probability: conservative prior, decay, rehabilitation', () => {
@@ -1371,6 +1458,48 @@ test('adaptive EV: proven miner outranks unknown on identical job', () => {
   assert.ok(Math.abs(ranked[1].pSuccess - 0.20) < 1e-9);
 });
 
+test('voucher-max ranking: proven big proportionate beats unknown small, sustainability bounded', () => {
+  // Voucher/airdrop is primary; claim20-30 is fuel. Kikurage-like
+  // unknown 4b: escrow0.32 voucher0.2366 P0.20 expected0.0473.
+  // Proven 14b: escrow0.89 voucher0.6641 P~0.507 expected0.3368.
+  const now = Date.now();
+  const small = miner({ miner: '5SmallUnknown', operator: 'small-op',
+    model: 'qwen/qwen3-4b', cap_gflops: 144128, minEscrowFlop: 0.10,
+    endpoint: 'https://small-unknown.example.com',
+    calibrationActive: true, in_progress: 11, capacity_free_slots: 21,
+    offerOnly: false, signed_offer: true });
+  const big = miner({ miner: '5BigProven', operator: 'big-op',
+    model: 'qwen/qwen3-14b', cap_gflops: 600000, minEscrowFlop: 0.5,
+    endpoint: 'https://big-proven.example.com',
+    calibrationActive: true, in_progress: 2, capacity_free_slots: 8,
+    offerOnly: false });
+  const outcomes = { miners: { '5BigProven': { events: Array.from(
+    { length: 3 }, (_, i) => ({ kind: 'coop-settle',
+      at: now - 3600_000, channelId: `0xb${i}` })) } }, operators: {} };
+  const opts = { maxEscrow: 1.18, targetGn: 1, maxDuration: 3600,
+    minDuration: 1800, closeMarginBlocks: 900,
+    requireCalibration: true, outcomes };
+  const ranked = filterAndRankMiners([small, big], opts);
+  assert.deepEqual(ranked.map((m) => m.miner),
+    ['5BigProven', '5SmallUnknown']);
+  assert.ok(ranked[0].expectedVoucherPerHour >
+    5 * ranked[1].expectedVoucherPerHour);
+  assert.ok(ranked[0].sustainabilityFactor >
+    ranked[1].sustainabilityFactor);
+  assert.ok(ranked[1].cycleNetEstimate < -0.9);
+  // Small fallback still passes alone at the default floor.
+  assert.deepEqual(filterAndRankMiners([small], opts)
+    .map((m) => m.miner), ['5SmallUnknown']);
+  // Sustainability is bounded secondary: escrow alone max +20%,
+  // escrow 0 gives 0.825; parity spot values mirrored in Python.
+  assert.ok(Math.abs(cycleSustainabilityFactor(0.32, 0.91613744657) -
+    0.8620303046450271) < 1e-12);
+  assert.ok(Math.abs(cycleSustainabilityFactor(1.0, 0.91613744657) -
+    1.0293518937005) < 1e-12);
+  assert.equal(cycleSustainabilityFactor(9, 0.91613744657), 1.20);
+  assert.ok(Math.abs(cycleSustainabilityFactor(0, 0.91613744657) - 0.825) < 1e-12);
+});
+
 test('adaptive EV gate: disproportionate minEscrow needs proof', () => {
   // minEscrow 1.0, allowance-limited ~12 turns / 0.275 voucher:
   // capital ~2.23 signed-fee for 0.275 realistic voucher.
@@ -1388,9 +1517,10 @@ test('adaptive EV gate: disproportionate minEscrow needs proof', () => {
     minDuration: 1800, closeMarginBlocks: 900,
     requireCalibration: true };
   assert.deepEqual(filterAndRankMiners([row], opts), []);
-  // Explicit small-job override admits it (EV still ranks it).
-  assert.equal(filterAndRankMiners([row],
-    { ...opts, minVoucherEstimate: 0.09 }).length, 1);
+  // Fallback floor does not admit it either: disproportionate
+  // downside binds at every positive floor.
+  assert.deepEqual(filterAndRankMiners([row],
+    { ...opts, minVoucherEstimate: 0.09 }), []);
   // Five recent proven coop-settles clear pSuccess/EV thresholds.
   const proven = { miners: { '5DearWeak': { events: Array.from(
     { length: 5 }, (_, i) => ({ kind: 'coop-settle',
