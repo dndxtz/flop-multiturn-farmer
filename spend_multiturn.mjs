@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { connectFlopApi } from '@flop-labs/sdk';
 import {
-  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, FALLBACK_MIN_VOUCHER_ESTIMATE, settlementVerification,
+  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
@@ -46,6 +46,7 @@ const { renderDirectChat } = cc.directChat;
 const { assertFeeMultiplierWithin } = cc.feeGuard;
 const { offerOpenCall, forceOpenCall } = cc.chain;
 const { assertFinalizedHeadFresh, SPEND_ERA_PERIOD } = cc.flopSubmitter;
+const { readMinerCapacity } = cc.capacityReservation;
 
 // Endpoint config: env defaults, CLI flags override in parseArgs/main.
 const config = getConfig();
@@ -1703,27 +1704,45 @@ async function main() {
       // A candidate whose fresh plan no longer clears the voucher
       // floor (or the high-escrow short-window rule at its PLANNED
       // escrow) is skipped pre-sign, never signed at the ceiling.
-      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes: loadMinerOutcomes(), ratioMode: 'expected', maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
-      if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} pServe=${plan.pServe.toFixed(3)} pClose=${plan.pClose.toFixed(3)} pSuccess=${plan.pSuccess.toFixed(3)} expectedVoucher~${plan.expectedVoucher.toFixed(4)} evPerCapital=${plan.expectedVoucherPerCapital.toFixed(4)} evPerHour=${plan.expectedVoucherPerHour.toFixed(4)} cycleNet~${plan.cycleNetEstimate.toFixed(4)} sustain=${plan.sustainabilityFactor.toFixed(3)} evGateOk=${plan.evGateOk} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
+      const canonical = canonicalJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes: loadMinerOutcomes(), maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
+      const plan = canonical?.expected;
+      const gatePlan = canonical?.gate;
+      if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} gateVoucherEst~${gatePlan.voucherEstimate.toFixed(4)} gateTurns=${gatePlan.turns} pServe=${plan.pServe.toFixed(3)} pClose=${plan.pClose.toFixed(3)} pSuccess=${plan.pSuccess.toFixed(3)} expectedVoucher~${plan.expectedVoucher.toFixed(4)} evPerCapital=${plan.expectedVoucherPerCapital.toFixed(4)} evPerHour=${plan.expectedVoucherPerHour.toFixed(4)} cycleNet~${plan.cycleNetEstimate.toFixed(4)} sustain=${plan.sustainabilityFactor.toFixed(3)} evGateOk=${gatePlan.evGateOk} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} gateRatio=${gatePlan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
       const effDur = effectiveChannelDuration(fr, opts.maxDuration);
-      // Pick floor = pre-sign floor: supervisor passes the exact
-      // floor it picked at (0.20, or 0.09 fallback). Standalone
-      // spend two-passed the pool the same way, so a fresh plan
-      // in the fallback band (>= 0.09, EV gate ok) is accepted
-      // at 0.09 instead of flapping against 0.20 and idling.
-      const effectiveFloor = opts.minVoucherEstimate >
-          FALLBACK_MIN_VOUCHER_ESTIMATE &&
-          plan && plan.voucherEstimate >=
-            FALLBACK_MIN_VOUCHER_ESTIMATE && plan.evGateOk
-        ? FALLBACK_MIN_VOUCHER_ESTIMATE : opts.minVoucherEstimate;
-      if (!plan || plan.turns < 4 ||
-          (opts.minVoucherEstimate > 0 && !plan.evGateOk) ||
-          (opts.minVoucherEstimate > 0 &&
-            plan.voucherEstimate < effectiveFloor) ||
+      // Pick floor = pre-sign floor. Supervisor passes the exact
+      // floor it picked at; standalone spend carries the floor
+      // filterAndRankMiners actually used on the candidate row.
+      // The conservative gate view decides that floor, while the
+      // expected view above sizes escrow and prices ranking.
+      const effectiveFloor = Number.isFinite(Number(target.gateVoucherFloor))
+        ? Number(target.gateVoucherFloor) : opts.minVoucherEstimate;
+      if (!canonical || gatePlan.turns < 4 ||
+          (effectiveFloor > 0 && !gatePlan.evGateOk) ||
+          (effectiveFloor > 0 &&
+            gatePlan.voucherEstimate < effectiveFloor) ||
           (plan.plannedEscrow >= 1.10 && effDur < 3600 &&
-            !(plan.turns >= 16 && plan.voucherEstimate >= 0.30))) {
-        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (fresh job plan below floor: turns=${plan?.turns ?? 0} voucherEst=${plan?.voucherEstimate?.toFixed(4) ?? 'n/a'} plannedEscrow=${plan?.plannedEscrow ?? 'n/a'}); no escrow opened`);
+            !(gatePlan.turns >= 16 && gatePlan.voucherEstimate >= 0.30))) {
+        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (fresh canonical job plan below floor: gateTurns=${gatePlan?.turns ?? 0} gateVoucherEst=${gatePlan?.voucherEstimate?.toFixed(4) ?? 'n/a'} expectedVoucherEst=${plan?.voucherEstimate?.toFixed(4) ?? 'n/a'} plannedEscrow=${plan?.plannedEscrow ?? 'n/a'} floor=${effectiveFloor}); no escrow opened`);
         return null;
+      }
+      // Capacity reservation is chain state, not directory queue
+      // decoration: a miner can advertise free slots while its
+      // calibration cap is fully reserved, and the open then
+      // fails after paying the fee. Read it immediately before
+      // signing; undefined means the runtime predates reservations.
+      let capacity;
+      try {
+        capacity = await readMinerCapacity(api, target.miner);
+      } catch (e) {
+        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (capacity reservation read failed: ${String(e?.message || e).slice(0, 120)}); no escrow opened`);
+        return null;
+      }
+      if (capacity && !capacity.fits) {
+        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (capacity reservation ${capacity.reason || 'does not fit'}: cap=${capacity.cap} reserved=${capacity.reserved} rate=${capacity.rate} free=${capacity.free} block=${capacity.block}); no escrow opened`);
+        return null;
+      }
+      if (capacity) {
+        console.log(`[capacity] miner=${target.miner} fits=yes cap=${capacity.cap} reserved=${capacity.reserved} rate=${capacity.rate} free=${capacity.free} block=${capacity.block}`);
       }
       const signingOpts = {
         ...opts,

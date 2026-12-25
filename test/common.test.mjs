@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
-  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
+  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   adaptiveOutcomeProbability, cycleSustainabilityFactor, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillClaimDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
@@ -725,6 +725,24 @@ test('learned allowance ratio: median ranking, conservative gate, operator fallb
   assert.equal(allowanceRatioEstimate(row, opOutcomes), 48);
   assert.equal(allowanceRatioEstimate(row, {}), 32);
   assert.equal(allowanceCapEstimate({ cap_gflops: 167818 }), 5244);
+});
+
+test('canonical job plan keeps expected ranking and conservative gate together', () => {
+  const row = miner({ miner: '5Canonical', operator: 'canonical-op',
+    cap_gflops: 646950, model: 'qwen/qwen3-14b', minEscrowFlop: 0.5,
+    maxDurationSeconds: 2400, maxTurns: 40,
+    endpoint: 'https://canonical.example.com' });
+  const outcomes = { miners: { '5Canonical': { allowanceRatios: [
+    { ratio: 16 }, { ratio: 16 }, { ratio: 60 }] } }, operators: {} };
+  const plan = canonicalJobPlan(row, {
+    escrowTarget: 1.18, escrowCap: 1.18, outcomes, maxTurns: 24,
+    durationSeconds: 2400,
+  });
+  assert.equal(plan.expected.allowanceRatio, 16);
+  assert.equal(plan.gate.allowanceRatio, 60);
+  assert.ok(plan.gateVoucherEstimate < plan.voucherEstimate);
+  assert.equal(plan.plannedEscrow, plan.expected.plannedEscrow);
+  assert.equal(plan.rankingScore, plan.expected.rankingScore);
 });
 
 test('serving job plan respects the configured turn ceiling when sizing escrow', () => {

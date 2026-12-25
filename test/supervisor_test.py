@@ -1169,6 +1169,13 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(eff["turns"], 38)
         self.assertAlmostEqual(eff["voucher"], 0.87023344, places=7)
         self.assertEqual(eff["plannedEscrow"], 1.17)
+        canonical = self.sup.canonical_job_plan(row, 1.18, outcomes)
+        self.assertEqual(canonical["expected"]["allowanceRatio"], 16)
+        self.assertEqual(canonical["gate"]["allowanceRatio"], 60)
+        self.assertLess(canonical["gateVoucherEstimate"],
+                        canonical["voucherEstimate"])
+        self.assertEqual(canonical["plannedEscrow"],
+                         canonical["expected"]["plannedEscrow"])
         # Quality band is the exact offer-probe set; weak miner excluded.
         best = self._miner("bandBest", 0.10, cap=648699, max_dur=3600)
         best["operator"] = "band-op-best"

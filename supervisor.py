@@ -1759,6 +1759,28 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
     except Exception:
         return zero
 
+def canonical_job_plan(m, tier, outcomes=None, now_ms=None):
+    """One job, two historical-snapshot views.
+
+    Expected (median currentCap/snapshotCap ratio) prices ranking
+    and sizes escrow; gate (highest observed ratio, therefore the
+    lowest snapshotCap) decides the voucher floor. Mirror of
+    canonicalJobPlan in lib/common.mjs. The allowanceRatios ledger
+    already stores proven snapshotCap/currentCap observations, so
+    no second snapshot database is needed.
+    """
+    expected = _job_efficiency(m, tier, outcomes, ratio_mode="expected",
+                               now_ms=now_ms)
+    gate = _job_efficiency(m, tier, outcomes, ratio_mode="conservative",
+                           now_ms=now_ms)
+    if not expected.get("plannedEscrow") or not gate.get("plannedEscrow"):
+        return None
+    return {"expected": expected, "gate": gate,
+            "plannedEscrow": expected["plannedEscrow"],
+            "voucherEstimate": expected["voucher"],
+            "gateVoucherEstimate": gate["voucher"],
+            "rankingScore": expected["score"]}
+
 def miner_passes_gate(m, tier, banned=(), outcomes=None,
                       min_voucher_est=None):
     """Gate penuh satu miner untuk satu tier escrow at a voucher
@@ -2914,14 +2936,19 @@ def worker(slot):
                 planned_max = max(
                     (_job_efficiency(m, escrow).get("plannedEscrow") or escrow)
                     for m in chosen_rows) if chosen_rows else escrow
+                pick_plan = canonical_job_plan(pick, escrow) or {}
+                pick_expected = pick_plan.get("expected") or {}
+                pick_gate = pick_plan.get("gate") or {}
                 log(f"w{slot} escrow ceiling {escrow} planned<={planned_max} dipilih; {skip_note}"
                     f"miner {pick.get('endpoint')} operator={pick.get('operator')} "
                     f"reservedOps={sorted(reserved_ops)} "
                     f"minEscrow={pick.get('minEscrowFlop')} "
                     f"cap={pick.get('cap_gflops')} maxDur={pick.get('maxDurationSeconds')} "
-                    f"eff={_job_efficiency(pick, escrow)['score']:.4f} "
-                    f"voucherEst={_job_efficiency(pick, escrow)['voucher']:.4f} "
-                    f"ratio={_job_efficiency(pick, escrow)['allowanceRatio']:.0f} "
+                    f"eff={pick_expected.get('score', 0):.4f} "
+                    f"voucherEst={pick_expected.get('voucher', 0):.4f} "
+                    f"gateVoucherEst={pick_gate.get('voucher', 0):.4f} "
+                    f"ratio={pick_expected.get('allowanceRatio', 0):.0f} "
+                    f"gateRatio={pick_gate.get('allowanceRatio', 0):.0f} "
                     f"offerProbe={len(chosen_candidates)} kandidat "
                     f"({len(pool)} miner lolos gate tier {escrow}, "
                     f"floor={gate_floor})")
