@@ -313,6 +313,51 @@ SERVING_MAX_UTILISATION = 0.75  # in_progress / (in_progress + free)
 # backoff stays long only for breaker/balance/RPC-error paths.
 SCAN_INTERVAL_SECONDS = 25
 MINER_CACHE_TTL_SECONDS = 25
+# Strict-flap cooldown (live 2026-12-25 08:55 WIB): supervisor
+# directory data said a miner passed, spend's fresh pre-sign gate
+# said no, supervisor re-picked the SAME miner 25s later at every
+# tier and looped spawning spend processes that could never sign.
+# No escrow moved, but the slot idled and churned. Remember the
+# flap per miner for 10 minutes: serving windows flap in minutes
+# (queue/calibration/challenge), so 10 min is long enough for the
+# window to actually change, short enough not to blacklist a
+# miner that recovers. During cooldown the miner is excluded
+# from picks exactly like a ban; other miners still pick, and if
+# it was the only candidate the slot idle-scans every 25s WITHOUT
+# spawning spend until cooldown expires. Spend gate unchanged.
+STRICT_FLAP_COOLDOWN_SECONDS = 600
+_strict_flap_until = {}  # miner.lower() -> epoch expiry
+_strict_flap_lock = threading.Lock()
+
+def record_strict_flap(miners, now_ts=None):
+    """Start/refresh the strict-flap cooldown for miner(s)."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    until = ts + STRICT_FLAP_COOLDOWN_SECONDS
+    recorded = []
+    with _strict_flap_lock:
+        for miner in miners or []:
+            key = str(miner or "").strip().lower()
+            if key:
+                _strict_flap_until[key] = until
+                recorded.append(key)
+    return recorded
+
+def strict_flap_cooldown_miners(now_ts=None):
+    """Miner keys (lowercase) still in strict-flap cooldown.
+
+    Expired entries are pruned, so a miner becomes pickable again
+    on the first scan after its cooldown ends."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _strict_flap_lock:
+        expired = [k for k, v in _strict_flap_until.items() if v <= ts]
+        for k in expired:
+            del _strict_flap_until[k]
+        return set(_strict_flap_until)
+
+def clear_strict_flap(miner):
+    """A miner that just opened a channel is serving again."""
+    with _strict_flap_lock:
+        _strict_flap_until.pop(str(miner or "").strip().lower(), None)
 OFFER_PROBE_CANDIDATES = 5
 ENDPOINT_BLACKLIST = tuple(
     d.strip().lower().lstrip(".")
@@ -1975,6 +2020,12 @@ def worker(slot):
                 now_ms = time.time() * 1000
                 banned = {k.lower() for k, v in bans.items()
                           if isinstance(v, (int, float)) and v > now_ms}
+                # Strict-flap cooldown miners are excluded like
+                # bans for this pick (see STRICT_FLAP_COOLDOWN_SECONDS):
+                # scan other candidates, or idle-scan if none.
+                flap_cooldown = strict_flap_cooldown_miners()
+                if flap_cooldown:
+                    banned = banned | flap_cooldown
                 reserved_miners, reserved_ops, blockers = \
                     reserved_miners_operators(slot, rows=data)
                 if blockers:
@@ -2049,10 +2100,13 @@ def worker(slot):
                 if blockers:
                     raise RepickMiner("; ".join(blockers))
                 if chosen_rows:
+                    flap_cooldown = strict_flap_cooldown_miners()
                     chosen_rows = [
                         m for m in chosen_rows
                         if str(m.get("miner") or "").lower()
                         not in reserved_miners
+                        and str(m.get("miner") or "").lower()
+                        not in flap_cooldown
                         and str(m.get("operator") or "").lower()
                         not in reserved_ops]
                     chosen_candidates = [m.get("miner")
@@ -2120,6 +2174,7 @@ def worker(slot):
                         try:
                             with open(journal_path(slot)) as jf: j = json.load(jf)
                             if j.get("state") == "confirmed" and j.get("channelId"):
+                                clear_strict_flap(j.get("miner"))
                                 log(f"w{slot} channel open {j['channelId']} miner={j.get('endpoint')} "
                                     f"escrow={j.get('escrow')} balance={bal:.4f}")
                                 metric({"kind": "channel-open", "slot": slot,
@@ -2160,9 +2215,18 @@ def worker(slot):
                 time.sleep(180); continue
             if r.get("strictMinerFailed"):
                 # Pick flapped out of the gate before any signature:
-                # no escrow moved, not a channel failure. Re-pick
-                # from a fresh directory at the same tier.
-                log(f"w{slot} strict pick flap pre-open, no escrow; re-pick {SCAN_INTERVAL_SECONDS}s")
+                # no escrow moved, not a channel failure. But the
+                # directory still ranks this miner first, so a bare
+                # re-pick loops on it (live 2026-12-25 mowan233).
+                # Cool the flapped candidate(s) down 10 minutes:
+                # next scans pick other miners, or idle-scan
+                # without spawning spend if it was the only one.
+                flapped = record_strict_flap(
+                    chosen_candidates or [chosen_miner])
+                log(f"w{slot} strict pick flap pre-open, no escrow; "
+                    f"cooldown {STRICT_FLAP_COOLDOWN_SECONDS}s miner="
+                    f"{','.join(m[:14] for m in flapped) or '?'}; "
+                    f"re-pick {SCAN_INTERVAL_SECONDS}s")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
             if r["allMinersFailed"] or r["noMiners"]:
                 tier_offset = next_tier_offset(tier_offset, ESCROW_TIERS)

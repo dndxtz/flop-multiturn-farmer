@@ -635,6 +635,56 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertFalse(self.sup.parse_spend("miner ack timed out")
                          ["strictMinerFailed"])
 
+    def test_strict_flap_cooldown_skips_miner_then_expires(self):
+        # Live 2026-12-25: directory pick kept flapping out of
+        # spend's fresh pre-sign gate; supervisor re-picked the
+        # same miner every 25s at every tier, spawning spend that
+        # could never sign. Cooldown must exclude that miner from
+        # the next pick, keep other miners pickable, idle (tier
+        # None -> worker scan-sleeps, no spend spawn) when it was
+        # the only candidate, and allow it again after expiry.
+        sup = self.sup
+        self.assertEqual(sup.STRICT_FLAP_COOLDOWN_SECONDS, 600)
+        flap = self._miner("mFlap", 0.45)
+        other = self._miner("mOther", 0.45)
+        other["operator"] = "other-op"
+        tiers = (0.8, 0.96, 1.18)
+        t0 = 1_000_000.0
+        recorded = sup.record_strict_flap([flap["miner"]], now_ts=t0)
+        self.assertEqual(recorded, [flap["miner"].lower()])
+        cooling = sup.strict_flap_cooldown_miners(now_ts=t0 + 25)
+        self.assertIn(flap["miner"].lower(), cooling)
+        self.assertNotIn(other["miner"].lower(), cooling)
+        # Next pick during cooldown: other miner, never the flap.
+        tier, pool, _ = sup.select_escrow_tier(
+            [flap, other], tiers, banned=cooling)
+        self.assertIsNotNone(tier)
+        self.assertEqual([m["name"] for m in pool], ["mOther"])
+        # Only the flapped miner exists: no tier/pool, so the
+        # worker idle-scans instead of spawning spend in a loop.
+        tier, pool, _ = sup.select_escrow_tier(
+            [flap], tiers, banned=cooling)
+        self.assertIsNone(tier)
+        self.assertEqual(pool, [])
+        # Still cooling one second before expiry...
+        self.assertIn(flap["miner"].lower(),
+                      sup.strict_flap_cooldown_miners(
+                          now_ts=t0 + 599))
+        # ...and pickable again once the 10 minutes are up.
+        expired = sup.strict_flap_cooldown_miners(now_ts=t0 + 601)
+        self.assertNotIn(flap["miner"].lower(), expired)
+        tier, pool, _ = sup.select_escrow_tier(
+            [flap], tiers, banned=expired)
+        self.assertIsNotNone(tier)
+        self.assertEqual([m["name"] for m in pool], ["mFlap"])
+        # Worker wiring: flap records cooldown, pick merges it
+        # into the banned set, open_lock re-checks it.
+        import inspect
+        src = inspect.getsource(sup.worker)
+        self.assertIn("record_strict_flap(", src)
+        self.assertIn("banned = banned | flap_cooldown", src)
+        self.assertIn("not in flap_cooldown", src)
+
     def test_record_channel_failure_breaker_and_dedupe(self):
         # Ack timeout on resume must count toward the breaker;
         # same channel counted once even across restarts.
