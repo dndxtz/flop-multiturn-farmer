@@ -233,6 +233,49 @@ test('makeOpenEvidence scans era window once nonce consumed, caches heights', as
   assert.ok(blockScans >= scansAfterFirst);
 });
 
+test('makeOpenEvidence reader exact-tx lookup beats broken era scan', async () => {
+  // Live 2026-12-25: force-open included successfully and visible
+  // in reader account transactions within seconds, while RPC
+  // era-window scans timed out / zero-parent-hash for minutes and
+  // held open_lock. Reader supplies only blockHash; channel event
+  // still comes from chain events in that exact block.
+  const channelId = '0x' + 'ef'.repeat(32);
+  const blockHash = '0x' + '12'.repeat(32);
+  let blockHashScans = 0;
+  const api = {
+    rpc: { chain: {
+      getFinalizedHead: async () => '0xfin',
+      getHeader: async (hash) => ({ number: { toNumber: () => (hash ? 1010 : 1012) } }),
+      getBlockHash: async () => { blockHashScans++; throw new Error('zero parent hash'); },
+      getBlock: async (hash) => {
+        assert.equal(hash, blockHash);
+        return { block: { extrinsics: [{ hash: { toHex: () => prepared.txHash } }] } };
+      },
+    } },
+    query: { system: {
+      account: async () => ({ nonce: { toNumber: () => 71 } }),
+      events: { at: async () => [{
+        phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } },
+        event: { section: 'computeChannel', method: 'ForceOpenRequested',
+          data: Object.assign([{ toHex: () => channelId }, { toString: () => '1700' }],
+            { names: ['channelId', 'ackDeadline'] }) },
+      }] },
+    } },
+  };
+  const evidence = makeOpenEvidence({
+    api, address: '5Agent', prepared, readers: ['https://reader.example'],
+    fetchJsonImpl: async (url) => {
+      assert.match(url, /\/api\/accounts\/5Agent\/transactions$/);
+      return [{ hash: prepared.txHash, blockHash, method: 'forceOpen',
+        section: 'computeChannel', sender: '5Agent', success: true }];
+    },
+  });
+  const out = await evidence();
+  assert.equal(out.channelId, channelId);
+  assert.equal(out.ackDeadline, '1700');
+  assert.equal(blockHashScans, 0);
+});
+
 test('spend open path uses rebroadcast transport, not one-shot SDK send', () => {
   const spend = fs.readFileSync(new URL('../spend_multiturn.mjs', import.meta.url), 'utf8');
   assert.match(spend, /prepareMortalOpen/);

@@ -567,7 +567,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     ];
     const result = await broadcastSignedOpen({
       prepared, submitters,
-      evidence: makeOpenEvidence({ api: openApi, address: rt.agentAddress, prepared }),
+      evidence: makeOpenEvidence({ api: openApi, address: rt.agentAddress, prepared, readers: READERS }),
       // Era 256 needs ~8min to prove dead; deadline scales with era.
       maxMs: Math.max(360_000, Number(prepared.eraPeriod) * 2_500 + 180_000),
       log: (m) => console.log(m),
