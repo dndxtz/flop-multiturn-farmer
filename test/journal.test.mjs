@@ -75,6 +75,21 @@ test('cap0 + session-open 409 retirement + 0 turns -> retired-cap0, slot freed',
   assert.equal(d.expiryBlock, 1822902);
 });
 
+test('cap0 + reservation released 409 + 0 turns -> retired-cap0, slot freed', () => {
+  // Live 2026-12-25: delayed open evidence, miner released the
+  // capacity reservation, snapshotCap=0, session-open 409 three
+  // times. Retrying until expiry only blocks the worker slot.
+  const d = retiredCap0Decision({
+    snapshotCap: 0,
+    sessionOpenError: 'https://miner.example/session/open → 409 {"error":"channel capacity reservation released; open another channel"}',
+    turnsOk: 0, hasCheckpoint: false,
+    channelId: '0x' + '22'.repeat(32), escrow: '1', openedAt: 1972999, maxDuration: 2400,
+  });
+  assert.equal(d.retire, true);
+  assert.equal(d.state, 'retired-cap0');
+  assert.equal(d.expiryBlock, 1975399);
+});
+
 test('cap0 alone or 409 with turns/checkpoint never retires', () => {
   const base = { snapshotCap: 0, turnsOk: 0, hasCheckpoint: false, openedAt: 100, maxDuration: 3600 };
   assert.equal(retiredCap0Decision({ ...base, sessionOpenError: null }).retire, false);
