@@ -2430,7 +2430,7 @@ def record_channel_failure(slot, reason, channel_id=None,
             operator = (journal_record(slot) or {}).get("operator")
         except Exception:
             operator = None
-    operator = str(operator).strip().lower() or None
+    operator = str(operator or "").strip().lower() or None
     klass = failure_class(reason)
     tripped = False
     adaptive_no_pause = False

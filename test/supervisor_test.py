@@ -790,6 +790,22 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual([e["class"] for e in st["failureEvents"]],
                          ["retired-session", "retired-cap0"])
 
+    def test_adaptive_breaker_unknown_operator_stays_none(self):
+        # Regression: str(None) is "none", which disabled the
+        # operator-is-None fail-closed branch and logged
+        # operator=none instead of operator=unknown.
+        self.sup.journal_record = lambda slot: {}
+        self.assertFalse(self.sup.record_channel_failure(
+            0, "resume terminal retired-session", "0xunknown1",
+            operator=None, now_ts=1000))
+        self.assertTrue(self.sup.record_channel_failure(
+            1, "resume terminal retired-cap0", "0xunknown2",
+            operator=None, now_ts=1100))
+        st = self.sup.load_state()
+        self.assertEqual(
+            [e["operator"] for e in st["failureEvents"]], [None, None])
+        self.assertGreater(st["stopUntil"], 1100)
+
     def test_adaptive_breaker_same_operator_still_pauses(self):
         self.assertFalse(self.sup.record_channel_failure(
             0, "resume terminal retired-session", "0xone",
