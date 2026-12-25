@@ -2260,12 +2260,26 @@ def reserved_miners_operators(slot, rows=None, external=None):
                 if str(c.get("miner") or "").lower() == miner \
                         and c.get("operator"):
                     known_ops.add(str(c["operator"]).lower())
+        if not proc_miners:
+            # Resume spends carry no --miner flag: the command line
+            # only names the slot and journal. A nonterminal journal
+            # for that slot is primary attribution for the orphan's
+            # miner and operator, so reserve both instead of
+            # fail-closing every other slot until the orphan exits.
+            # Without that journal proof the spend stays unattributed
+            # and still blocks new opens.
+            j = journal_record(p.get("slot")) \
+                if p.get("slot") is not None else None
+            if j and not _journal_is_terminal(j) \
+                    and j.get("miner") and j.get("operator"):
+                miners.add(str(j["miner"]).lower())
+                known_ops.add(str(j["operator"]).lower())
         operators.update(known_ops)
         if proc_miners and not known_ops:
             blockers.append(
                 f"external spend pid={p.get('pid')} slot={p.get('slot')} "
                 "operator unknown")
-        if not proc_miners:
+        if not proc_miners and not known_ops:
             blockers.append(
                 f"external spend pid={p.get('pid')} slot={p.get('slot')} "
                 "miner unknown")

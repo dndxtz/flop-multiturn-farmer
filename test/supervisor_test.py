@@ -1077,6 +1077,29 @@ class SupervisorStateTest(unittest.TestCase):
             external=[{"pid": 4243, "ppid": 1, "slot": 2,
                        "journal": None, "miners": [pale["miner"]]}])
         self.assertTrue(blockers)
+        # Resume orphan with no --miner flag: its nonterminal slot
+        # journal attributes miner+operator, so a third slot may
+        # open with a different operator instead of fail-closing
+        # until the orphan exits (parallel3 activation regression).
+        with open(self.sup.journal_path(2), "w") as f:
+            _json.dump({"state": "confirmed", "miner": pale["miner"],
+                        "operator": "tlaumonier-like"}, f)
+        miners, ops, blockers = self.sup.reserved_miners_operators(
+            1, rows=[pale, sibling, other],
+            external=[{"pid": 4244, "ppid": 1, "slot": 2,
+                       "journal": self.sup.journal_path(2),
+                       "miners": []}])
+        self.assertIn(pale["miner"].lower(), miners)
+        self.assertIn("tlaumonier-like", ops)
+        self.assertEqual(blockers, [])
+        # The same orphan without journal proof still fails closed.
+        os.remove(self.sup.journal_path(2))
+        miners, ops, blockers = self.sup.reserved_miners_operators(
+            1, rows=[pale, sibling, other],
+            external=[{"pid": 4245, "ppid": 1, "slot": 2,
+                       "journal": self.sup.journal_path(2),
+                       "miners": []}])
+        self.assertTrue(blockers)
 
     def test_close_expiry_and_slow_ack_demote_ranking(self):
         now = 1_800_000_000_000
