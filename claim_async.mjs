@@ -37,7 +37,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
+  claimChainRetryPlan, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
   splitList, staleReceiptDecision, toRawBigInt,
 } from './lib/common.mjs';
@@ -186,12 +186,18 @@ async function main() {
   }
 
   const fetchChainWithRetry = async () => {
+    const plan = claimChainRetryPlan({
+      maxDurationSec: opts.maxDurationSec,
+      statusOnly: opts.statusOnly,
+    });
     let last;
-    for (let i = 1; i <= 3; i++) {
+    for (let i = 1; i <= plan.attempts; i++) {
       last = await httpJson(`${FAUCET}/chain`);
       if (last.status === 200 || ![0, 502, 503, 504].includes(last.status)) return last;
-      console.log(`   [/chain ${i}/3] HTTP ${last.status} — waiting 10s before retry...`);
-      await sleep(10_000);
+      if (i < plan.attempts) {
+        console.log(`   [/chain ${i}/${plan.attempts}] HTTP ${last.status} — waiting ${plan.waitMs / 1000}s before retry...`);
+        await sleep(plan.waitMs);
+      }
     }
     return last;
   };

@@ -101,7 +101,7 @@ test('cap0 alone or 409 with turns/checkpoint never retires', () => {
   assert.equal(retiredCap0Decision({ ...base, journalSnapshotCap: '9656', sessionOpenError: '409 channel retirement' }).retire, false);
 });
 
-import { isTerminalJournal } from '../lib/journal.mjs';
+import { isTerminalJournal, terminalJournalRestoreState } from '../lib/journal.mjs';
 test('journal: retired-cap0 journal is terminal, never resumes even if channel open', () => {
   const j = { ...J, state: 'retired-cap0', channelId: '0xcc' };
   assert.equal(isTerminalJournal(j), true);
@@ -116,6 +116,15 @@ test('journal: retired evidence for another channel or with checkpoint is not te
   assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xdd', retired: { channelId: '0xcc' } }), false);
   assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc' }, checkpoint: { stage: 'allowance_close' } }), false);
   assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xcc' }), false);
+});
+
+test('journal: retired evidence restores precise cap0 vs session label', () => {
+  assert.equal(terminalJournalRestoreState({ state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc', snapshotCap: 0 } }), 'retired-cap0');
+  assert.equal(terminalJournalRestoreState({ state: 'retired-cap0', channelId: '0xcc', snapshotCap: '6343', retired: { channelId: '0xcc', snapshotCap: '6343' } }), 'retired-session');
+  assert.equal(terminalJournalRestoreState({ state: 'confirmed', channelId: '0xdd', retired: { channelId: '0xcc', snapshotCap: 0 } }), null);
+  assert.equal(terminalJournalRestoreState({ state: 'settled', channelId: '0xcc', retired: { channelId: '0xcc', snapshotCap: 0 } }), null);
+  assert.equal(terminalJournalRestoreState({ state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc' } }), null);
+  assert.equal(terminalJournalRestoreState({ state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc', snapshotCap: '0.5' } }), 'retired-session');
 });
 
 import { retiredSessionDecision } from '../lib/journal.mjs';

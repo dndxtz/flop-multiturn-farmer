@@ -342,6 +342,24 @@ ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
 TERMINAL_FAIL_STATES = ("expired-open", "close-unknown",
                         "closed-unverified", "retired-cap0",
                         "retired-session")
+def terminal_resume_backoff_seconds(state, text=""):
+    """Backoff before a terminal resume slot scans for a refill.
+
+    Closed/retired channels are already terminal on chain, so a
+    five-minute sleep only idles the slot. Applicable breaker and
+    operator outcome penalties are recorded separately. Ack
+    timeouts and ambiguous/expired
+    closes keep the longer backoff because replacement evidence
+    is weaker and rapid reopens can repeat the same loss.
+    """
+    if "ack timed out" in str(text or "").lower():
+        return 300
+    if state in ("closed-unverified", "retired-cap0",
+                 "retired-session"):
+        return 60
+    return 300
+
+
 # Pre-sign SERVING gate (user rule 2026-12-23): "Check the miner
 # before you sign. Calibration active on-chain, waiting plus
 # in_progress low enough to finish, third-party miner. Announcement
@@ -2449,6 +2467,26 @@ def record_channel_failure(slot, reason, channel_id=None,
             operator = None
     operator = str(operator or "").strip().lower() or None
     klass = failure_class(reason)
+    if klass == "closed-unverified":
+        # The channel is proven Closed on chain; only the voucher
+        # mint read is unverified, usually because both readers are
+        # returning 503. That is verification-infrastructure
+        # evidence, not miner failure evidence. Two channels can
+        # close during one reader outage; treating that shared
+        # outage as repeated miner failure would pause every open.
+        # Preserve the journal for mint reconciliation, dedupe the
+        # channel, but do not count it toward the breaker.
+        with state_lock:
+            st = load_state()
+            counted = st.get("countedFailureChannels") or []
+            if channel_id and channel_id not in counted:
+                st["countedFailureChannels"] = (
+                    counted + [channel_id])[-50:]
+                save_state(st)
+        log(f"w{slot} closed-unverified recorded for mint "
+            f"reconcile ({reason}; operator={operator or 'unknown'}); "
+            "not counted toward circuit breaker")
+        return False
     tripped = False
     adaptive_no_pause = False
     with state_lock:
@@ -2615,7 +2653,11 @@ def worker(slot):
                     record_channel_failure(
                         slot, f"resume terminal {jstate or 'ack-timeout'}",
                         jchannel)
-                    time.sleep(300); continue
+                    backoff = terminal_resume_backoff_seconds(
+                        jstate, text)
+                    log(f"w{slot} terminal resume backoff {backoff}s; "
+                        "then refill scan")
+                    time.sleep(backoff); continue
                 park = record_expired_resume_park(slot, jr, r)
                 if park["park"]:
                     log(f"w{slot} expired resume park "

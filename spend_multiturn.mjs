@@ -20,9 +20,9 @@ import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, servingJobPlan, FALLBACK_MIN_VOUCHER_ESTIMATE, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
-import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision } from './lib/journal.mjs';
+import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision, terminalJournalRestoreState } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
@@ -1493,10 +1493,13 @@ async function main() {
   // clear only if provably dead, otherwise stop total (EXIT_UNKNOWN).
   const journal = readJsonSafe(JOURNAL_PATH);
   let resume = null;
-  if (journal?.txHash && journal.address === address && isTerminalJournal(journal) && journal.state !== 'retired-cap0' && journal.retired?.channelId) {
-    // Self-heal a clobbered retired-cap0 state (evidence preserved).
-    atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'retired-cap0' });
-    console.log('Journal retired-cap0 evidence restored (state was clobbered) — slot free.');
+  const restoredTerminalState = journal?.address === address
+    ? terminalJournalRestoreState(journal) : null;
+  if (journal?.txHash && restoredTerminalState && journal.state !== restoredTerminalState) {
+    // Self-heal a clobbered/mislabelled retired state (evidence preserved).
+    atomicWriteJson(JOURNAL_PATH, { ...journal, state: restoredTerminalState });
+    journal.state = restoredTerminalState;
+    console.log(`Journal ${restoredTerminalState} evidence restored (state was clobbered) — slot free.`);
   }
   if (journal?.txHash && journal.address === address && !isTerminalJournal(journal) && !opts.clearPending) {
     console.log(`Open journal found (state=${journal.state}, tx ${journal.txHash}) — reconciling from chain...`);
@@ -1572,8 +1575,28 @@ async function main() {
   try {
     const chRes = await fetchJson(`${READER}/api/compute-channels?agent=${address}`);
     const openRows = Array.isArray(chRes?.data) ? chRes.data.filter((c) => c.status === 'open') : [];
-    const twoHoursAgo = Date.now() - 2 * 3600 * 1000;
-    const recentPend = openRows.filter((c) => !c.updatedAt || Number(c.updatedAt) >= twoHoursAgo).length;
+    // Exact terminal channels from this wallet's slot journals are
+    // known locked/settled evidence, not live workers. Exclude only
+    // those IDs; every unknown recent open row still counts.
+    const terminalChannelIds = new Set();
+    const journalDir = path.dirname(JOURNAL_PATH);
+    const journalBase = path.basename(JOURNAL_PATH);
+    let siblingPaths = [JOURNAL_PATH];
+    if (/^journal-w\d+\.json$/.test(journalBase)) {
+      try {
+        siblingPaths = fs.readdirSync(journalDir)
+          .filter((name) => /^journal-w\d+\.json$/.test(name))
+          .map((name) => path.join(journalDir, name));
+      } catch { /* own journal only; unknown opens still count */ }
+    }
+    for (const siblingPath of siblingPaths) {
+      const sibling = readJsonSafe(siblingPath);
+      if (sibling?.address === address && isTerminalJournal(sibling)) {
+        const id = sibling.retired?.channelId || sibling.channelId;
+        if (id) terminalChannelIds.add(String(id));
+      }
+    }
+    const recentPend = recentOpenChannelCount(openRows, { terminalChannelIds });
     const pend = openRows.length;
     const pendDecision = pendingChannelDecision({ recentOpen: recentPend, maxParallel: opts.maxParallel, resume: Boolean(resume) });
     if (!pendDecision.ok) {
@@ -1680,7 +1703,7 @@ async function main() {
       // A candidate whose fresh plan no longer clears the voucher
       // floor (or the high-escrow short-window rule at its PLANNED
       // escrow) is skipped pre-sign, never signed at the ceiling.
-      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes: loadMinerOutcomes(), ratioMode: 'expected', durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
+      const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes: loadMinerOutcomes(), ratioMode: 'expected', maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
       if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} pServe=${plan.pServe.toFixed(3)} pClose=${plan.pClose.toFixed(3)} pSuccess=${plan.pSuccess.toFixed(3)} expectedVoucher~${plan.expectedVoucher.toFixed(4)} evPerCapital=${plan.expectedVoucherPerCapital.toFixed(4)} evPerHour=${plan.expectedVoucherPerHour.toFixed(4)} cycleNet~${plan.cycleNetEstimate.toFixed(4)} sustain=${plan.sustainabilityFactor.toFixed(3)} evGateOk=${plan.evGateOk} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
       const effDur = effectiveChannelDuration(fr, opts.maxDuration);
       // Pick floor = pre-sign floor: supervisor passes the exact

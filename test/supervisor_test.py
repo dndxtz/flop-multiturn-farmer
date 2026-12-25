@@ -830,6 +830,31 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertGreater(st["stopUntil"], 1100)
         self.assertEqual(st["consecFail"], 0)
 
+    def test_closed_unverified_reader_outage_does_not_trip_breaker(self):
+        # Two channels can close during one reader outage. Their
+        # mint reads are unverified, but that is not repeated miner
+        # failure evidence and must not pause every slot for an hour.
+        self.assertFalse(self.sup.record_channel_failure(
+            1, "resume terminal closed-unverified", "0xclosed1",
+            operator="operator-a", now_ts=1000))
+        self.assertFalse(self.sup.record_channel_failure(
+            2, "resume terminal closed-unverified", "0xclosed2",
+            operator="operator-b", now_ts=1100))
+        st = self.sup.load_state()
+        self.assertFalse(st.get("stopUntil"))
+        self.assertEqual(st.get("consecFail", 0), 0)
+        self.assertEqual(st.get("channelsFailed", 0), 0)
+        self.assertEqual(st.get("failureEvents", []), [])
+
+    def test_terminal_resume_backoff_keeps_closed_slots_moving(self):
+        backoff = self.sup.terminal_resume_backoff_seconds
+        self.assertEqual(backoff("closed-unverified"), 60)
+        self.assertEqual(backoff("retired-cap0"), 60)
+        self.assertEqual(backoff("retired-session"), 60)
+        self.assertEqual(backoff("expired-open"), 300)
+        self.assertEqual(backoff("close-unknown"), 300)
+        self.assertEqual(backoff(None, "ack timed out"), 300)
+
     def test_job_sized_escrow_examples_and_small_4b_gate(self):
         jse = self.sup.job_sized_escrow
         # Mandatory examples: 0.1092/0.10 cap 0.8|0.96 -> 0.15;

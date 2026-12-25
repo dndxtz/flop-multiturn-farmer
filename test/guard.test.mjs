@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   preflightDecision, extractTxHash, reconcileDecision, circuitBreakerDecision,
-  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate, pendingChannelDecision,
+  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate, pendingChannelDecision, recentOpenChannelCount,
 } from '../lib/guard.mjs';
 import { getConfig, resolveSessionTimeoutMs } from '../lib/common.mjs';
 import { extractChannelOpenEvent, parseReaderTxLookup, scanTxHttps, txScanRange } from '../lib/reconcile.mjs';
@@ -351,6 +351,20 @@ test('pending channel guard allows intended 3 parallel, never blocks resume', ()
   // Resume of a journal-proven channel is never blocked by the count:
   // its own channel is one of the open rows.
   assert.equal(pendingChannelDecision({ recentOpen: 4, maxParallel: 3, resume: true }).ok, true);
+});
+
+test('pending channel count excludes exact terminal journals, counts unknown opens', () => {
+  const now = 10_000_000_000;
+  const rows = [
+    { status: 'open', channelId: '0xRETIRED', updatedAt: now },
+    { status: 'open', channelId: '0xw1', updatedAt: now },
+    { status: 'open', channelId: '0xw2', updatedAt: now },
+    { status: 'open', channelId: '0xolder-locked', updatedAt: now },
+    { status: 'open', channelId: '0xstale', updatedAt: now - 3 * 3600 * 1000 },
+    { status: 'closed', channelId: '0xclosed', updatedAt: now },
+  ];
+  assert.equal(recentOpenChannelCount(rows, { nowMs: now, terminalChannelIds: ['0xretired'] }), 3);
+  assert.equal(recentOpenChannelCount(rows, { nowMs: now }), 4);
 });
 
 test('tx scan range follows journal era, not only last 90 blocks', () => {

@@ -718,12 +718,39 @@ test('learned allowance ratio: median ranking, conservative gate, operator fallb
   assert.equal(allowanceCapEstimate({ cap_gflops: 167818 }), 5244);
 });
 
+test('serving job plan respects the configured turn ceiling when sizing escrow', () => {
+  // Regression: a miner can fit more turns than the configured
+  // ceiling; pre-sign planning must size escrow for the ceiling.
+  const row = miner({ miner: '5Ceiling24', operator: 'ceiling-op',
+    cap_gflops: 144128, model: 'qwen/qwen3-4b', minEscrowFlop: 0.10,
+    maxDurationSeconds: 3600, maxTurns: 40,
+    endpoint: 'https://ceiling.example.com' });
+  const plan = servingJobPlan(row, { escrowTarget: 0.8, escrowCap: 0.8,
+    maxTurns: 24, durationSeconds: 3600, ratioMode: 'expected' });
+  assert.equal(plan.turnsFit, 26);
+  assert.equal(plan.turns, 24);
+  assert.equal(plan.plannedEscrow, 0.30);
+  assert.ok(Math.abs(plan.voucherEstimate - 0.21840864) < 1e-9);
+});
+
 test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () => {
   const { claimWaitMs } = await import('../lib/common.mjs');
   assert.equal(claimWaitMs({ retryAfterSec: 27, defaultWaitSec: 30, minWaitSec: 15 }), 27000);
   assert.equal(claimWaitMs({ retryAfterSec: 22, defaultWaitSec: 30, minWaitSec: 15 }), 22000);
   assert.equal(claimWaitMs({ retryAfterSec: 0, defaultWaitSec: 30, minWaitSec: 15 }), 30000);
   assert.equal(claimWaitMs({ retryAfterSec: 5, defaultWaitSec: 30, minWaitSec: 15 }), 15000);
+});
+
+test('background claim rides out transient /chain failures', async () => {
+  const { claimChainRetryPlan } = await import('../lib/common.mjs');
+  assert.deepEqual(claimChainRetryPlan({ maxDurationSec: 10800 }),
+    { attempts: 19, waitMs: 15000 });
+  assert.deepEqual(claimChainRetryPlan({ maxDurationSec: 60 }),
+    { attempts: 5, waitMs: 15000 });
+  assert.deepEqual(claimChainRetryPlan({ maxDurationSec: 10800, statusOnly: true }),
+    { attempts: 3, waitMs: 10000 });
+  assert.deepEqual(claimChainRetryPlan(),
+    { attempts: 3, waitMs: 10000 });
 });
 
 test('finalized saved claim nonce is not reused', () => {
