@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
-  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
+  applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillClaimDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, TESTNET_GENESIS_HASH,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillClaimDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -296,6 +296,60 @@ test('claim cycle: target refill 20-30, min 10 is eligibility only', () => {
     balance: 1, reserve: 5, nextChannelCost: 2.1 }).eligible, false);
 });
 
+test('background pre-claim starts before reserve pressure, target intact', () => {
+  // Live 2026-12-25: refill estimate 32, balance ~27.3, edge queue
+  // waiting fluctuated 0 -> 147 -> 33 in 30s while accepting. A
+  // favorable-window-only trigger can miss admission for hours;
+  // background claiming starts early but keeps the 20-30 target.
+  const live = backgroundClaimDecision({
+    settledSinceLastClaim: 16.063, balance: 27.2893 });
+  assert.equal(live.amount, 32);
+  assert.equal(live.eligible, true);
+  assert.equal(live.reason, 'background-target');
+  assert.equal(backgroundClaimDecision({
+    settledSinceLastClaim: 16.063, balance: 35 }).eligible, false);
+  assert.equal(backgroundClaimDecision({
+    settledSinceLastClaim: 9.5, balance: 27 }).eligible, false);
+  const runway = backgroundClaimDecision({
+    settledSinceLastClaim: 0.425, balance: 19.9 });
+  assert.equal(runway.eligible, true);
+  assert.equal(runway.reason, 'background-runway');
+  assert.equal(backgroundClaimDecision({
+    settledSinceLastClaim: 16.063, balance: null }).eligible, false);
+  assert.equal(backgroundClaimDecision({
+    settledSinceLastClaim: 0, balance: 100,
+    pending: true }).reason, 'pending-receipt');
+});
+
+test('stale receipt escape requires age, non-JSON 502 streak, no balance increase', () => {
+  const now = Date.parse('2026-12-26T12:00:00Z');
+  const base = {
+    receiptCreatedAt: '2026-12-25T23:00:00Z', // 13h old
+    balanceBeforeRaw: '30000000000000000000',
+    balanceNowRaw: '27289300000000000000',
+    nonJson502Count: 3,
+    now,
+  };
+  assert.equal(staleReceiptDecision(base).rotate, true);
+  assert.equal(staleReceiptDecision({
+    ...base, receiptCreatedAt: '2026-12-26T01:00:00Z',
+  }).reason, 'receipt-too-young');
+  // JSON 503 faucet_busy outcomes reset the streak in claim_async;
+  // a count below three can never rotate a merely busy receipt.
+  assert.equal(staleReceiptDecision({
+    ...base, nonJson502Count: 2,
+  }).reason, 'insufficient-non-json-502-evidence');
+  assert.equal(staleReceiptDecision({
+    ...base, balanceNowRaw: '31000000000000000000',
+  }).reason, 'balance-increased');
+  assert.equal(staleReceiptDecision({
+    ...base, balanceBeforeRaw: null,
+  }).reason, 'balance-evidence-unknown');
+  assert.equal(staleReceiptDecision({
+    ...base, receiptCreatedAt: null,
+  }).reason, 'receipt-age-unknown');
+});
+
 test('verify on-chain: mint delta / 2e-8 is aggregateGn, zero delta is not settled', () => {
   const raw = (x) => BigInt(Math.round(x * 1e18));
   // Real mint 2026-12-23: 0.06870264 voucher = 3,435,132 Gn (3 turns).
@@ -532,8 +586,17 @@ test('claim nonce resume matching (legacy state format)', () => {
   saveClaimState(file, { address: '5Addr', nonce: '12345', attempts: 18 });
   assert.equal(loadClaimState(file).attempts, 18);
   const receipt = '0x' + 'd'.repeat(32);
-  saveClaimState(file, { address: '5Addr', nonce: '12345', attempts: 19, receipt });
-  assert.equal(loadClaimState(file).receipt, receipt);
+  saveClaimState(file, { address: '5Addr', nonce: '12345', attempts: 19, receipt,
+    receiptCreatedAt: '2026-12-25T00:00:00.000Z',
+    balanceBeforeRaw: '30000000000000000000', nonJson502Count: 2,
+    lastNonJson502At: '2026-12-25T12:00:00.000Z',
+    lastClaimOutcome: 'http_502:non-json:http_502' });
+  const withReceipt = loadClaimState(file);
+  assert.equal(withReceipt.receipt, receipt);
+  assert.equal(withReceipt.receiptCreatedAt, '2026-12-25T00:00:00.000Z');
+  assert.equal(withReceipt.balanceBeforeRaw, '30000000000000000000');
+  assert.equal(withReceipt.nonJson502Count, 2);
+  assert.equal(withReceipt.lastClaimOutcome, 'http_502:non-json:http_502');
   if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600); // NTFS has no POSIX mode bits
 });
 

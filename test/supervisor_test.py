@@ -478,12 +478,35 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertFalse(d(settled_since_last_claim=0.4, balance=1,
                            reserve=5,
                            next_channel_cost=2.1)["eligible"])
-        # claim_now settle path uses the helper, no stale exception.
+        # Background pre-claim mirror: target refill starts below
+        # comfortable balance 35, minimum refill only below runway
+        # balance 20, unknown balance fails closed, pending resumes.
+        bg = self.sup.background_claim_decision
+        live = bg(settled_since_last_claim=16.063, balance=27.2893)
+        self.assertEqual(live["amount"], 32)
+        self.assertTrue(live["eligible"])
+        self.assertEqual(live["reason"], "background-target")
+        self.assertFalse(bg(settled_since_last_claim=16.063,
+                            balance=35)["eligible"])
+        self.assertFalse(bg(settled_since_last_claim=9.5,
+                            balance=27)["eligible"])
+        self.assertEqual(bg(settled_since_last_claim=0.425,
+                            balance=19.9)["reason"],
+                         "background-runway")
+        self.assertFalse(bg(settled_since_last_claim=16.063,
+                            balance=None)["eligible"])
+        self.assertEqual(bg(settled_since_last_claim=0, balance=100,
+                            pending=True)["reason"], "pending-receipt")
+        # claim_now uses both cycle helpers and the long background
+        # session; stale-receipt rotation lives in claim_async.mjs.
         import inspect as _inspect
         src = _inspect.getsource(self.sup.claim_now)
         self.assertIn("refill_claim_decision", src)
-        self.assertNotIn("stale", src)
+        self.assertIn("background_claim_decision", src)
+        self.assertIn("--max-duration-sec", src)
         self.assertIn("claim-cycle", src)
+        loop_src = _inspect.getsource(self.sup.claim_retry_loop)
+        self.assertIn('claim_now("background")', loop_src)
 
     def test_parse_spend_onchain_verify(self):
         text = ("Settle TX      : 0x" + "ab" * 32 + "\n"

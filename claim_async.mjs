@@ -21,6 +21,14 @@
 //     still reconcilable (observed 2026-12-22). Never re-POST per poll;
 //     only queue:"busy"/signing_held answers repeat the identical
 //     re-POST after exact Retry-After within the tries budget.
+//   * Stale-receipt escape hatch: a receipt at least 12h old with
+//     three consecutive non-JSON gateway 502 outcomes and no balance
+//     increase is archived locally and rotated to a fresh nonce.
+//     JSON 503 faucet_busy never counts as dead-receipt evidence.
+//   * Long-running background mode (--max-duration-sec) keeps one
+//     claim session alive through exact Retry-After busy waits and
+//     receipt-poll cycles until success, a definitive stop, or the
+//     duration budget expires. It never parallelizes claim POSTs.
 //   * Stops immediately on Cloudflare 429 / ip_cooldown / agent_spend_missing to avoid throttling.
 //   * Displays before/after balance and retry summary.
 
@@ -31,7 +39,7 @@ import path from 'node:path';
 import {
   claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
-  splitList, toRawBigInt,
+  splitList, staleReceiptDecision, toRawBigInt,
 } from './lib/common.mjs';
 import { clearClaimState, loadClaimState, resolveClaimNonce, saveClaimState } from './lib/state.mjs';
 
@@ -73,10 +81,14 @@ async function httpJson(url, body, timeoutMs = 30_000, extraHeaders = {}) {
     });
     const text = await res.text();
     let json = {};
-    try { json = text ? JSON.parse(text) : {}; } catch (e) { debugLog('claim', e); json = { raw: text.slice(0, 240) }; }
-    return { status: res.status, json, headers: res.headers };
+    let isJson = false;
+    try {
+      json = text ? JSON.parse(text) : {};
+      isJson = text.trim().startsWith('{') || text.trim().startsWith('[');
+    } catch (e) { debugLog('claim', e); json = { raw: text.slice(0, 240) }; }
+    return { status: res.status, json, headers: res.headers, isJson };
   } catch (e) {
-    return { status: 0, json: { error: String(e?.message || e) }, headers: new Headers() };
+    return { status: 0, json: { error: String(e?.message || e) }, headers: new Headers(), isJson: false };
   } finally {
     clearTimeout(timer);
   }
@@ -106,6 +118,8 @@ function parseArgs(argv) {
     defaultWaitSec: Math.max(5, Math.floor(numArg(process.env.FLOP_WAIT_SEC, 30))),
     minWait: Math.max(15, Math.floor(numArg(process.env.FLOP_MIN_WAIT, 15))),
     statusOnly: false,
+    maxDurationSec: Math.max(0, Math.floor(numArg(
+      process.env.FLOP_CLAIM_MAX_DURATION_SEC, 0))),
     nonce: null,
     state: path.join(os.homedir(), '.flop', 'claim-state.json'),
     fresh: false,
@@ -120,6 +134,7 @@ function parseArgs(argv) {
     else if (a === '--tries' && argv[i + 1]) opts.maxTries = Math.max(1, Math.floor(numArg(argv[++i], opts.maxTries)));
     else if (a === '--nonce' && argv[i + 1]) opts.nonce = String(argv[++i]);
     else if (a === '--min-wait' && argv[i + 1]) opts.minWait = Math.max(15, Math.floor(numArg(argv[++i], opts.minWait)));
+    else if (a === '--max-duration-sec' && argv[i + 1]) opts.maxDurationSec = Math.max(0, Math.floor(numArg(argv[++i], opts.maxDurationSec)));
     else if (a === '--status') opts.statusOnly = true;
     else if (a === '--state' && argv[i + 1]) opts.state = expandHome(argv[++i]);
     else if (a === '--fresh') opts.fresh = true;
@@ -127,7 +142,7 @@ function parseArgs(argv) {
     else if (a === '--faucet' && argv[i + 1]) opts.faucet = String(argv[++i]).replace(/\/$/, '');
     else if (a === '--reader' && argv[i + 1]) opts.readers = splitList(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node claim_async.mjs [--key PATH] [--passphrase-file PATH] [--tries N] [--min-wait SEC] [--nonce N] [--state PATH] [--fresh] [--faucet URL] [--reader URLS] [--status [--address SS58]]');
+      console.log('Usage: node claim_async.mjs [--key PATH] [--passphrase-file PATH] [--tries N] [--max-duration-sec SEC] [--min-wait SEC] [--nonce N] [--state PATH] [--fresh] [--faucet URL] [--reader URLS] [--status [--address SS58]]');
       process.exit(0);
     }
   }
@@ -237,9 +252,72 @@ async function main() {
     console.log(`Resuming saved claim nonce (${totalAttempts} attempts so far) from ${opts.state}` +
       (receipt ? ' with saved async receipt (one identical re-POST to reconcile, then polling)' : ''));
   }
-  const persist = () => saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, receipt });
+  // Receipt metadata for the stale-receipt escape hatch. Legacy
+  // receipts get their saved updatedAt as the creation evidence and
+  // the current balance as balance-before; missing evidence can
+  // never rotate on the first upgraded run.
+  let receiptCreatedAt = receipt
+    ? (saved.receiptCreatedAt || saved.updatedAt || new Date().toISOString())
+    : null;
+  let balanceBeforeRaw = receipt
+    ? (saved.balanceBeforeRaw || String(balBefore)) : null;
+  let nonJson502Count = receipt ? (saved.nonJson502Count || 0) : 0;
+  let lastNonJson502At = receipt ? saved.lastNonJson502At : null;
+  let lastClaimOutcome = saved?.lastClaimOutcome || null;
+  const persist = () => saveClaimState(opts.state, {
+    address, nonce, attempts: totalAttempts, receipt,
+    receiptCreatedAt, balanceBeforeRaw, nonJson502Count,
+    lastNonJson502At, lastClaimOutcome,
+  });
+  const noteClaimOutcome = (r) => {
+    const reason = String(r.json?.reason || r.json?.error || `http_${r.status}`);
+    lastClaimOutcome = `http_${r.status}:${r.isJson ? 'json' : 'non-json'}:${reason}`.slice(0, 80);
+    if (receipt && r.status === 502 && !r.isJson) {
+      nonJson502Count++;
+      lastNonJson502At = new Date().toISOString();
+    } else if (r.isJson) {
+      // Any JSON answer breaks the consecutive gateway-HTML streak;
+      // JSON 503 faucet_busy is capacity, not a dead receipt.
+      nonJson502Count = 0;
+      lastNonJson502At = null;
+    }
+    persist();
+  };
+  let staleEscapeUsed = false;
+  const maybeRotateStaleReceipt = async () => {
+    if (!receipt || staleEscapeUsed) return false;
+    const balanceNowRaw = await rpcBalanceRaw(address, READERS);
+    const decision = staleReceiptDecision({
+      receiptCreatedAt, balanceBeforeRaw,
+      balanceNowRaw: String(balanceNowRaw), nonJson502Count,
+    });
+    if (!decision.rotate) return false;
+    const archivePath = `${opts.state}.stale-${Date.now()}.json`;
+    try {
+      fs.copyFileSync(opts.state, archivePath);
+      fs.chmodSync(archivePath, 0o600);
+    } catch (e) {
+      console.error(`Stale receipt evidence met, but archive failed (${e.message}); refusing to rotate without preserved state.`);
+      return false;
+    }
+    console.log(`   [claim-stale] receipt age ${(decision.ageMs / 3600000).toFixed(1)}h, ` +
+      `${decision.nonJson502Count} consecutive non-JSON 502 outcomes, balance did not increase; ` +
+      `archived old state and rotating to a fresh nonce (values not logged)`);
+    nonce = nextClaimNonce(nonce, 'fresh_nonce');
+    receipt = null;
+    receiptCreatedAt = null;
+    balanceBeforeRaw = null;
+    nonJson502Count = 0;
+    lastNonJson502At = null;
+    lastClaimOutcome = 'stale-receipt-escape';
+    staleEscapeUsed = true;
+    persist();
+    return true;
+  };
   // Persist before the first POST so a killed process resumes the same nonce.
   persist();
+  const claimDeadline = opts.maxDurationSec > 0
+    ? Date.now() + opts.maxDurationSec * 1000 : null;
 
   const useAsync = chainRes.json.asyncClaims === true;
   const buildPayload = (forceAsync = false) => {
@@ -253,7 +331,8 @@ async function main() {
     // failures (502/503/504/network/429/202) continue polling the SAME
     // receipt — no new POST, no fresh nonce. Exiting on the first 502
     // made every supervisor claim die in ~5s (2026-12-22).
-    const deadline = Date.now() + 20 * 60_000;
+    const deadline = Math.min(Date.now() + 20 * 60_000,
+      claimDeadline || Number.POSITIVE_INFINITY);
     let waitMs = 0;
     let polls = 0;
     while (Date.now() < deadline) {
@@ -262,6 +341,7 @@ async function main() {
       polls++;
       const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims/status`, undefined, 30_000,
         { authorization: `Bearer ${receipt}` });
+      noteClaimOutcome(r);
       if (r.json.receipt !== undefined && r.json.receipt !== receipt) {
         return { r: { status: 0, json: { error: 'claim status receipt mismatch' }, headers: r.headers }, hadReceipt: true };
       }
@@ -290,12 +370,19 @@ async function main() {
     // signature, async:true forced so it matches the original submit
     // even if /chain asyncClaims flaps.
     const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, buildPayload(true), 45_000);
+    noteClaimOutcome(r);
     const decision = claimReconcileDecision(r.status, r.json);
     const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
     const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
     console.log(`   [claim-reconcile] identical re-POST (same nonce, idempotent) -> HTTP ${r.status} ${reason} (${decision})` +
       (ra > 0 ? ` Retry-After ${ra}s` : ''));
     if (decision === 'pending') {
+      if (r.json.receipt !== receipt) {
+        receiptCreatedAt = new Date().toISOString();
+        balanceBeforeRaw = String(balBefore);
+        nonJson502Count = 0;
+        lastNonJson502At = null;
+      }
       receipt = r.json.receipt;
       persist(); // receipt durable before polling resumes
       console.log('   Claim still pending async (202) — receipt saved, polling status...');
@@ -325,6 +412,7 @@ async function main() {
     if (receipt && !reconciled) return reconcileReceipt();
     if (receipt) return pollReceipt();
     const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims`, buildPayload(), 45_000);
+    noteClaimOutcome(r);
     if (r.status !== 202) return { r, hadReceipt: false };
     if (r.json.status !== 'pending' || r.json.success !== false ||
         !isValidClaimReceipt(r.json.receipt)) {
@@ -335,12 +423,19 @@ async function main() {
       };
     }
     receipt = r.json.receipt;
+    receiptCreatedAt = new Date().toISOString();
+    balanceBeforeRaw = String(balBefore);
+    nonJson502Count = 0;
+    lastNonJson502At = null;
     persist(); // receipt durable before polling starts
     console.log('   Claim queued async (202) — receipt saved, polling status...');
     return pollReceipt();
   }
 
-  console.log(`\nStarting async claim (max ${opts.maxTries} tries; nonce persisted in claim state, not logged)`);
+  await maybeRotateStaleReceipt();
+  console.log(`\nStarting async claim (max ${opts.maxTries} tries` +
+    (opts.maxDurationSec > 0 ? `, max duration ${opts.maxDurationSec}s` : '') +
+    '; nonce persisted in claim state, not logged)');
   const startedAt = Date.now();
   let busyCount = 0;
 
@@ -378,6 +473,19 @@ async function main() {
 
     if (decision === 'unknown') {
       persist(); // nonce + receipt preserved for reconciliation
+      if (receipt && await maybeRotateStaleReceipt()) {
+        reconciled = false;
+        continue;
+      }
+      if (claimDeadline && Date.now() < claimDeadline && attempt < opts.maxTries) {
+        const waitMs = Math.min(30_000, Math.max(0, claimDeadline - Date.now()));
+        console.log(`   [claim-long] UNKNOWN outcome (HTTP ${r.status}): ${reason}; ` +
+          `same nonce/receipt preserved, continuing reconciliation in ${(waitMs / 1000).toFixed(1)}s ` +
+          `(duration budget remains, no fresh claim)`);
+        reconciled = false;
+        await sleep(waitMs);
+        continue;
+      }
       console.error(`UNKNOWN outcome (HTTP ${r.status}): ${reason}. Claim may still pay; ` +
         `state preserved in ${opts.state}. Re-run to reconcile the same nonce` +
         (receipt ? '/receipt' : '') + ' — do not sign a fresh claim.');
@@ -398,6 +506,11 @@ async function main() {
     nonce = nextClaimNonce(nonce, decision);
     if (nonce !== oldNonce) {
       receipt = null;
+      receiptCreatedAt = null;
+      balanceBeforeRaw = null;
+      nonJson502Count = 0;
+      lastNonJson502At = null;
+      reconciled = false;
       console.log(`   ${reason}: nonce rotated (${decision}; values in claim state, not logged)`);
     }
     persist();
@@ -407,6 +520,11 @@ async function main() {
     console.log(`[${attempt}/${opts.maxTries}] ${r.status} ${reason} (${decision}) — waiting ${(waitMs / 1000).toFixed(1)}s` +
       (ra > 0 ? ` (Retry-After ${ra}s)` : ' (default)') + ' then retrying...');
     if (attempt < opts.maxTries) {
+      if (claimDeadline && Date.now() + waitMs >= claimDeadline) {
+        await sleep(Math.max(0, claimDeadline - Date.now()));
+        console.error(`Reached max claim duration ${opts.maxDurationSec}s. Claim state saved in ${opts.state}; rerunning resumes it automatically.`);
+        process.exit(1);
+      }
       await sleep(waitMs);
       continue;
     }

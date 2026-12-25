@@ -826,6 +826,20 @@ CLAIM_CYCLE_TARGET_REFILL = 20
 CLAIM_CYCLE_MIN_SETTLED_SPEND = 10  # refill 20 at 2x
 CLAIM_CYCLE_ELIGIBILITY_SPEND = 0.425
 CLAIM_CYCLE_MIN_REFILL = 10
+# Edge admission is probabilistic (503 faucet_busy queue:"busy" is
+# returned before the origin; live waiting can jump 0 -> 147 in
+# seconds while grants keep landing). Start a single background
+# claim session while the runway is still comfortable instead of
+# waiting for reserve pressure. Defaults are safe for other users;
+# env only tunes this machine.
+CLAIM_BACKGROUND_BALANCE = float(os.environ.get(
+    "FLOP_CLAIM_BACKGROUND_BALANCE", "35"))
+CLAIM_BACKGROUND_RUNWAY_BALANCE = float(os.environ.get(
+    "FLOP_CLAIM_BACKGROUND_RUNWAY_BALANCE", "20"))
+CLAIM_BACKGROUND_DURATION_SEC = int(float(os.environ.get(
+    "FLOP_CLAIM_BACKGROUND_DURATION_SEC", "10800")))
+CLAIM_BACKGROUND_TRIES = int(float(os.environ.get(
+    "FLOP_CLAIM_BACKGROUND_TRIES", "1000")))
 
 def refill_claim_decision(est=None, settled_since_last_claim=0,
                           claimed_rolling_24h=0, balance=None,
@@ -863,13 +877,71 @@ def refill_claim_decision(est=None, settled_since_last_claim=0,
             else "below-target"))
     return out
 
+def background_claim_decision(est=None, settled_since_last_claim=0,
+                              claimed_rolling_24h=0, balance=None,
+                              pending=False,
+                              background_balance=None,
+                              runway_balance=None):
+    """Mirror backgroundClaimDecision in lib/common.mjs.
+
+    Pending receipt always resumes. A target refill >=20 starts
+    background claiming below the comfortable-runway balance
+    (default 35); a minimum refill >=10 only starts early below
+    the short-runway balance (default 20). Unknown balance never
+    starts a blind claim. This preserves the 20-30 cycle target
+    while giving the probabilistic edge queue hours to admit one
+    single-flight session before fuel becomes urgent.
+    """
+    if est is None:
+        est = refill_estimate(settled_since_last_claim,
+                              claimed_rolling_24h)
+    amount = float(est.get("amount") or 0)
+    bg = CLAIM_BACKGROUND_BALANCE if background_balance is None else float(background_balance)
+    runway = CLAIM_BACKGROUND_RUNWAY_BALANCE if runway_balance is None else float(runway_balance)
+    out = dict(est)
+    if pending:
+        out.update(eligible=True, reason="pending-receipt")
+    elif balance is None:
+        out.update(eligible=False, reason="balance-unknown")
+    elif amount >= CLAIM_CYCLE_TARGET_REFILL and float(balance) < bg:
+        out.update(eligible=True, reason="background-target")
+    elif amount >= CLAIM_CYCLE_MIN_REFILL and float(balance) < runway:
+        out.update(eligible=True, reason="background-runway")
+    else:
+        out.update(eligible=False, reason=(
+            "balance-comfortable"
+            if amount >= CLAIM_CYCLE_TARGET_REFILL else "below-target"))
+    return out
+
 def claim_now(reason, escrow=None):
-    """Settle langsung claim: satu sesi 40 tries; gagal -> antre retry."""
+    """Run one single-flight claim session.
+
+    Background/pending sessions are long-running (exact Retry-After
+    inside claim_async.mjs, bounded by duration/tries); settle and
+    reserve keep the shorter legacy session. Workers keep farming
+    while the background claim thread waits for edge admission.
+    """
     if os.environ.get("FLOP_CLAIM_DISABLED") == "1":
         log(f"claim ({reason}) skip: FLOP_CLAIM_DISABLED=1 (user stop claim)")
         return False
     with claim_lock:
         st = load_state()
+        if reason == "background" and not claim_state_pending():
+            est = refill_state(st)
+            bal = balance()
+            if est is None:
+                log("claim (background) skip: refill estimate unavailable; no blind claim")
+                return False
+            decision = background_claim_decision(est, balance=bal)
+            if not decision["eligible"]:
+                log(f"claim (background) defer: settledSinceLastClaim="
+                    f"{est['settledSinceLastClaim']:.4f} expectedRefill={est['amount']} "
+                    f"balance={bal} reason={decision['reason']}")
+                return True
+            log(f"claim (background) eligible: settledSinceLastClaim="
+                f"{est['settledSinceLastClaim']:.4f} expected={est['amount']} "
+                f"capLeft={est['capLeft']:.0f} balance={bal} "
+                f"reason={decision['reason']} duration<={CLAIM_BACKGROUND_DURATION_SEC}s")
         if reason == "settle" and not claim_state_pending():
             # Claim-cycle target refill 20-30 (user 2026-12-25):
             # accumulate settled >=10, claim at >=20 when the
@@ -906,7 +978,7 @@ def claim_now(reason, escrow=None):
         pending = claim_state_pending()
         if pending:
             log(f"claim ({reason}): receipt pending terdeteksi, resume wajib")
-        if reason != "settle":
+        if reason not in ("settle", "background"):
             # Re-check saldo DI DALAM claim_lock: keputusan need_claim
             # worker dibuat sebelum antre, bisa basi oleh claim sukses
             # worker lain. Bila saldo sudah cukup, batalkan claim dan
@@ -933,7 +1005,16 @@ def claim_now(reason, escrow=None):
         ext = external_process("claim_async.mjs") or external_process("claim-guard.sh")
         if ext:
             log(f"claim ({reason}) skip: claim eksternal/guard pid={ext} masih jalan"); return False
-        ec, text = run_segment("claim", ["node", "claim_async.mjs", "--tries", "40"], timeout=1500)
+        if reason in ("background", "pending"):
+            claim_cmd = ["node", "claim_async.mjs", "--tries",
+                         str(CLAIM_BACKGROUND_TRIES),
+                         "--max-duration-sec",
+                         str(CLAIM_BACKGROUND_DURATION_SEC)]
+            claim_timeout = CLAIM_BACKGROUND_DURATION_SEC + 300
+        else:
+            claim_cmd = ["node", "claim_async.mjs", "--tries", "40"]
+            claim_timeout = 1500
+        ec, text = run_segment("claim", claim_cmd, timeout=claim_timeout)
         ok = "CLAIM SUCCEEDED" in text
         m = re.search(r"CLAIM SUCCEEDED! \+([\d.]+) FLOP", text)
         metric({"kind": "claim", "ok": ok, "reason": reason,
@@ -967,6 +1048,7 @@ def claim_now(reason, escrow=None):
 
 def claim_retry_loop():
     last = 0.0
+    last_background_check = 0.0
     while True:
         st = load_state()
         pending = claim_state_pending()
@@ -977,6 +1059,26 @@ def claim_retry_loop():
             last = time.time()
             claim_now("pending" if pending else "retry")
             last = time.time()
+            last_background_check = time.time()
+        elif (os.environ.get("FLOP_CLAIM_DISABLED") != "1" and
+              time.time() >= st.get("claimPauseUntil", 0) and
+              time.time() - last_background_check >= 300 and
+              not external_process("claim_async.mjs")):
+            # Background pre-claim: check every 5 minutes, start one
+            # long single-flight session as soon as a target refill
+            # exists and balance is below the comfortable runway.
+            # claim_now re-checks inside claim_lock; workers keep
+            # farming in their own threads meanwhile.
+            last_background_check = time.time()
+            est = refill_state(st)
+            bal = balance()
+            if est is not None:
+                decision = background_claim_decision(
+                    est, balance=bal, pending=pending)
+                if decision["eligible"]:
+                    claim_now("background")
+                    last = time.time()
+                    last_background_check = time.time()
         time.sleep(60)
 
 
