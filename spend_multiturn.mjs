@@ -29,7 +29,7 @@ import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
 import { closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
-import { normalizeTurnRecords, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
+import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
 // loaded through the pinned-version adapter in lib/sdk.mjs.
@@ -38,9 +38,9 @@ const { sameSessionAccount } = cc.directSession;
 const { SessionKey, ready: cryptoReady } = cc.crypto;
 const { signOfferAcceptance } = cc.offers;
 const { ChannelSession } = cc.session;
-const { STRUCTURED_CHAT_TURN_VERSION, encodeChatTurnEnvelope, u8aEq } = cc.protocol;
+const { STRUCTURED_CHAT_TURN_VERSION, encodeChatTurnEnvelope, evaluateReceiptTiming, u8aEq } = cc.protocol;
 const { decodeTextTurnOutput } = cc.transportHttp;
-const { forceSettlePayable, receiptMessage, MerkleAccumulator, reconstructLeafVersioned } = cc.transcript;
+const { forceSettlePayable, receiptMessage, turnAckMessage, MerkleAccumulator, reconstructLeafVersioned } = cc.transcript;
 const { createDirectSessionRuntime } = cc.directSessionChain;
 const { renderDirectChat } = cc.directChat;
 const { assertFeeMultiplierWithin } = cc.feeGuard;
@@ -773,6 +773,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   let checkpointClaim = null;
   let session = null;
   let resumeTurns = false;
+  let resumePrefixTurns = [];
+  let resumeTransport = null;
+  let resumeReackAttempted = false;
   let turnRecords = [];
   if (resumeCheckpoint) {
     // Verified prefix checkpointed in the journal. Keep its claim as
@@ -818,6 +821,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   const transport = wrapAckTransport(rt.transport(channelId, key, remainingBlocks), {
     log: (m) => console.log(m),
   });
+  resumeTransport = transport;
   session = ChannelSession.fromOpenChannel({
     chain: rt.chain,
     transport,
@@ -838,6 +842,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     const seeded = seedSessionFromCheckpoint(session, resumeCheckpoint, channelId, {
       MerkleAccumulator, reconstructLeafVersioned, hexToU8a, u8aToHex,
     });
+    resumePrefixTurns = seeded.prefixTurns || [];
     console.log(`[checkpoint] accumulator rebuilt root=${seeded.finalRoot}; continuing at turn ${seeded.turnsOk + 1}/${effectiveMaxTurns} without session-open`);
   }
   try {
@@ -1011,6 +1016,31 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         totalGn = session.aggregateGn();
         console.log(`[stage ${new Date().toISOString()}] turn-${t + 1} attempt ${retry} FAILED after ${Date.now() - turnStart}ms: ${String(turnErr?.message || turnErr).slice(0, 160)}`);
         const m = String(turnErr?.message || turnErr);
+        const fence = resumeTurns && !resumeReackAttempted
+          ? maxUnackedFence(turnErr) : null;
+        if (fence && retry < 8) {
+          // Restart landed between checkpoint persist and ack delivery.
+          // Re-ack the seeded suffix accounting for the miner's unacked
+          // Gn, post the cumulative checkpoint, then retry this same
+          // turn. Blind re-ack on every resume would conflict with an
+          // ack that already landed, so this is fence-triggered only.
+          resumeReackAttempted = true;
+          try {
+            const reacked = await reackSeededPrefix({
+              session, transport: resumeTransport, channelId,
+              prefixTurns: resumePrefixTurns,
+              unackedGn: fence.unackedGn, totalGn,
+              payable: forceSettlePayable(
+                rt.basePerTurn, turnsOk, totalGn, opened.pricePerGn),
+              deps: { turnAckMessage, evaluateReceiptTiming },
+              log: (msg) => console.log(msg),
+            });
+            console.log(`  [checkpoint] MaxUnackedGn fence re-acked turns=${reacked.acked.join(',') || 'none'} alreadyAcked=${reacked.alreadyAcked.join(',') || 'none'} checkpoint=${reacked.checkpointPosted}; retrying turn ${t + 1}`);
+            continue;
+          } catch (reackErr) {
+            console.log(`  [checkpoint] MaxUnackedGn re-ack failed (${String(reackErr?.message || reackErr).slice(0, 140)}); keeping ${turnsOk} verified turns — proceeding to settle`);
+          }
+        }
         const isUnknownChan = /unknown channel|session\/open/i.test(m);
         const isAuthExpired = /401|unauthorized/i.test(m);
         // "turn 0 timed out after 60000ms" must count as transient: the
