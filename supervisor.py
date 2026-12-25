@@ -277,6 +277,28 @@ HIGH_ESCROW_THRESHOLD = 1.10
 HIGH_ESCROW_CLOSE_MARGIN_BLOCKS = 1800
 HIGH_ESCROW_SHORT_DURATION_MIN_TURNS = 16
 HIGH_ESCROW_SHORT_DURATION_MIN_VOUCHER = 0.30
+# Adaptive ecosystem survival (2026-12-25), mirror of the
+# ADAPTIVE_* constants in lib/common.mjs: decayed posterior
+# P(serve) x P(coop close) replaces stale finish-tier/history
+# multipliers in ranking; a minEscrow-forced disproportionate
+# capital bet needs proven recent success probability.
+ADAPTIVE_SERVE_HALF_LIFE_MS = 6 * 3600_000
+ADAPTIVE_CLOSE_HALF_LIFE_MS = 12 * 3600_000
+ADAPTIVE_PRIOR = {"serveAlpha": 1.2, "serveBeta": 1.8,
+                  "closeAlpha": 1.5, "closeBeta": 1.5}
+ADAPTIVE_DISPROPORTIONATE_MIN_ESCROW = 0.6
+ADAPTIVE_DISPROPORTIONATE_VOUCHER_RATIO = 0.35
+ADAPTIVE_DISPROPORTIONATE_CAPITAL_MULTIPLE = 10
+ADAPTIVE_DISPROPORTIONATE_MIN_P_SUCCESS = 0.50
+ADAPTIVE_DISPROPORTIONATE_MIN_EV_PER_CAPITAL = 0.06
+# Expired resume park: past openedAt+maxDuration with repeated
+# session/info 401 or session/open 409 retirement/capacity, probe
+# exponentially 5m -> 10m -> 20m -> 30m cap instead of every 60s.
+# Journal/evidence preserved; never terminal/refunded without
+# on-chain proof, never force-settle/recover. A settled resume or
+# a resume that reaches turns/checkpoint clears the park state.
+EXPIRED_RESUME_PARK_BASE_SECONDS = 300
+EXPIRED_RESUME_PARK_MAX_SECONDS = 1800
 def close_margin_for_tier(tier):
     try:
         return (HIGH_ESCROW_CLOSE_MARGIN_BLOCKS
@@ -535,6 +557,15 @@ def parse_spend(text):
     settle = re.search(r"Settle TX\s+: (0x[0-9a-f]+)", text)
     verify = re.search(r"\[onchain-verify\] verdict=(\S+) mintDelta=([\d.]+|unknown) aggregateGnFromMint=(\d+|unknown)", text)
     chan = re.search(r"Channel ID\s+: (0x[0-9a-f]+)", text)
+    windows = list(re.finditer(
+        r"\[channel-window\][^\n]*block=(\d+)[^\n]*"
+        r"openedAt=(\d+|null)[^\n]*maxDuration=(\d+|null)"
+        r"[^\n]*state=(\S+)", text))
+    win = windows[-1] if windows else None
+    def _win_int(i):
+        if not win or win.group(i) == "null":
+            return None
+        return int(win.group(i))
     return {
         "turnsOk": int(turns[-1][0]) if turns else 0,
         "turnGn": [int(t[1]) for t in turns],
@@ -560,7 +591,128 @@ def parse_spend(text):
             and "no escrow opened, no fallthrough" in text,
         "endpointUnreachable": "endpoint unreachable" in text.lower(),
         "noMiners": "No ready miners" in text,
+        # Expired-resume park evidence (2026-12-25 w0/w1: Open past
+        # openedAt+maxDuration, /session/info 401 every 60s for
+        # hours). Window line is spend's own snapshot evidence.
+        "channelWindowBlock": _win_int(1),
+        "channelOpenedAt": _win_int(2),
+        "channelMaxDuration": _win_int(3),
+        "channelWindowState": win.group(4) if win else None,
+        "sessionInfo401": bool(re.search(
+            r"session/info[^\n]*\b401\b", text, re.I)),
+        "sessionOpen409": bool(re.search(
+            r"(409[^\n]*(retirement|capacity reservation)"
+            r"|(retirement|capacity reservation)[^\n]*409)",
+            text, re.I)),
     }
+
+def expired_resume_park_decision(journal, parsed, prior_failures=0):
+    """Pure decision: park an expired journal whose miner session
+    keeps rejecting resume, instead of retrying every 60s forever.
+
+    Park only with primary evidence: current block (spend's
+    channel-window snapshot) past openedAt+maxDuration, or past
+    ackDeadline with zero verified turns, AND session/info 401 or
+    session/open 409 retirement/capacity in the same resume log.
+    Never marks the journal terminal/refunded and never triggers
+    recover/force-settle; it only spaces probes exponentially
+    300s -> 600s -> 1200s -> 1800s cap. Turns/checkpoint progress
+    or settle clears it (caller)."""
+    journal = journal or {}
+    parsed = parsed or {}
+    if parsed.get("turnsOk"):
+        return {"park": False, "failures": 0, "sleepSeconds": 60,
+                "reason": "turns-progress"}
+    if not (parsed.get("sessionInfo401")
+            or parsed.get("sessionOpen409")):
+        return {"park": False, "failures": int(prior_failures or 0),
+                "sleepSeconds": 60, "reason": "no-session-rejection"}
+    block = parsed.get("channelWindowBlock")
+    opened = journal.get("openedAt") or parsed.get("channelOpenedAt")
+    duration = journal.get("maxDuration") or \
+        parsed.get("channelMaxDuration")
+    expiry = None
+    try:
+        if opened and duration:
+            expiry = int(opened) + int(duration)
+    except Exception:
+        expiry = None
+    ack_deadline = None
+    try:
+        if journal.get("ackDeadline"):
+            ack_deadline = int(journal["ackDeadline"])
+    except Exception:
+        ack_deadline = None
+    expired = bool(block and expiry and int(block) > expiry)
+    ack_expired = bool(block and ack_deadline
+                       and int(block) > ack_deadline
+                       and not parsed.get("turnsOk"))
+    if not (expired or ack_expired):
+        return {"park": False, "failures": int(prior_failures or 0),
+                "sleepSeconds": 60, "reason": "window-not-expired",
+                "expiryBlock": expiry, "block": block}
+    failures = int(prior_failures or 0) + 1
+    sleep_s = min(EXPIRED_RESUME_PARK_MAX_SECONDS,
+                  EXPIRED_RESUME_PARK_BASE_SECONDS
+                  * (2 ** min(failures - 1, 3)))
+    return {"park": True, "failures": failures,
+            "sleepSeconds": sleep_s,
+            "reason": "expired-session-rejection" if expired
+                      else "ack-deadline-session-rejection",
+            "expiryBlock": expiry, "ackDeadline": ack_deadline,
+            "block": block}
+
+def _expired_park_state(st, slot):
+    parks = st.get("expiredResumePark") or {}
+    entry = parks.get(str(slot)) or {}
+    return entry if isinstance(entry, dict) else {}
+
+def expired_resume_park_remaining(slot, journal, now_ts=None):
+    """Seconds until the next parked probe for this exact journal
+    channel, 0 when due/unknown. Persisted in supervisor state so
+    the ~10m supervisor restarts do not reset the park to 60s."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    journal = journal or {}
+    with state_lock:
+        entry = _expired_park_state(load_state(), slot)
+    if not entry or entry.get("channelId") != journal.get("channelId"):
+        return 0
+    return max(0, int(float(entry.get("nextProbeAt") or 0) - now_ts))
+
+def record_expired_resume_park(slot, journal, parsed, now_ts=None):
+    """Apply expired_resume_park_decision and persist failures /
+    nextProbeAt for this slot+channel. Returns the decision."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    journal = journal or {}
+    with state_lock:
+        st = load_state()
+        entry = _expired_park_state(st, slot)
+        prior = entry.get("failures") or 0 \
+            if entry.get("channelId") == journal.get("channelId") else 0
+        decision = expired_resume_park_decision(journal, parsed, prior)
+        parks = dict(st.get("expiredResumePark") or {})
+        if decision["park"]:
+            parks[str(slot)] = {
+                "channelId": journal.get("channelId"),
+                "failures": decision["failures"],
+                "lastAt": now_ts,
+                "nextProbeAt": now_ts + decision["sleepSeconds"],
+                "expiryBlock": decision.get("expiryBlock"),
+                "reason": decision["reason"],
+            }
+        elif decision.get("reason") == "turns-progress":
+            parks.pop(str(slot), None)
+        st["expiredResumePark"] = parks
+        save_state(st)
+    return decision
+
+def clear_expired_resume_park(slot):
+    with state_lock:
+        st = load_state()
+        parks = dict(st.get("expiredResumePark") or {})
+        if parks.pop(str(slot), None) is not None:
+            st["expiredResumePark"] = parks
+            save_state(st)
 
 def claim_state_pending(path=None):
     """Receipt pending tersimpan = kewajiban resume, bukan claim baru.
@@ -996,7 +1148,114 @@ def _directory_voucher_hint(m):
         return 0.0
     return math.log1p(credited) + math.log1p(buyers)
 
-def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected"):
+def _adaptive_decay(at, half_life_ms, now_ms):
+    try:
+        t = float(at or 0)
+    except Exception:
+        t = 0
+    if t <= 0:
+        return 0.35  # seeded/legacy evidence, unknown age
+    return 0.5 ** (max(0.0, now_ms - t) / half_life_ms)
+
+def adaptive_outcome_probability(m, outcomes=None, now_ms=None):
+    """Mirror adaptiveOutcomeProbability in lib/common.mjs.
+
+    Posterior-ish P(serve) x P(cooperative close | serving) from
+    timestamped outcome events with hours-scale decay (serve
+    half-life 6h, close 12h). Unknown = conservative prior
+    pSuccess 0.20. Operator evidence weighs half of own-miner.
+    Legacy counter-only ledgers read as capped aggregate evidence
+    decayed from last timestamps, ordering-discounted so the
+    fresher side (settle after fail, or fail after settles)
+    dominates. Directory credited/buyers is weak evidence only."""
+    outcomes = outcomes if outcomes is not None else {}
+    now_ms = now_ms if now_ms is not None else time.time() * 1000
+    miners = outcomes.get("miners") or {}
+    operators = outcomes.get("operators") or {}
+    own = miners.get(str(m.get("miner") or "")) or \
+        miners.get(str(m.get("miner") or "").lower()) or {}
+    op = operators.get(str(m.get("operator") or "")) or {}
+    acc = {"serveOk": ADAPTIVE_PRIOR["serveAlpha"],
+           "serveFail": ADAPTIVE_PRIOR["serveBeta"],
+           "closeOk": ADAPTIVE_PRIOR["closeAlpha"],
+           "closeFail": ADAPTIVE_PRIOR["closeBeta"],
+           "evidence": 0.0}
+    def add_event(kind, at, scope_weight, count=1):
+        try:
+            n = min(3.0, max(0.0, float(count)))
+        except Exception:
+            return
+        if n <= 0:
+            return
+        serve_w = scope_weight * n * _adaptive_decay(
+            at, ADAPTIVE_SERVE_HALF_LIFE_MS, now_ms)
+        close_w = scope_weight * n * _adaptive_decay(
+            at, ADAPTIVE_CLOSE_HALF_LIFE_MS, now_ms)
+        if kind == "coop-settle":
+            acc["serveOk"] += serve_w; acc["closeOk"] += close_w
+            acc["evidence"] += serve_w
+        elif kind in ("session-success", "ack-success"):
+            acc["serveOk"] += serve_w; acc["evidence"] += serve_w
+        elif kind in ("session-fail", "ack-timeout"):
+            acc["serveFail"] += serve_w; acc["evidence"] += serve_w
+        elif kind == "close-fail":
+            acc["closeFail"] += close_w; acc["evidence"] += close_w
+        elif kind == "close-expiry":
+            acc["closeFail"] += 0.5 * close_w
+            acc["evidence"] += 0.5 * close_w
+        elif kind == "ack-truncate":
+            # Yield penalty only; coop-settle carries success.
+            acc["closeFail"] += 0.25 * close_w
+            acc["evidence"] += 0.25 * close_w
+    def add_entry(entry, scope_weight):
+        entry = entry or {}
+        events = entry.get("events")
+        if isinstance(events, list) and events:
+            for e in events[-40:]:
+                if isinstance(e, dict):
+                    add_event(e.get("kind"), e.get("at"), scope_weight,
+                              e.get("count", 1))
+            return
+        coop_at = float(entry.get("lastCoopAt") or 0)
+        fail_at = float(entry.get("lastFailAt") or 0)
+        coop_discount = 0.5 if fail_at > coop_at > 0 else 1.0
+        fail_discount = 0.35 if coop_at > fail_at > 0 else 1.0
+        if entry.get("coopSettles"):
+            add_event("coop-settle", coop_at or None,
+                      scope_weight * coop_discount,
+                      entry.get("coopSettles"))
+        if entry.get("sessionFails"):
+            add_event("session-fail", fail_at or None,
+                      scope_weight * fail_discount,
+                      entry.get("sessionFails"))
+        if entry.get("closeFails"):
+            add_event("close-fail", fail_at or None,
+                      scope_weight * fail_discount,
+                      entry.get("closeFails"))
+        if entry.get("closeExpiries"):
+            add_event("close-expiry",
+                      entry.get("lastCloseExpiryAt") or None,
+                      scope_weight, entry.get("closeExpiries"))
+        if entry.get("ackTruncates"):
+            add_event("ack-truncate",
+                      entry.get("lastAckTruncateAt") or None,
+                      scope_weight, entry.get("ackTruncates"))
+    add_entry(own, 1.0)
+    add_entry(op, 0.5)
+    v = m.get("vouchers") or {}
+    try:
+        if float(v.get("credited") or 0) > 0 and \
+                float(v.get("buyers") or 0) >= 100:
+            acc["serveOk"] += 0.5; acc["closeOk"] += 0.25
+            acc["evidence"] += 0.5
+    except Exception:
+        pass
+    p_serve = acc["serveOk"] / (acc["serveOk"] + acc["serveFail"])
+    p_close = acc["closeOk"] / (acc["closeOk"] + acc["closeFail"])
+    return {"pServe": p_serve, "pClose": p_close,
+            "pSuccess": p_serve * p_close, **acc}
+
+def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
     """Expected voucher per (planned escrow+open fee) per
     allowance-hour. `tier` is a CEILING, not the amount locked:
     escrow is job-sized (job_sized_escrow) from the turns that fit
@@ -1006,7 +1265,10 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected"):
     Threshold 1.10 planned escrow (no 1.17/1.18 cliff)."""
     zero = {"score": 0.0, "voucher": 0.0, "turns": 0,
             "allowanceBlocks": 0, "plannedEscrow": None,
-            "voucherPotential": 0.0}
+            "voucherPotential": 0.0, "pServe": 0.0, "pClose": 0.0,
+            "pSuccess": 0.0, "expectedVoucher": 0.0,
+            "expectedVoucherPerCapital": 0.0, "capitalEstimate": 0.0,
+            "disproportionateMinEscrow": False, "evGateOk": False}
     try:
         gn_turn = _gn_per_turn(m.get("model"))
         cap_est = allowance_cap_estimate(m, outcomes, ratio_mode)
@@ -1060,14 +1322,47 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected"):
         tip_est = float(OPEN_TIP_FLOP)
         capital = planned + fee_est + tip_est
         # Raw: voucher per capital at risk per allowance-hour.
-        # Score prices ack/close evidence on top: serving headroom/
-        # offer factor, miner history, bounded finish-tier factor.
+        # Adaptive EV score: expected voucher (voucher x decayed
+        # P(serve) x P(coop close)) per capital per allowance-hour,
+        # times current serving headroom/offer risk. Finish tier /
+        # history remain hard-exclusion + tiebreak, not stale
+        # multipliers double-counting the posterior evidence.
+        # Mirror servingJobPlan in lib/common.mjs.
         raw_score = voucher / (capital * hours)
-        finish_tier = miner_finish_tier(m, outcomes)
-        score = (_serving_risk_factor(m)
-                 * _miner_history_factor(m, outcomes)
-                 * _finish_tier_factor(finish_tier) * raw_score)
+        finish_tier = miner_finish_tier(m, outcomes, now_ms)
+        adaptive = adaptive_outcome_probability(m, outcomes, now_ms)
+        expected_voucher = voucher * adaptive["pSuccess"]
+        ev_per_capital = expected_voucher / capital if capital > 0 else 0.0
+        score = (_serving_risk_factor(m) * expected_voucher
+                 / (capital * hours))
+        import math as _math
+        sized_escrow = _math.ceil(
+            (plan["voucherPotential"] / 0.75) * 100 - 1e-9) / 100
+        min_escrow_binds = min_escrow > sized_escrow + 1e-9
+        capital_multiple = capital / voucher if voucher > 0 else float("inf")
+        disproportionate = bool(min_escrow_binds and (
+            (planned >= ADAPTIVE_DISPROPORTIONATE_MIN_ESCROW
+             and voucher / planned
+             < ADAPTIVE_DISPROPORTIONATE_VOUCHER_RATIO)
+            or capital_multiple
+            > ADAPTIVE_DISPROPORTIONATE_CAPITAL_MULTIPLE))
+        ev_gate_ok = (not disproportionate) or (
+            adaptive["pSuccess"]
+            >= ADAPTIVE_DISPROPORTIONATE_MIN_P_SUCCESS
+            and ev_per_capital
+            >= ADAPTIVE_DISPROPORTIONATE_MIN_EV_PER_CAPITAL)
         return {"score": score, "rawScore": raw_score,
+                "pServe": adaptive["pServe"],
+                "pClose": adaptive["pClose"],
+                "pSuccess": adaptive["pSuccess"],
+                "adaptiveEvidence": adaptive["evidence"],
+                "expectedVoucher": expected_voucher,
+                "expectedVoucherPerCapital": ev_per_capital,
+                "capitalMultiple": capital_multiple,
+                "sizedEscrow": sized_escrow,
+                "minEscrowBinds": min_escrow_binds,
+                "disproportionateMinEscrow": disproportionate,
+                "evGateOk": ev_gate_ok,
                 "feeEstimate": fee_est, "tipEstimate": tip_est,
                 "capitalEstimate": capital,
                 "finishTier": finish_tier,
@@ -1153,6 +1448,13 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None):
         # ~9x14b / ~15x8b / ~22x4b turns, planned escrow 0.27 at
         # the floor. No model/duration-3600 requirement added.
         job = _job_efficiency(m, tier, outcomes, ratio_mode="conservative")
+        if MIN_VOUCHER_EST >= 0.20 and not job.get("evGateOk"):
+            # minEscrow-forced disproportionate capital without
+            # proven recent adaptive success probability: idle
+            # beats burning fee+tip on an accept-only miner.
+            # Explicitly lowered FLOP_MIN_VOUCHER_EST is small-job
+            # mode: EV still ranks, no hard reject.
+            return False
         if (job.get("plannedEscrow") or 0) >= HIGH_ESCROW_THRESHOLD and eff_dur < 3600:
             # Short high-escrow window: the 1800-block close buffer
             # already shrank the job in _job_efficiency. Only take
@@ -1255,13 +1557,13 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     menjebak farm di pool amb 4b maxTurns=12 cap rendah
     (proof 2026-12-23: voucher 0.0455, slot ~50 menit) padahal
     tier 1.18 14b bisa ~0.35 voucher dalam allowance wait mirip.
-    Sekarang semua tier dievaluasi: skor = voucher harapan per
-    (planned escrow + fee jalur open + tip) per allowance-hour
-    (_job_efficiency, menghormati maxTurns + tariff brake), dikali
-    faktor risiko serving/history dan faktor finish-tier terbatas
-    (ft4 1.0 / ft3 0.92 / ft2 0.85 / ft1 0.75). Efisiensi primer:
-    proven signer mengalahkan selisih kecil, bukan job kecil/cepat
-    yang jauh lebih efisien. Hint voucher direktori hanya
+    Sekarang semua tier dievaluasi: skor = expected voucher
+    (voucherEstimate x P(serve) x P(coop close) adaptif, decay
+    jam) per (planned escrow + fee jalur open + tip) per
+    allowance-hour (_job_efficiency, menghormati maxTurns +
+    tariff brake), dikali faktor risiko serving. Finish tier
+    hanya hard-exclusion ft<1 + tiebreak, bukan multiplier basi.
+    Hint voucher direktori hanya
     tiebreak dalam band skor 1%. Guard pool: pool >=3 lebih
     dipilih bila skornya >= separuh skor terbaik, supaya slot
     paralel tidak menumpuk di satu miner/operator.
@@ -1271,8 +1573,8 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     outcomes = load_miner_outcomes()
     def _rank_cmp(a, b):
         # Expected voucher per capital per allowance-hour first
-        # (score already prices serving/history risk + bounded
-        # finish-tier factor). Directory hint is tiebreak only
+        # (score prices adaptive success probability + serving
+        # risk). Directory hint is tiebreak only
         # inside a 1% score band, after finish tier. Mirror
         # filterAndRankMiners sort in lib/common.mjs.
         score_a = _job_efficiency(a, tier, outcomes)["score"]
@@ -1947,13 +2249,24 @@ def worker(slot):
                     f"resume/close tetap jalan; cek lagi 300s")
                 time.sleep(300); continue
             if pending:
+                jr = journal_record(slot) or {}
+                # Expired-session park: probe spacing survives
+                # supervisor restarts via persisted nextProbeAt.
+                # The slot stays bound to this journal (no
+                # replacement open, OPEN_PAUSED or not) and the
+                # journal/evidence is untouched.
+                park_remaining = expired_resume_park_remaining(slot, jr)
+                if park_remaining > 0:
+                    log(f"w{slot} expired resume parked: probe lagi "
+                        f"{park_remaining}s (journal tetap, tidak "
+                        f"buka pengganti)")
+                    time.sleep(min(park_remaining, 300)); continue
                 # Resume close segera; journal lama slot0 tanpa --journal custom
                 cmd = spend_cmd(slot) if pending == journal_path(slot) else \
                     ["node", "spend_multiturn.mjs", *spend_args()]
                 # Persist operator reservation for the whole resume
                 # spend: if this supervisor dies, the orphan resume
                 # still blocks other slots from its operator.
-                jr = journal_record(slot) or {}
                 write_open_intent(slot, [{
                     "miner": jr.get("miner"),
                     "operator": jr.get("operator"),
@@ -1984,6 +2297,7 @@ def worker(slot):
                     save_state(st)
                 metric(r)
                 if settled:
+                    clear_expired_resume_park(slot)
                     log(f"w{slot} resume settle Gn={r['totalGn']} voucherTotal={r['voucherTotal']}")
                     claim_now("settle")
                     continue
@@ -2000,10 +2314,20 @@ def worker(slot):
                     # back off. The old path logged "retry 60s", the
                     # journal was terminal so the next loop opened a
                     # replacement, and consecFail never moved.
+                    clear_expired_resume_park(slot)
                     record_channel_failure(
                         slot, f"resume terminal {jstate or 'ack-timeout'}",
                         jchannel)
                     time.sleep(300); continue
+                park = record_expired_resume_park(slot, jr, r)
+                if park["park"]:
+                    log(f"w{slot} expired resume park "
+                        f"failures={park['failures']} "
+                        f"block={park.get('block')} "
+                        f"expiry={park.get('expiryBlock')} "
+                        f"probe lagi {park['sleepSeconds']}s; "
+                        f"journal/escrow tidak ditandai terminal")
+                    time.sleep(park["sleepSeconds"]); continue
                 log(f"w{slot} resume belum settle, retry 60s")
                 time.sleep(60); continue
             # Finality precheck (new opens only; pending resume above

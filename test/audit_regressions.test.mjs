@@ -44,7 +44,7 @@ test('audit: coop-settle attribution only after mintDelta proof in main', () => 
   const sites = [...spend.matchAll(/recordMinerOutcome\([^)]*'coop-settle'/g)];
   assert.equal(sites.length, 1);
   assert.doesNotMatch(spend, /recordMinerOutcome\(target, 'coop-settle'/);
-  assert.match(spend, /verification\.verdict === 'settled-verified' &&[\s\S]{0,200}recordMinerOutcome\(result\.target, 'coop-settle', result\.totalGn\)/);
+  assert.match(spend, /verification\.verdict === 'settled-verified' &&[\s\S]{0,200}recordMinerOutcome\(result\.target, 'coop-settle', result\.totalGn, \{/);
   assert.match(spend, /outcomeRecorded/);
 });
 
@@ -75,7 +75,7 @@ test('audit: ack timeout records session-fail, bans miner, flags channelOpened',
   const ackBlock = spend.slice(
     spend.indexOf('miner ack timed out') - 400,
     spend.indexOf('miner ack timed out') + 600);
-  assert.match(ackBlock, /recordMinerOutcome\(target, 'session-fail'\)/);
+  assert.match(ackBlock, /recordMinerOutcome\(target, 'session-fail', 0, \{\s*channelId: u8aToHex\(channelId\)/);
   assert.match(ackBlock, /banMiner\(target\.miner, 6 \* 60\)/);
   assert.match(ackBlock, /ackErr\.channelOpened = true/);
   assert.match(ackBlock, /ackErr\.ackTimeout = true/);

@@ -1025,6 +1025,196 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(
             self.sup.miner_finish_tier(row, slow, now), 3)
 
+    def test_adaptive_probability_mirror(self):
+        sup = self.sup
+        now = 1_800_000_000_000
+        row = {"miner": "5Adapt", "operator": "adapt-op"}
+        unknown = sup.adaptive_outcome_probability(row, {}, now)
+        self.assertAlmostEqual(unknown["pServe"], 0.4, places=9)
+        self.assertAlmostEqual(unknown["pClose"], 0.5, places=9)
+        self.assertAlmostEqual(unknown["pSuccess"], 0.20, places=9)
+        def ev(kind, age_h, i=0):
+            return {"kind": kind, "at": now - age_h * 3600_000,
+                    "channelId": f"0x{kind}{i}"}
+        settled = sup.adaptive_outcome_probability(row, {"miners": {
+            "5Adapt": {"events": [ev("coop-settle", 1)]}},
+            "operators": {}}, now)
+        self.assertGreater(settled["pSuccess"], unknown["pSuccess"])
+        failed = sup.adaptive_outcome_probability(row, {"miners": {
+            "5Adapt": {"events": [ev("session-fail", 0.5)]}},
+            "operators": {}}, now)
+        self.assertLess(failed["pSuccess"], unknown["pSuccess"])
+        self.assertLess(failed["pServe"], 0.32)
+        old_fail = sup.adaptive_outcome_probability(row, {"miners": {
+            "5Adapt": {"events": [ev("session-fail", 48)]}},
+            "operators": {}}, now)
+        self.assertGreater(old_fail["pSuccess"], failed["pSuccess"])
+        self.assertAlmostEqual(old_fail["pSuccess"],
+                               unknown["pSuccess"], delta=0.02)
+        rehab = sup.adaptive_outcome_probability(row, {"miners": {
+            "5Adapt": {"events": [ev("session-fail", 3),
+                                  ev("coop-settle", 2, 1),
+                                  ev("coop-settle", 1, 2)]}},
+            "operators": {}}, now)
+        self.assertGreater(rehab["pSuccess"], unknown["pSuccess"])
+        own = sup.adaptive_outcome_probability(row, {"miners": {
+            "5Adapt": {"events": [ev("coop-settle", 1),
+                                  ev("coop-settle", 1, 1)]}},
+            "operators": {}}, now)
+        via_op = sup.adaptive_outcome_probability(row, {"miners": {},
+            "operators": {"adapt-op": {"events": [
+                ev("coop-settle", 1), ev("coop-settle", 1, 1)]}}}, now)
+        self.assertGreater(own["pSuccess"], via_op["pSuccess"])
+        self.assertGreater(via_op["pSuccess"], unknown["pSuccess"])
+        # JS parity spot values (same fixture in common.test.mjs):
+        # one settle 1h ago, one session-fail 0.5h ago.
+        self.assertAlmostEqual(settled["pServe"], 0.5373819442773076, delta=1e-9)
+        self.assertAlmostEqual(failed["pServe"], 0.30426933133780387, delta=1e-9)
+
+    def test_adaptive_ev_gate_disproportionate_min_escrow(self):
+        import time as _time
+        sup = self.sup
+        # minEscrow 1.0, cap 300000, 2400 window: ~12 turns /
+        # 0.275 voucher for ~2.23 capital. Unknown/legacy-operator
+        # evidence must not pass at the default 0.20 floor.
+        dear = self._miner("dearweak", 1.0, cap=300000, max_dur=2400)
+        job = sup._job_efficiency(dear, 1.18, {"miners": {},
+                                                "operators": {}},
+                                  ratio_mode="conservative")
+        self.assertTrue(job["disproportionateMinEscrow"])
+        self.assertFalse(job["evGateOk"])
+        self.assertFalse(sup.miner_passes_gate(
+            dear, 1.18, outcomes={"miners": {}, "operators": {}}))
+        # Five recent proven coop-settles clear the EV thresholds.
+        now_ms = int(_time.time() * 1000)
+        proven = {"miners": {dear["miner"]: {"events": [
+            {"kind": "coop-settle", "at": now_ms - 3600_000,
+             "channelId": f"0xd{i}"} for i in range(5)]}},
+            "operators": {}}
+        pjob = sup._job_efficiency(dear, 1.18, proven,
+                                   ratio_mode="conservative")
+        self.assertGreaterEqual(pjob["pSuccess"], 0.50)
+        self.assertGreaterEqual(pjob["expectedVoucherPerCapital"], 0.06)
+        self.assertTrue(pjob["evGateOk"])
+        self.assertTrue(sup.miner_passes_gate(dear, 1.18,
+                                              outcomes=proven))
+        # Ordinary floor job is not disproportionate.
+        floor = self._miner("floorok", 0.45, cap=240000, max_dur=2400)
+        fjob = sup._job_efficiency(floor, 0.69, {"miners": {},
+                                                 "operators": {}},
+                                   ratio_mode="conservative")
+        self.assertFalse(fjob["disproportionateMinEscrow"])
+        self.assertTrue(fjob["evGateOk"])
+
+    def test_parse_spend_expired_resume_evidence(self):
+        text = ("[channel-window] phase=open at=2026-12-25T00:00:00Z "
+                "block=1961132 openedAt=1957412 authoredOpenedAt=null "
+                "maxDuration=3600 snapshotCap=100 currentCap=100 "
+                "state=Open\n"
+                "session/info -> 401 unauthorized\n")
+        r = self.sup.parse_spend(text)
+        self.assertEqual(r["channelWindowBlock"], 1961132)
+        self.assertEqual(r["channelOpenedAt"], 1957412)
+        self.assertEqual(r["channelMaxDuration"], 3600)
+        self.assertEqual(r["channelWindowState"], "Open")
+        self.assertTrue(r["sessionInfo401"])
+        r2 = self.sup.parse_spend(
+            "session/open -> 409 channel retirement requires "
+            "reconciliation")
+        self.assertTrue(r2["sessionOpen409"])
+        r3 = self.sup.parse_spend(
+            "409 channel capacity reservation released; "
+            "open another channel")
+        self.assertTrue(r3["sessionOpen409"])
+        # Generic 409 close-in-progress is not session rejection.
+        r4 = self.sup.parse_spend("409 close is in progress")
+        self.assertFalse(r4["sessionOpen409"])
+        self.assertFalse(r4["sessionInfo401"])
+
+    def test_expired_resume_park_decision_and_persistence(self):
+        sup = self.sup
+        journal = {"channelId": "0xabc", "openedAt": 1957412,
+                   "maxDuration": 3600, "ackDeadline": 1957955}
+        expired = {"turnsOk": 0, "channelWindowBlock": 1961132,
+                   "channelOpenedAt": 1957412,
+                   "channelMaxDuration": 3600,
+                   "sessionInfo401": True, "sessionOpen409": False}
+        d1 = sup.expired_resume_park_decision(journal, expired, 0)
+        self.assertTrue(d1["park"])
+        self.assertEqual(d1["sleepSeconds"], 300)
+        self.assertEqual(d1["expiryBlock"], 1961012)
+        # Exponential spacing, capped at 1800s probe interval.
+        self.assertEqual(sup.expired_resume_park_decision(
+            journal, expired, 1)["sleepSeconds"], 600)
+        self.assertEqual(sup.expired_resume_park_decision(
+            journal, expired, 2)["sleepSeconds"], 1200)
+        self.assertEqual(sup.expired_resume_park_decision(
+            journal, expired, 3)["sleepSeconds"], 1800)
+        self.assertEqual(sup.expired_resume_park_decision(
+            journal, expired, 9)["sleepSeconds"], 1800)
+        # Ack-deadline passed + 409 capacity also parks.
+        ack = dict(expired, channelWindowBlock=1958000,
+                   sessionInfo401=False, sessionOpen409=True)
+        self.assertTrue(sup.expired_resume_park_decision(
+            journal, ack, 0)["park"])
+        # Not expired yet: normal 60s retry, no park.
+        early = dict(expired, channelWindowBlock=1957500)
+        d = sup.expired_resume_park_decision(journal, early, 0)
+        self.assertFalse(d["park"])
+        self.assertEqual(d["reason"], "window-not-expired")
+        # Expired but no session rejection: no park (close may work).
+        quiet = dict(expired, sessionInfo401=False)
+        self.assertFalse(sup.expired_resume_park_decision(
+            journal, quiet, 0)["park"])
+        # Turns progress clears: never park a serving channel.
+        serving = dict(expired, turnsOk=3)
+        d = sup.expired_resume_park_decision(journal, serving, 4)
+        self.assertFalse(d["park"])
+        self.assertEqual(d["failures"], 0)
+        # Persistence survives supervisor restart (state file):
+        # remaining probe wait is honored for the same channel
+        # only, and record/clear round-trips.
+        rec = sup.record_expired_resume_park(0, journal, expired,
+                                             now_ts=1000.0)
+        self.assertTrue(rec["park"])
+        self.assertEqual(sup.expired_resume_park_remaining(
+            0, journal, now_ts=1100.0), 200)
+        self.assertEqual(sup.expired_resume_park_remaining(
+            0, {"channelId": "0xother"}, now_ts=1100.0), 0)
+        self.assertEqual(sup.expired_resume_park_remaining(
+            0, journal, now_ts=2000.0), 0)
+        rec2 = sup.record_expired_resume_park(0, journal, expired,
+                                              now_ts=2000.0)
+        self.assertEqual(rec2["failures"], 2)
+        self.assertEqual(rec2["sleepSeconds"], 600)
+        # Recovery: turns progress clears persisted park.
+        sup.record_expired_resume_park(0, journal, serving,
+                                       now_ts=2100.0)
+        self.assertEqual(sup.expired_resume_park_remaining(
+            0, journal, now_ts=2100.0), 0)
+        sup.record_expired_resume_park(0, journal, expired,
+                                       now_ts=2200.0)
+        sup.clear_expired_resume_park(0)
+        self.assertEqual(sup.expired_resume_park_remaining(
+            0, journal, now_ts=2200.0), 0)
+
+    def test_expired_park_worker_wiring_and_open_paused(self):
+        import inspect
+        src = inspect.getsource(self.sup.worker)
+        # Park check happens inside the pending-journal branch,
+        # before launching resume spend; parked slot continues
+        # (sleeps) instead of falling through to a new open.
+        park_at = src.index("expired_resume_park_remaining(slot, jr)")
+        pending_at = src.index("if pending:")
+        # OPEN_PAUSED check precedes the pending branch but is
+        # conditioned on `not pending`, so resume/park proceed.
+        self.assertIn("not pending and open_paused()", src)
+        self.assertLess(pending_at, park_at)
+        self.assertIn("record_expired_resume_park(slot, jr, r)", src)
+        self.assertIn("clear_expired_resume_park(slot)", src)
+        # OPEN_PAUSED still only gates new opens, not resume/park.
+        self.assertIn("OPEN_PAUSED: new opens paused", src)
+
 
 if __name__ == "__main__":
     unittest.main()

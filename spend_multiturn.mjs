@@ -108,6 +108,31 @@ function recordMinerOutcome(target, kind, totalGn = 0, details = {}) {
     const bump = (bucket, key) => {
       if (!key) return;
       const e = bucket[key] || (bucket[key] = {});
+      // Adaptive ledger (2026-12-25): timestamped events are the
+      // evidence adaptiveOutcomeProbability decays. Legacy counters
+      // are seeded once as aggregate events at their last known
+      // timestamp (or 24h ago when unknown) so old history is not
+      // lost when the first new event lands. Counters below stay
+      // maintained for finish-tier/back-compat readers.
+      if (!Array.isArray(e.events) || e.events.length === 0) {
+        const seeded = [];
+        const seed = (seedKind, count, at) => {
+          if (Number(count) > 0) seeded.push({
+            kind: seedKind, count: Number(count),
+            at: Number(at) || now - 24 * 3600_000, legacy: true,
+          });
+        };
+        seed('coop-settle', e.coopSettles, e.lastCoopAt);
+        seed('session-fail', e.sessionFails, e.lastFailAt);
+        seed('close-fail', e.closeFails, e.lastFailAt);
+        seed('close-expiry', e.closeExpiries, e.lastCloseExpiryAt);
+        seed('ack-truncate', e.ackTruncates, e.lastAckTruncateAt);
+        e.events = seeded;
+      }
+      // One outcome per channel+kind: resume/restart replays must
+      // not double-count a settle or a failure.
+      if (channelId && e.events.some(
+          (x) => x?.kind === kind && x?.channelId === channelId)) return;
       if (kind === 'coop-settle') {
         e.coopSettles = (e.coopSettles || 0) + 1;
         e.coopGn = (e.coopGn || 0) + Number(totalGn || 0);
@@ -137,9 +162,25 @@ function recordMinerOutcome(target, kind, totalGn = 0, details = {}) {
         e.ackLatencies = [...rows, { channelId, blocks, at: now }].slice(-8);
         e.lastAckLatencyBlocks = blocks;
         e.lastAckLatencyAt = now;
+      } else if (kind === 'session-success' || kind === 'ack-success') {
+        e.sessionSuccesses = (e.sessionSuccesses || 0) + 1;
+        e.lastSessionSuccessAt = now;
       } else {
         return;
       }
+      const event = { kind, at: now, channelId };
+      const numeric = (field, value) => {
+        const n = Number(value);
+        if (Number.isFinite(n) && n !== 0) event[field] = n;
+      };
+      numeric('count', details?.count);
+      numeric('turns', details?.turns);
+      numeric('totalGn', totalGn);
+      numeric('voucher', details?.voucher);
+      numeric('capital', details?.capital);
+      numeric('allowanceRatio', details?.allowanceRatio);
+      numeric('ackLatencyBlocks', details?.ackLatencyBlocks);
+      e.events = [...e.events, event].slice(-40);
       e.endpoint = target?.endpoint || e.endpoint;
       e.updatedAt = now;
       changed = true;
@@ -668,7 +709,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         // it (resume ack timeouts recorded nothing on 2026-12-24,
         // three miners stayed unranked/unbanned). Flags stop the
         // candidate loop from opening a second escrow.
-        recordMinerOutcome(target, 'session-fail');
+        recordMinerOutcome(target, 'session-fail', 0, {
+          channelId: u8aToHex(channelId),
+        });
         banMiner(target.miner, 6 * 60);
         const ackErr = new Error(`miner ack timed out (PendingAck past ackDeadline ${ackDeadline}, block ${block}); escrow locked until expireForceOpen — journal expired-open, no futile resume`);
         ackErr.channelOpened = true; ackErr.ackTimeout = true;
@@ -846,6 +889,12 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
     throw e;
   }
+  // Serve proof for the adaptive ledger, half-weight because a
+  // later coop-settle on this same channel is the full proof.
+  // Deduped by channelId in recordMinerOutcome.
+  recordMinerOutcome(outcomeTarget, 'session-success', totalGn, {
+    channelId: u8aToHex(channelId), turns: turnsOk, count: 0.5,
+  });
   } catch (setupErr) {
     if (!resumeTurns) throw setupErr;
     // Prefix claim stays untouched in checkpointClaim/journal.
@@ -951,7 +1000,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           totalGn = session.aggregateGn();
           messages.pop();
           console.log(`  -> Turn verified (${turnsOk}) but ack failed (${String(turnErr?.message || turnErr).slice(0, 100)}) — proceeding to settle, not re-sending. Miner banned 60m for new channels.`);
-          recordMinerOutcome(target, 'ack-truncate', totalGn);
+          recordMinerOutcome(target, 'ack-truncate', totalGn, {
+            channelId: u8aToHex(channelId), turns: turnsOk,
+          });
           banMiner(target.miner, 60);
           stopAll = true;
           break;
@@ -1116,7 +1167,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
     if (decision.status === 'expired') {
       recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
-        channelId: u8aToHex(channelId),
+        channelId: u8aToHex(channelId), turns: turnsOk,
       });
       const j = readJsonSafe(JOURNAL_PATH) || {};
       atomicWriteJson(JOURNAL_PATH, { ...j, state: 'expired-open',
@@ -1283,7 +1334,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         break;
       }
       if (decision.category === 'miner-refusal') {
-        recordMinerOutcome(outcomeTarget, 'close-fail', totalGn);
+        recordMinerOutcome(outcomeTarget, 'close-fail', totalGn, {
+          channelId: u8aToHex(channelId), turns: turnsOk,
+        });
         banMiner(target.miner, 24 * 60);
         throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
       }
@@ -1318,7 +1371,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         if (polled.expired ||
             (finalSnap?.block !== undefined && BigInt(finalSnap.block) > expiryBlock)) {
           recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
-            channelId: u8aToHex(channelId),
+            channelId: u8aToHex(channelId), turns: turnsOk,
           });
         }
         markCloseUnknown(`${label}; category=${decision.category}; ${escalation.reason}; ${decision.text.slice(0, 240)}`, finalSnap);
@@ -1598,9 +1651,10 @@ async function main() {
       // floor (or the high-escrow short-window rule at its PLANNED
       // escrow) is skipped pre-sign, never signed at the ceiling.
       const plan = servingJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes: loadMinerOutcomes(), ratioMode: 'expected', durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
-      if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
+      if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} pServe=${plan.pServe.toFixed(3)} pClose=${plan.pClose.toFixed(3)} pSuccess=${plan.pSuccess.toFixed(3)} expectedVoucher~${plan.expectedVoucher.toFixed(4)} evPerCapital=${plan.expectedVoucherPerCapital.toFixed(4)} evGateOk=${plan.evGateOk} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
       const effDur = effectiveChannelDuration(fr, opts.maxDuration);
       if (!plan || plan.turns < 4 ||
+          (opts.minVoucherEstimate >= 0.20 && !plan.evGateOk) ||
           (opts.minVoucherEstimate > 0 &&
             plan.voucherEstimate < opts.minVoucherEstimate) ||
           (plan.plannedEscrow >= 1.10 && effDur < 3600 &&
@@ -1712,7 +1766,14 @@ async function main() {
     // journal additionally guards a same-journal rerun.
     const outcomeRecorded = verification.verdict === 'settled-verified' &&
       Number(result.totalGn) > 0 && !jDone?.outcomeRecorded;
-    if (outcomeRecorded) recordMinerOutcome(result.target, 'coop-settle', result.totalGn);
+    if (outcomeRecorded) recordMinerOutcome(result.target, 'coop-settle', result.totalGn, {
+      channelId: result.channelId, turns: result.turnsOk,
+      voucher: verification.mintDelta,
+      // Capital approx: journal escrow + force-open fee/tip
+      // estimate (signed-offer path costs ~0.315 more); ledger
+      // metadata for later EV calibration, not a proof figure.
+      capital: Number(jDone?.escrow || opts.escrow) + 0.91613744657,
+    });
     if (jDone?.txHash) {
       // Journal is terminal 'settled' ONLY on mint-delta proof.
       // Zero/unknown delta leaves it reconcilable: next run checks
