@@ -1951,7 +1951,13 @@ def worker(slot):
                 finally:
                     clear_open_intent(slot)
                 r = parse_spend(text); r.update({"kind": "resume", "slot": slot, "exit": ec})
-                settled = (bool(r["settleTx"]) and ec == 0
+                # settleTx is optional: a miner-settled close prints
+                # "(settled-by-miner)" instead of a tx hash, but the
+                # on-chain verdict + mintDelta>0 is the proof. Live
+                # 2026-12-25: a 2-turn settled-verified mint+0.0458
+                # channel was counted terminal failure and tripped
+                # the 1h circuit breaker because settleTx was empty.
+                settled = (ec == 0
                            and r.get("verifyVerdict") == "settled-verified"
                            and (r.get("mintDelta") or 0) > 0)
                 with state_lock:
@@ -2193,7 +2199,8 @@ def worker(slot):
             ec, text = proc_holder["res"]
             r = parse_spend(text); r.update({"kind": "spend", "slot": slot, "exit": ec,
                 "recipe": f"30k-repeat-{MIN_TURNS}-{TURNS}turn-max8"})
-            settled = (bool(r["settleTx"]) and ec == 0
+            # settleTx optional (settled-by-miner): verdict+mint is proof.
+            settled = (ec == 0
                            and r.get("verifyVerdict") == "settled-verified"
                            and (r.get("mintDelta") or 0) > 0)
             with state_lock:
