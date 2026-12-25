@@ -455,9 +455,14 @@ class SupervisorStateTest(unittest.TestCase):
         row3["vouchers"] = {"credited": 40, "excluded": 0,
                             "buyers": 2, "sessions": 900}
         self.assertEqual(self.sup.miner_finish_tier(row3, outcomes), 1)
-        # Refill: floor(2 x settled), minimum 10, cap 100/24h.
+        # Refill: floor(2 x gross escrow), minimum 10, cap
+        # 100/24h. Reader settled spend is 85% of gross escrow;
+        # proven live by reader 19.0485 -> 44 and 18.020 -> 42.
         self.assertEqual(self.sup.refill_estimate(1.18)["amount"], 10)
-        self.assertEqual(self.sup.refill_estimate(19.0485, 10)["amount"], 38)
+        self.assertEqual(self.sup.refill_estimate(19.0485, 10)["amount"], 44)
+        self.assertEqual(self.sup.refill_estimate(18.02)["amount"], 42)
+        self.assertAlmostEqual(
+            self.sup.refill_estimate(8.5)["grossSettledEscrow"], 10)
         self.assertEqual(self.sup.refill_estimate(60, 10)["amount"], 90)
         self.assertEqual(self.sup.refill_estimate(0.4)["amount"], 0)
         # Claim cycle target refill 20-30 (mirror refillClaimDecision):
@@ -465,10 +470,10 @@ class SupervisorStateTest(unittest.TestCase):
         # eligibility alone defers unless runway truly short.
         d = self.sup.refill_claim_decision
         kw = {"balance": 35, "reserve": 5, "next_channel_cost": 2.1}
-        self.assertEqual(d(settled_since_last_claim=9.5, **kw)["amount"], 19)
-        self.assertFalse(d(settled_since_last_claim=9.5, **kw)["eligible"])
-        self.assertTrue(d(settled_since_last_claim=10, **kw)["eligible"])
-        d28 = d(settled_since_last_claim=14.093, **kw)
+        self.assertEqual(d(settled_since_last_claim=8.075, **kw)["amount"], 19)
+        self.assertFalse(d(settled_since_last_claim=8.075, **kw)["eligible"])
+        self.assertTrue(d(settled_since_last_claim=8.5, **kw)["eligible"])
+        d28 = d(settled_since_last_claim=11.9, **kw)
         self.assertEqual(d28["amount"], 28)
         self.assertTrue(d28["eligible"])
         capped = d(settled_since_last_claim=20,
@@ -494,12 +499,12 @@ class SupervisorStateTest(unittest.TestCase):
         # balance 20, unknown balance fails closed, pending resumes.
         bg = self.sup.background_claim_decision
         live = bg(settled_since_last_claim=16.063, balance=27.2893)
-        self.assertEqual(live["amount"], 32)
+        self.assertEqual(live["amount"], 37)
         self.assertTrue(live["eligible"])
         self.assertEqual(live["reason"], "background-target")
         self.assertFalse(bg(settled_since_last_claim=16.063,
                             balance=35)["eligible"])
-        self.assertFalse(bg(settled_since_last_claim=9.5,
+        self.assertFalse(bg(settled_since_last_claim=8.075,
                             balance=27)["eligible"])
         self.assertEqual(bg(settled_since_last_claim=0.425,
                             balance=19.9)["reason"],

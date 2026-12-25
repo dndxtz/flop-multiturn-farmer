@@ -12,7 +12,8 @@ FLOP_MIN_VOUCHER_EST sets the first-pass floor, 0 disables),
 up to 2 parallel
 workers, a 5 FLOP balance reserve that is never spent, and a
 claim cycle: spend -> cooperative settle (mintDelta>0) ->
-accumulate settled spend >=10 -> claim refill 20-30 at a
+accumulate reader settled spend >=8.5 (gross escrow >=10)
+-> claim refill 20-30 at a
 favorable faucet window -> spend again (0.425/min-10 is only
 the eligibility floor, not the target). Miners are picked per
 worker (minEscrow <= escrow and allowance cap sufficient for the
@@ -333,7 +334,7 @@ ADAPTIVE_DISPROPORTIONATE_MIN_EV_PER_CAPITAL = 0.06
 # Voucher is the score (airdrop weight), claim refill is fuel.
 # Bounded secondary sustainability factor, mirror of
 # cycleSustainabilityFactor in lib/common.mjs: net cycle cash per
-# settle approx escrow - (fee+tip) if refill 2x settled pays.
+# settle approx escrow - (fee+tip) if refill 2x gross escrow pays.
 # Clamped [0.75, 1.20] (effective min 0.825 at escrow 0); never overrides the disproportionate
 # gate, escrow alone earns at most +20%.
 ADAPTIVE_SUSTAINABILITY_WEIGHT = 0.35
@@ -938,25 +939,32 @@ def claim_gate_decision(reason, bal, escrow, pending=False):
         return "skip_sufficient"
     return "run"
 
+READER_SETTLED_SPEND_SHARE = 0.85
 def refill_estimate(settled_since_last_claim, claimed_rolling_24h=0):
     """Mirror of refillEstimate in lib/common.mjs. Faucet cycle
     (user 2026-12-23): claim, spend, settle, claim again. Refill =
-    floor(2 x settled spend since last claim), minimum 10, capped
-    100 per rolling 24h, minimum settled spend 0.425 (live /limits
-    2026-12-23). Only cooperative settlement is settled spend.
-    Balance down is fees (open ~1.2 FLOP at ~100x, temporary) plus
-    escrow distribution, not voucher down: vouchers mint in full
-    per completed job and never decrease."""
+    floor(2 x gross settled escrow since last claim), minimum 10,
+    capped 100 per rolling 24h. Reader inference-spend records
+    only the miner's 85% escrow share, so gross escrow is reader
+    settled spend / 0.85. Proven live twice: reader delta 19.0485
+    paid 44 (gross 22.410) and reader delta 18.020 paid 42 (gross
+    21.200). Minimum reader settled spend is 0.425, equal to gross
+    escrow 0.50 (live /limits 2026-12-23). Only cooperative
+    settlement counts. Balance down is fees (open ~1.2 FLOP at
+    ~100x, temporary) plus escrow distribution, not voucher down:
+    vouchers mint in full per completed job and never decrease."""
     settled = float(settled_since_last_claim or 0)
+    gross_settled_escrow = settled / READER_SETTLED_SPEND_SHARE
     cap_left = max(0.0, 100.0 - float(claimed_rolling_24h or 0))
-    raw = int(2 * settled)  # floor for positive settled
+    raw = int(2 * gross_settled_escrow + 1e-9)
     amount = 0 if settled < 0.425 else min(max(10, raw), cap_left)
     return {"eligible": settled >= 0.425 and cap_left > 0,
-            "settledSinceLastClaim": settled, "rawRefill": raw,
-            "amount": amount, "capLeft": cap_left}
+            "settledSinceLastClaim": settled,
+            "grossSettledEscrow": gross_settled_escrow,
+            "rawRefill": raw, "amount": amount, "capLeft": cap_left}
 
 def settled_spend_total():
-    """Reader inference-spend total (cooperatively settled escrow).
+    """Reader inference-spend total (85% miner share of settled escrow).
     None when unreadable: never guess a refill."""
     import urllib.request
     for base in ("https://testnet-reader.flop.network",
@@ -992,7 +1000,7 @@ def refill_state(st=None, now=None):
     return est
 
 CLAIM_CYCLE_TARGET_REFILL = 20
-CLAIM_CYCLE_MIN_SETTLED_SPEND = 10  # refill 20 at 2x
+CLAIM_CYCLE_MIN_SETTLED_SPEND = 8.5  # reader 85% of gross escrow 10; refill 20 at 2x gross
 CLAIM_CYCLE_ELIGIBILITY_SPEND = 0.425
 CLAIM_CYCLE_MIN_REFILL = 10
 # Edge admission is probabilistic (503 faucet_busy queue:"busy" is
@@ -1014,7 +1022,8 @@ def refill_claim_decision(est=None, settled_since_last_claim=0,
                           claimed_rolling_24h=0, balance=None,
                           reserve=None, next_channel_cost=None):
     """Mirror refillClaimDecision in lib/common.mjs. Claim-cycle
-    target refill >=20 (settled >=10); do not wait for 30 when a
+    target refill >=20 (reader settled >=8.5, gross escrow >=10);
+    do not wait for 30 when a
     favorable window arrives at 20-29, claim ~28-30 if
     accumulation reaches it first. Rolling-24h cap respected via
     refill_estimate (capLeft<20 caps amount below target). Only
@@ -1131,7 +1140,8 @@ def _claim_now_locked(reason, escrow=None):
             f"reason={decision['reason']} duration<={CLAIM_BACKGROUND_DURATION_SEC}s")
     if reason == "settle" and not claim_state_pending():
         # Claim-cycle target refill 20-30 (user 2026-12-25):
-        # accumulate settled >=10, claim at >=20 when the
+        # accumulate reader settled >=8.5 (gross escrow >=10),
+        # claim at >=20 when the
         # favorable-window engine admits it; min-10/0.425 is
         # eligibility only. Supervisor claim may still be
         # env-disabled (live wrapper) with the external
@@ -1151,7 +1161,8 @@ def _claim_now_locked(reason, escrow=None):
                     f"expectedRefill={est['amount']} "
                     f"capLeft={est['capLeft']:.0f} balance={bal} "
                     f"reason={decision['reason']} — accumulate "
-                    f"settled >=10 for refill >=20 (not min 10)")
+                    f"reader settled >=8.5 (gross escrow >=10) "
+                    f"for refill >=20 (not min 10)")
                 return True
             log(f"claim (settle) claim-cycle eligible: "
                 f"settledSinceLastClaim="

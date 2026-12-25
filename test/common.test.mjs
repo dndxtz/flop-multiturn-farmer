@@ -227,15 +227,21 @@ test('finish-and-sign tier: bounded factor, efficiency can outrank history', () 
     ['5NewNode', '5UnknownFast', '5Signer']);
 });
 
-test('faucet refill: floor(2x settled), minimum 10, cap 100/24h', () => {
+test('faucet refill: floor(2x gross escrow), minimum 10, cap 100/24h', () => {
   // Below minimum settled spend: no refill unlocked.
   assert.equal(refillEstimate({ settledSinceLastClaim: 0.4 }).amount, 0);
   assert.equal(refillEstimate({ settledSinceLastClaim: 0.4 }).eligible, false);
   // Small settle: minimum 10 floor.
   assert.equal(refillEstimate({ settledSinceLastClaim: 1.18 }).amount, 10);
-  // Accumulate settled spend: floor(2x) beats the minimum.
-  assert.equal(refillEstimate({ settledSinceLastClaim: 19.0485 }).amount, 38);
-  assert.equal(refillEstimate({ settledSinceLastClaim: 19.0485 }).rawRefill, 38);
+  // Reader settled spend is 85% of gross escrow. Proven live:
+  // reader delta 19.0485 (gross 22.410) paid 44, and reader delta
+  // 18.020 (gross 21.200) paid 42.
+  assert.equal(refillEstimate({ settledSinceLastClaim: 19.0485 }).amount, 44);
+  assert.equal(refillEstimate({ settledSinceLastClaim: 19.0485 }).rawRefill, 44);
+  assert.equal(refillEstimate({ settledSinceLastClaim: 18.02 }).amount, 42);
+  assert.ok(Math.abs(refillEstimate({
+    settledSinceLastClaim: 8.5,
+  }).grossSettledEscrow - 10) < 1e-9);
   // Rolling 24h cap: already claimed 10, cap left 90.
   assert.equal(refillEstimate({
     settledSinceLastClaim: 60, claimedRolling24h: 10,
@@ -246,22 +252,23 @@ test('faucet refill: floor(2x settled), minimum 10, cap 100/24h', () => {
 });
 
 test('claim cycle: target refill 20-30, min 10 is eligibility only', () => {
-  // Refill 19 (settled 9.5): defer, keep accumulating — claiming
-  // the minimum 10 here is exactly the bolak-balik the cycle avoids.
-  const d19 = refillClaimDecision({ settledSinceLastClaim: 9.5,
+  // Refill 19 (reader settled 8.075 = gross escrow 9.5): defer,
+  // keep accumulating — claiming the minimum 10 here is exactly
+  // the bolak-balik the cycle avoids.
+  const d19 = refillClaimDecision({ settledSinceLastClaim: 8.075,
     balance: 35, reserve: 5, nextChannelCost: 2.1 });
   assert.equal(d19.amount, 19);
   assert.equal(d19.eligible, false);
   assert.equal(d19.reason, 'below-target');
-  // Refill 20 (settled 10): claim at the next favorable window,
-  // do not wait for 30.
-  const d20 = refillClaimDecision({ settledSinceLastClaim: 10,
+  // Refill 20 (reader settled 8.5 = gross escrow 10): claim at
+  // the next favorable window, do not wait for 30.
+  const d20 = refillClaimDecision({ settledSinceLastClaim: 8.5,
     balance: 35, reserve: 5, nextChannelCost: 2.1 });
   assert.equal(d20.amount, 20);
   assert.equal(d20.eligible, true);
   assert.equal(d20.reason, 'target-reached');
   // Accumulation naturally reached ~28 before a window: claim 28.
-  const d28 = refillClaimDecision({ settledSinceLastClaim: 14.093,
+  const d28 = refillClaimDecision({ settledSinceLastClaim: 11.9,
     balance: 35, reserve: 5, nextChannelCost: 2.1 });
   assert.equal(d28.amount, 28);
   assert.equal(d28.eligible, true);
@@ -297,19 +304,21 @@ test('claim cycle: target refill 20-30, min 10 is eligibility only', () => {
 });
 
 test('background pre-claim starts before reserve pressure, target intact', () => {
-  // Live 2026-12-25: refill estimate 32, balance ~27.3, edge queue
+  // Live 2026-12-25: reader settled 16.063 is gross escrow
+  // 18.898, so the corrected refill estimate is 37; balance
+  // ~27.3, edge queue
   // waiting fluctuated 0 -> 147 -> 33 in 30s while accepting. A
   // favorable-window-only trigger can miss admission for hours;
   // background claiming starts early but keeps the 20-30 target.
   const live = backgroundClaimDecision({
     settledSinceLastClaim: 16.063, balance: 27.2893 });
-  assert.equal(live.amount, 32);
+  assert.equal(live.amount, 37);
   assert.equal(live.eligible, true);
   assert.equal(live.reason, 'background-target');
   assert.equal(backgroundClaimDecision({
     settledSinceLastClaim: 16.063, balance: 35 }).eligible, false);
   assert.equal(backgroundClaimDecision({
-    settledSinceLastClaim: 9.5, balance: 27 }).eligible, false);
+    settledSinceLastClaim: 8.075, balance: 27 }).eligible, false);
   const runway = backgroundClaimDecision({
     settledSinceLastClaim: 0.425, balance: 19.9 });
   assert.equal(runway.eligible, true);
