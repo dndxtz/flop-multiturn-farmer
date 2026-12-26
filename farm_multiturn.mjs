@@ -60,7 +60,7 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--channels' && argv[i + 1]) opts.channels = Math.max(1, Math.floor(numArg(argv[++i], opts.channels)));
+    if (a === '--channels' && argv[i + 1]) opts.channels = numericOption(argv[++i], (value) => Math.max(1, Math.floor(value)));
     else if (a === '--escrow' && argv[i + 1]) opts.escrow = numericOption(argv[++i], (value) => Math.max(0.51, value));
     else if (a === '--turns' && argv[i + 1]) opts.turns = numericOption(argv[++i], (value) => Math.max(1, Math.min(40, Math.floor(value))));
     else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = numericOption(argv[++i], (value) => Math.max(8, Math.min(1024, Math.floor(value))));
