@@ -13,7 +13,7 @@ import {
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
 } from '../lib/state.mjs';
-import { INITIAL_CONTEXT, PROMPTS, buildNaturalPrompt } from '../lib/dossier.mjs';
+import { INITIAL_CONTEXT, PROMPTS, buildNaturalPrompt, estimateNaturalPromptTokens } from '../lib/dossier.mjs';
 import { enrichMinerCaps, minerCapCandidate } from '../lib/miner_caps.mjs';
 
 test('parseFlopToRaw / formatFlop are exact', () => {
@@ -630,7 +630,8 @@ test('dossier size is measured and stable', () => {
   assert.equal(PROMPTS.length, 28);
   assert.ok(PROMPTS[0].startsWith(INITIAL_CONTEXT));
   const natural = buildNaturalPrompt(31000, 'channel:1');
-  assert.ok(natural.length >= 102300 && natural.length < 102700);
+  assert.ok(natural.length >= 58900 && natural.length < 59100);
+  assert.ok(estimateNaturalPromptTokens(natural) <= 31000);
   assert.equal(natural, buildNaturalPrompt(31000, 'channel:1'));
   assert.notEqual(natural, buildNaturalPrompt(31000, 'channel:2'));
   assert.match(natural, /Operations dataset for analysis/);
