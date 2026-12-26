@@ -2079,8 +2079,11 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None,
         sustainability = _cycle_sustainability_factor(planned, fee_tip)
         # Primary expected voucher/capital/allowance-hour,
         # secondary bounded claim-cycle sustainability.
+        import math as _math_score
+        voucher_size_factor = (max(0.0, voucher) ** 0.5
+                               if escrow_target and escrow_target >= 2 else 1.0)
         score = (_serving_risk_factor(m) * ev_per_hour
-                 / capital * sustainability)
+                 / capital * sustainability * voucher_size_factor)
         import math as _math
         sized_escrow = _math.ceil(
             (plan["voucherPotential"] / 0.75) * 100 - 1e-9) / 100
