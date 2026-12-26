@@ -216,6 +216,7 @@ async function main() {
     console.log('Existing checkpoint is completed or for different address/params; starting fresh.');
   }
   let pendingOpen = saved?.pendingOpen || null;
+  let runStartBalanceRaw = null;
   let stopReason = null;
   const checkpoint = (status) => {
     if (opts.dryRun) return;
@@ -266,7 +267,6 @@ async function main() {
   }
   checkpoint('running');
   let consecutiveSpendFails = 0;
-  let runStartBalanceRaw = null;
   let settledThisRun = 0;
 
   while (channelsDone < opts.channels) {

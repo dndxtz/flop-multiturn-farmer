@@ -1859,6 +1859,33 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn(
             "https://example.invalid/api/miners/miner-a", calls[0])
 
+    def test_close_expiry_parity_timestamp_only(self):
+        sup = self.sup
+        now = 1_000_000_000_000
+        own = {"lastCloseExpiryAt": now - 1000}
+        self.assertTrue(sup._close_expiry_risk(own, {}, now))
+
+    def test_log_rotation_prunes_old_segments(self):
+        import os, tempfile, time
+        sup = self.sup
+        old_seg, old_metrics, old_log = sup.SEG, sup.METRICS, sup.LOG
+        with tempfile.TemporaryDirectory() as td:
+            sup.SEG = td
+            sup.METRICS = os.path.join(td, "metrics.jsonl")
+            sup.LOG = os.path.join(td, "farm.log")
+            old_file = os.path.join(td, "old.log")
+            open(old_file, "w").write("x")
+            old_time = time.time() - 15 * 24 * 3600
+            os.utime(old_file, (old_time, old_time))
+            with open(sup.METRICS, "wb") as f:
+                f.write(b"x" * (10 * 1024 * 1024 + 1))
+            try:
+                sup.rotate_supervisor_logs()
+                self.assertFalse(os.path.exists(old_file))
+                self.assertTrue(os.path.exists(sup.METRICS + ".1"))
+            finally:
+                sup.SEG, sup.METRICS, sup.LOG = old_seg, old_metrics, old_log
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -778,6 +778,35 @@ miner_cache_lock = threading.Lock()
 _miner_cache = {"at": 0.0, "rows": None}
 
 def now(): return datetime.now(timezone.utc).isoformat()
+def rotate_supervisor_logs(now=None):
+    """Bound supervisor-owned log growth.
+
+    Segment logs older than 14 days are pruned. Metrics and farm
+    log rotate to a single .1 generation above 10 MiB. Supervisor
+    stdout itself is owned by the launcher/redirection, so it is
+    not renamed underneath a running process here.
+    """
+    now = time.time() if now is None else float(now)
+    try:
+        if os.path.isdir(SEG):
+            cutoff = now - 14 * 24 * 3600
+            for name in os.listdir(SEG):
+                path = os.path.join(SEG, name)
+                try:
+                    if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                        os.unlink(path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    for path in (METRICS, LOG):
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > 10 * 1024 * 1024:
+                os.replace(path, f"{path}.1")
+        except OSError:
+            pass
+
+
 def log(msg):
     line = f"[{now()}] {msg}"
     with log_lock:
@@ -1621,9 +1650,9 @@ def _close_expiry_risk(own, op, now_ms):
             now_ms - float(at) < 24 * 3600_000
     own_at = float(own.get("lastCloseExpiryAt") or 0)
     op_at = float(op.get("lastCloseExpiryAt") or 0)
-    own_risk = bool(own.get("closeExpiries")) and recent(own_at) and \
+    own_risk = recent(own_at) and \
         not float(own.get("lastCoopAt") or 0) > own_at
-    op_risk = bool(op.get("closeExpiries")) and recent(op_at) and \
+    op_risk = recent(op_at) and \
         not float(own.get("lastCoopAt") or 0) > op_at and \
         not float(op.get("lastCoopAt") or 0) > op_at
     return own_risk or op_risk
@@ -1665,7 +1694,8 @@ def _miner_history_factor(m, outcomes=None, now_ms=None):
     ack truncation x0.7/24h; seeded settle without Gn 0.65; no
     history neutral 1 (tier already separates proven/unknown)."""
     outcomes = outcomes if outcomes is not None else {}
-    own = (outcomes.get("miners") or {}).get(str(m.get("miner") or "")) or {}
+    miners = outcomes.get("miners") or {}
+    own = miners.get(str(m.get("miner") or "")) or miners.get(str(m.get("miner") or "").lower()) or {}
     op = (outcomes.get("operators") or {}).get(str(m.get("operator") or "")) or {}
     now_ms = now_ms if now_ms is not None else time.time() * 1000
     # Operator ack-fail penalty mirror of minerHistoryFactor:
@@ -2223,7 +2253,8 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     cooperative-close fail (accepted, did not sign)."""
     outcomes = outcomes if outcomes is not None else load_miner_outcomes()
     now_ms = now_ms if now_ms is not None else time.time() * 1000
-    own = (outcomes.get("miners") or {}).get(str(m.get("miner") or "")) or {}
+    miners = outcomes.get("miners") or {}
+    own = miners.get(str(m.get("miner") or "")) or miners.get(str(m.get("miner") or "").lower()) or {}
     op = (outcomes.get("operators") or {}).get(str(m.get("operator") or "")) or {}
     def recent(at, hours):
         try:
@@ -3981,6 +4012,7 @@ def main():
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
     active_slots = [i for i in range(MAX_PARALLEL) if i not in SKIP_SLOTS]
+    rotate_supervisor_logs()
     log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} slotEscrowTargets={list(SLOT_ESCROW_TARGETS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8 voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in active_slots]

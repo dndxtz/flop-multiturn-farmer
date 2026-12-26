@@ -26,6 +26,7 @@ import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecis
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt, buildNaturalPrompt } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
+import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
 import { closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
@@ -71,7 +72,7 @@ function loadBannedMiners() {
 }
 
 function banMiner(addr, minutes = 60) {
-  try {
+  try { withFileLockSync(BAN_CACHE_PATH, () => {
     const dirPath = path.dirname(BAN_CACHE_PATH);
     fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
     let j = {};
@@ -80,7 +81,7 @@ function banMiner(addr, minutes = 60) {
     for (const [k, exp] of Object.entries(j)) { if (Number(exp) <= now) delete j[k]; }
     j[String(addr).toLowerCase()] = now + minutes * 60 * 1000;
     atomicWriteJson(BAN_CACHE_PATH, j);
-  } catch (e) { debugLog('miner-bans', e); }
+  }); } catch (e) { debugLog('miner-bans', e); }
 }
 
 
@@ -101,7 +102,7 @@ function loadMinerOutcomes() {
   } catch { return { miners: {}, operators: {} }; }
 }
 function recordMinerOutcome(target, kind, totalGn = 0, details = {}) {
-  try {
+  try { withFileLockSync(OUTCOMES_PATH, () => {
     const outcomes = loadMinerOutcomes();
     const now = Date.now();
     const channelId = details?.channelId ? String(details.channelId) : null;
@@ -194,7 +195,7 @@ function recordMinerOutcome(target, kind, totalGn = 0, details = {}) {
       ? ` ackLatencyBlocks=${Math.max(0, Math.floor(Number(details?.ackLatencyBlocks) || 0))}`
       : channelId ? ` channel=${channelId}` : '';
     console.log(`[outcome] ${kind} miner=${target?.miner} operator=${target?.operator || '?'} totalGn=${totalGn}${extra}`);
-  } catch (e) { debugLog('miner-outcomes', e); }
+  }); } catch (e) { debugLog('miner-outcomes', e); }
 }
 
 // Learned allowance ratio (P0 audit 2026-12-24): snapshotCap is
@@ -204,7 +205,7 @@ function recordMinerOutcome(target, kind, totalGn = 0, details = {}) {
 // /16 miners and overvaluing /60 miners. Read-modify-write mirrors
 // recordMinerOutcome; dedupe by channelId makes resume idempotent.
 function recordAllowanceRatio(target, channelId, snapshotCap, currentCap) {
-  try {
+  try { withFileLockSync(OUTCOMES_PATH, () => {
     const snap = Number(snapshotCap);
     const cur = Number(currentCap);
     if (!(snap > 0) || !(cur > 0) || !channelId) return;
@@ -230,7 +231,7 @@ function recordAllowanceRatio(target, channelId, snapshotCap, currentCap) {
       atomicWriteJson(OUTCOMES_PATH, outcomes);
       console.log(`[allowance-ratio] miner=${target?.miner} operator=${target?.operator || '?'} snapshotCap=${snap} currentCap=${cur} ratio=${ratio.toFixed(2)} channel=${channelId}`);
     }
-  } catch (e) { debugLog('allowance-ratio', e); }
+  }); } catch (e) { debugLog('allowance-ratio', e); }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1879,14 +1880,14 @@ async function main() {
       if (delta !== null && delta > 0n) break;
       if (attempt < 6) await sleep(10_000);
     }
+    const jDone = readJsonSafe(JOURNAL_PATH);
     const verification = settlementVerification({
       voucherBeforeRaw: voucherBefore?.unitsRaw ?? null,
       voucherAfterRaw: vou?.unitsRaw ?? null,
-      escrowRaw: parseFlopToRaw(String(opts.escrow)),
+      escrowRaw: parseFlopToRaw(String(jDone?.escrow || opts.escrow)),
       clientGn: result.totalGn,
     });
     console.log(`[onchain-verify] verdict=${verification.verdict} mintDelta=${verification.mintDelta ?? 'unknown'} aggregateGnFromMint=${verification.aggregateGnFromMint ?? 'unknown'} clientGn=${result.totalGn} cappedByEscrow=${verification.cappedByEscrow ?? false}`);
-    const jDone = readJsonSafe(JOURNAL_PATH);
     // Attribution hygiene: coop-settle (finishTier 4 evidence) is
     // recorded ONLY here, after mintDelta > 0 proof, never on
     // channel.state !== 'Open' or close-delivery return alone.
