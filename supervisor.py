@@ -66,13 +66,13 @@ def parse_skip_slots_env(env, max_parallel):
     for part in raw.split(","):
         part = part.strip()
         if not part.isdigit():
-            raise SystemExit(f"FLOP_SKIP_SLOTS harus daftar slot dipisah koma, dapat: {raw!r}")
+            raise SystemExit(f"FLOP_SKIP_SLOTS must be a comma-separated list of slots, got: {raw!r}")
         slot = int(part)
         if not 0 <= slot < max_parallel:
-            raise SystemExit(f"FLOP_SKIP_SLOTS slot {slot} di luar 0..{max_parallel - 1}")
+            raise SystemExit(f"FLOP_SKIP_SLOTS slot {slot} is outside 0..{max_parallel - 1}")
         slots.add(slot)
     if len(slots) >= max_parallel:
-        raise SystemExit("FLOP_SKIP_SLOTS tidak boleh melewati semua slot")
+        raise SystemExit("FLOP_SKIP_SLOTS must not skip every slot")
     return frozenset(slots)
 SKIP_SLOTS = parse_skip_slots_env(os.environ, MAX_PARALLEL) if MAX_PARALLEL > 0 else frozenset()
 def parse_escrow_tiers_env(env):
@@ -87,20 +87,20 @@ def parse_escrow_tiers_env(env):
         try:
             value = float(str(raw).strip())
         except ValueError:
-            raise SystemExit(f"{name} harus angka FLOP positif, dapat: {raw!r}")
+            raise SystemExit(f"{name} must be a positive FLOP amount, got: {raw!r}")
         if not 0 < value <= 10:
-            raise SystemExit(f"{name} harus >0 dan <=10 FLOP, dapat: {raw!r}")
+            raise SystemExit(f"{name} must be >0 and <=10 FLOP, got: {raw!r}")
         return value
     raw_tiers = env.get("FLOP_ESCROW_TIERS")
     if raw_tiers is not None and str(raw_tiers).strip() != "":
         parts = str(raw_tiers).split(",")
         if len(parts) > 6 or any(part.strip() == "" for part in parts):
             raise SystemExit(
-                f"FLOP_ESCROW_TIERS harus 1-6 angka terurut naik dipisah koma, dapat: {raw_tiers!r}")
+                f"FLOP_ESCROW_TIERS must be 1-6 comma-separated numbers in ascending order, got: {raw_tiers!r}")
         tiers = tuple(_one(part, "FLOP_ESCROW_TIERS") for part in parts)
         if any(b <= a for a, b in zip(tiers, tiers[1:])):
             raise SystemExit(
-                f"FLOP_ESCROW_TIERS harus terurut naik tanpa duplikat, dapat: {raw_tiers!r}")
+                f"FLOP_ESCROW_TIERS must be in ascending order without duplicates, got: {raw_tiers!r}")
         return tiers
     raw_single = env.get("FLOP_ESCROW")
     if raw_single is not None and str(raw_single).strip() != "":
@@ -140,15 +140,15 @@ def parse_turns_env(env):
         try:
             value = int(str(raw).strip())
         except ValueError:
-            raise SystemExit(f"{name} harus integer 1..40, dapat: {raw!r}")
+            raise SystemExit(f"{name} must be an integer in 1..40, got: {raw!r}")
         if str(value) != str(raw).strip() or not 1 <= value <= 40:
-            raise SystemExit(f"{name} harus integer 1..40, dapat: {raw!r}")
+            raise SystemExit(f"{name} must be an integer in 1..40, got: {raw!r}")
         return value
     max_turns = _parse("FLOP_TURNS", 0)
     min_turns = _parse("FLOP_MIN_TURNS", 0)
     if min_turns > max_turns:
         raise SystemExit(
-            f"FLOP_MIN_TURNS ({min_turns}) tidak boleh > FLOP_TURNS ({max_turns})")
+            f"FLOP_MIN_TURNS ({min_turns}) must not exceed FLOP_TURNS ({max_turns})")
     return max_turns, min_turns
 
 TURNS, MIN_TURNS = parse_turns_env(os.environ)
@@ -183,22 +183,22 @@ def parse_open_transport_env(env):
     try:
         era = int(raw_era)
     except ValueError:
-        raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
+        raise SystemExit(f"FLOP_OPEN_ERA_PERIOD must be a power of two in 4..1024, got: {raw_era!r}")
     if era != 0 and (era < 4 or era > 1024 or (era & (era - 1)) != 0):
-        raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
+        raise SystemExit(f"FLOP_OPEN_ERA_PERIOD must be a power of two in 4..1024, got: {raw_era!r}")
     raw_tip = str(env.get("FLOP_OPEN_TIP_FLOP") or "").strip()
     try:
         tip = float(raw_tip) if raw_tip else 0
     except ValueError:
-        raise SystemExit(f"FLOP_OPEN_TIP_FLOP harus angka 0..2, dapat: {raw_tip!r}")
+        raise SystemExit(f"FLOP_OPEN_TIP_FLOP must be a number in 0..2, got: {raw_tip!r}")
     if raw_tip and not 0 <= tip <= 2:
-        raise SystemExit(f"FLOP_OPEN_TIP_FLOP harus angka 0..2, dapat: {raw_tip!r}")
+        raise SystemExit(f"FLOP_OPEN_TIP_FLOP must be a number in 0..2, got: {raw_tip!r}")
     return era, (("%g" % tip) if raw_tip else "")
 OPEN_ERA_PERIOD, OPEN_TIP_FLOP = parse_open_transport_env(os.environ)
 def parse_min_voucher_est_env(env):
     """First-pass voucher floor, default 0.20. Only when no
     candidate passes the core gate in the same scan does the
-    fallback floor 0.09 open (adu-proven small-job band:
+    fallback floor 0.09 open (contest-proven small-job band:
     voucher 0.091/0.137/0.109 settled 3/3); idle mints 0.
     FLOP_MIN_VOUCHER_EST overrides the first-pass floor;
     <=0.09 single-pass, 0 disables; invalid refuses to start.
@@ -209,9 +209,9 @@ def parse_min_voucher_est_env(env):
     try:
         value = float(raw)
     except ValueError:
-        raise SystemExit(f"FLOP_MIN_VOUCHER_EST harus angka 0..2, dapat: {raw!r}")
+        raise SystemExit(f"FLOP_MIN_VOUCHER_EST must be a number in 0..2, got: {raw!r}")
     if not 0 <= value <= 2:
-        raise SystemExit(f"FLOP_MIN_VOUCHER_EST harus angka 0..2, dapat: {raw!r}")
+        raise SystemExit(f"FLOP_MIN_VOUCHER_EST must be a number in 0..2, got: {raw!r}")
     return value
 MIN_VOUCHER_EST = parse_min_voucher_est_env(os.environ)
 
@@ -776,34 +776,35 @@ def _read_state_file(path):
         raise ValueError("state is not a JSON object")
     return st
 def load_state():
-    """Baca state di bawah state_lock. File belum ada -> {} (start baru).
-    File korup/0-byte TIDAK diam-diam jadi {} (itu mereset
-    lastVoucherTotal/maxParallel/stopUntil): coba backup .bak terakhir
-    yang valid; bila backup juga rusak, file korup dikarantina sebagai
-    bukti dan state dimulai dari default env dengan log keras, supaya
-    supervisor tidak crash-loop tanpa jalan keluar."""
+    """Read state under state_lock. A missing file yields {} (fresh start).
+    A corrupt or zero-byte file must NOT silently become {} (that would
+    reset lastVoucherTotal/maxParallel/stopUntil): try the last valid
+    .bak backup; if the backup is also corrupt, quarantine the corrupt
+    file as evidence and start from environment defaults with a loud
+    log line, so the supervisor does not crash-loop with no way out."""
     with state_lock:
         try:
             return _read_state_file(STATE)
         except FileNotFoundError:
             return {}
         except Exception as e:
-            log(f"WARNING supervisor state korup ({e!r}); coba backup {STATE}.bak")
+            log(f"WARNING supervisor state is corrupt ({e!r}); trying backup {STATE}.bak")
             try:
                 st = _read_state_file(STATE + ".bak")
-                log("supervisor state dipulihkan dari backup .bak")
+                log("supervisor state restored from .bak backup")
                 return st
             except Exception as e2:
                 quarantine = f"{STATE}.corrupt-{int(time.time())}"
                 try: os.replace(STATE, quarantine)
-                except Exception: quarantine = "(gagal karantina)"
-                log(f"WARNING state+backup korup ({e2!r}); dikarantina ke {quarantine}, "
-                    "mulai dari default env (maxParallel/escrow dari env, voucher total dari 0)")
+                except Exception: quarantine = "(quarantine failed)"
+                log(f"WARNING state and backup are corrupt ({e2!r}); quarantined to {quarantine}, "
+                    "starting from environment defaults (maxParallel/escrow from env, voucher total from 0)")
                 return {"maxParallel": MAX_PARALLEL, "escrow": ESCROW,
                         "lastVoucherTotal": 0}
 def save_state(st):
-    """Tulis atomik: tmp ditutup+flush+fsync SEBELUM os.replace, dan
-    state valid sebelumnya disalin ke .bak untuk pemulihan load_state."""
+    """Write atomically: close, flush, and fsync the tmp file BEFORE
+    os.replace, and copy the previous valid state to .bak so
+    load_state can recover from it."""
     with state_lock:
         os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
         try:
@@ -811,7 +812,7 @@ def save_state(st):
             with open(STATE + ".bak", "w") as f:
                 json.dump(prev, f, indent=1); f.flush(); os.fsync(f.fileno())
         except Exception:
-            pass  # belum ada state valid sebelumnya
+            pass  # no previous valid state yet
         tmp = STATE + ".tmp"
         with open(tmp, "w") as f:
             json.dump(st, f, indent=1); f.flush(); os.fsync(f.fileno())
@@ -908,7 +909,7 @@ def metric(rec):
 
 def journal_path(slot): return f"{FLOP_DIR}/journal-w{slot}.json"
 def journal_pending(slot):
-    # slot 0 juga menghormati journal lama open-journal.json
+    # slot 0 also honors the legacy open-journal.json
     paths = [journal_path(slot)] + ([f"{FLOP_DIR}/open-journal.json"] if slot == 0 else [])
     for p in paths:
         try:
@@ -919,20 +920,21 @@ def journal_pending(slot):
         except FileNotFoundError:
             continue
         except Exception:
-            # Journal ada tapi tidak terbaca: outcome open belum terbukti,
-            # fail-closed anggap pending (resume akan rekonsiliasi/stop),
-            # jangan buka escrow kedua.
+            # Journal exists but is unreadable: the open outcome is
+            # unproven, so fail closed and treat it as pending (resume
+            # will reconcile or stop); never open a second escrow.
             return p
     return None
 
 def external_process(script, needle=None):
-    """PID proses script yang BUKAN child supervisor ini (orphan dari
-    supervisor sebelumnya yang direstart). Restart supervisor tidak
-    membunuh child spend/claim (kill PID supervisor saja); tanpa guard
-    ini supervisor baru akan resume journal yang sama secara dobel
-    sementara orphan masih allowance/close (observed 2026-12-22)."""
+    """PID of a script process that is NOT a child of this supervisor
+    (an orphan from a restarted supervisor). Restarting the supervisor
+    does not kill spend/claim children (only the supervisor PID is
+    killed); without this guard the new supervisor would resume the
+    same journal twice while the orphan is still in allowance/close
+    (observed 2026-12-22)."""
     if not os.path.isdir("/proc"):
-        return None  # macOS/non-Linux: tidak ada /proc, guard eksternal nonaktif
+        return None  # macOS/non-Linux: no /proc, external guard disabled
     me = os.getpid()
     for name in os.listdir("/proc"):
         if not name.isdigit() or int(name) == me:
@@ -944,7 +946,7 @@ def external_process(script, needle=None):
                 continue
             with open(f"/proc/{name}/stat") as f:
                 stat = f.read().rsplit(") ", 1)[-1].split()
-            if int(stat[1]) == me:  # child sendiri
+            if int(stat[1]) == me:  # our own child
                 continue
             return int(name)
         except Exception:
@@ -1160,11 +1162,12 @@ def clear_expired_resume_park(slot):
             save_state(st)
 
 def claim_state_pending(path=None):
-    """Receipt pending tersimpan = kewajiban resume, bukan claim baru.
-    Terdampar 2026-12-23: proses claim mati kena restart runtime,
-    receipt masih pending, claimRetry false, gate retry skip karena
-    saldo cukup -> refill tidak pernah resume sendiri. Deteksi dari
-    claim-state: receipt valid, belum finalized, alamat cocok."""
+    """A persisted pending receipt is a resume obligation, not a new claim.
+    Stranded on 2026-12-23: the claim process died in a runtime
+    restart, the receipt was still pending, claimRetry was false, and
+    the retry gate skipped because the balance was sufficient, so the
+    refill never resumed on its own. Detect it from claim-state: a
+    valid receipt, not yet finalized, with a matching address."""
     try:
         with open(path or f"{FLOP_DIR}/claim-state.json") as f:
             st = json.load(f)
@@ -1177,19 +1180,20 @@ def claim_state_pending(path=None):
         return False
 
 def claim_gate_decision(reason, bal, escrow, pending=False):
-    """Keputusan murni boleh/tidaknya sesi claim jalan.
+    """Pure decision on whether a claim session may run.
 
-    Jalur "settle" (resep: settle langsung claim) selalu jalan.
-    Jalur "reserve"/"retry" hanya jalan bila saldo TERBUKTI di bawah
-    gate reserve+cost saat gilirannya tiba: worker bisa antre lama di
-    claim_lock berdasarkan saldo lama, dan claim worker lain mungkin
-    sudah menaikkan saldo (observed 2026-12-22: saldo 2,8195 -> claim
-    sukses 12,8195, worker antre tetap menembak claim kedua sehingga
-    paralel 3 tidak terisi). Saldo tak terbaca = jangan claim buta;
-    worker loop akan menilai ulang reserve gate-nya sendiri.
+    The "settle" path (recipe: claim right after settle) always runs.
+    The "reserve"/"retry" paths run only when the balance is PROVEN
+    below the reserve+cost gate at the moment their turn arrives: a
+    worker can queue for a long time on claim_lock based on a stale
+    balance, and another worker's claim may already have raised the
+    balance (observed 2026-12-22: balance 2.8195 -> successful claim
+    12.8195, yet the queued worker still fired a second claim and
+    parallel 3 never filled). An unreadable balance means no blind
+    claim; the worker loop re-evaluates its own reserve gate.
     """
     if pending:
-        return "run"  # receipt pending wajib di-resume walau saldo cukup
+        return "run"  # a pending receipt must resume even if the balance suffices
     if reason == "settle":
         return "run"
     if bal is None:
@@ -1237,6 +1241,7 @@ def settled_spend_total():
         except Exception:
             continue
     return None
+
 
 def refill_state(st=None, now=None):
     """Expected refill from state baseline: settled total at last
@@ -1383,7 +1388,7 @@ def claim_now(reason, escrow=None):
     """
     if not claim_lock.acquire(blocking=False):
         log(f"claim ({reason}) skip: claim session already running; "
-            "worker tidak antre di belakang claim")
+            "worker does not queue behind the claim")
         return False
     try:
         return _claim_now_locked(reason, escrow=escrow)
@@ -1462,13 +1467,14 @@ def _claim_now_locked(reason, escrow=None):
         log(f"claim ({reason}) skip: ip budget pause"); return False
     pending = claim_state_pending()
     if pending:
-        log(f"claim ({reason}): receipt pending terdeteksi, resume wajib")
+        log(f"claim ({reason}): pending receipt detected, resume required")
     if reason not in ("settle", "background"):
-        # Re-check saldo DI DALAM claim_lock: keputusan need_claim
-        # worker dibuat sebelum antre, bisa basi oleh claim sukses
-        # worker lain. Bila saldo sudah cukup, batalkan claim dan
-        # biarkan worker lanjut buka channel (return True supaya
-        # tidak kena sleep 300 di jalur need_claim).
+        # Re-check the balance INSIDE claim_lock: the worker's
+        # need_claim decision was made before queueing and can be
+        # stale after another worker's successful claim. If the
+        # balance already suffices, cancel the claim and let the
+        # worker proceed to open a channel (return True so it does
+        # not take the 300s sleep on the need_claim path).
         # Claim gate must use the escrow tier the worker actually
         # selected: checking the lowest tier while the worker needs
         # a higher tier returned skip_sufficient/True without
@@ -1479,17 +1485,17 @@ def _claim_now_locked(reason, escrow=None):
         decision = claim_gate_decision(reason, bal, escrow, pending=pending)
         if decision == "skip_sufficient":
             log(f"claim ({reason}) skip: balance={bal:.4f} >= reserve {RESERVE}"
-                f"+cost {channel_cost(escrow):.2f} (escrow {escrow}); lanjut buka channel")
+                f"+cost {channel_cost(escrow):.2f} (escrow {escrow}); proceeding to open a channel")
             if not pending:
                 with state_lock:
                     st = load_state(); st["claimRetry"] = False; save_state(st)
             return True
         if decision == "skip_unknown":
-            log(f"claim ({reason}) skip: balance tidak terbaca, tidak claim buta")
+            log(f"claim ({reason}) skip: balance unreadable, no blind claim")
             return False
     ext = external_process("claim_async.mjs") or external_process("claim-guard.sh")
     if ext:
-        log(f"claim ({reason}) skip: claim eksternal/guard pid={ext} masih jalan"); return False
+        log(f"claim ({reason}) skip: external claim/guard pid={ext} still running"); return False
     if reason in ("background", "pending"):
         claim_cmd = ["node", "claim_async.mjs", "--tries",
                      str(CLAIM_BACKGROUND_TRIES),
@@ -2116,7 +2122,7 @@ def canonical_job_plan(m, tier, outcomes=None, now_ms=None,
 
 def miner_passes_gate(m, tier, banned=(), outcomes=None,
                       min_voucher_est=None, escrow_target=0.0):
-    """Gate penuh satu miner untuk satu tier escrow at a voucher
+    """Full gate for one miner at one escrow tier and a voucher
     floor (default first-pass MIN_VOUCHER_EST; select_escrow_tier
     retries the same scan at fallback 0.09 only when nothing
     serves). Core never loosens: ready, third-party, calibration
@@ -2303,9 +2309,9 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
 
 def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
                        exclude_operators=(), escrow_target=0.0):
-    """Pilih tier+pool berdasarkan efisiensi lintas tier.
+    """Select tier and pool by cross-tier efficiency.
 
-    Return (tier, pool_terurut, tier_kosong, voucher_floor_used).
+    Returns (tier, sorted_pool, empty_tiers, voucher_floor_used).
     Simple two-pass same scan: first pass at MIN_VOUCHER_EST
     (default 0.20) across all escrow tiers; only when nothing
     serves, fallback pass at FALLBACK_MIN_VOUCHER_EST
@@ -2313,7 +2319,7 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     A 0.20 job always outranks a fallback job. The returned
     floor goes to spend --min-voucher-est so pick and pre-sign
     use the same floor (no flap loop). Nothing serves ->
-    (None, [], semua tier, floor): tunggu pasar, jangan paksa.
+    (None, [], all tiers, floor): wait for the market, do not force it.
     """
     outcomes = load_miner_outcomes()
     def _rank_cmp(a, b, tier):
@@ -2645,10 +2651,10 @@ def finality_lag_blocks():
     return None
 
 def fetch_miners():
-    # urllib berulang kena IncompleteRead dari flopmesh (teramati
-    # 2026-12-22 tiap run watchdog) sehingga gate supervisor selalu
-    # gagal dan miner tidak ter-pin. curl membaca respons yang sama
-    # dengan utuh; urllib tetap jadi fallback. Cached 25s under a
+    # urllib repeatedly hit IncompleteRead from flopmesh (observed
+    # 2026-12-22 on every watchdog run), so the supervisor gate always
+    # failed and no miner was pinned. curl reads the same response
+    # intact; urllib remains the fallback. Cached 25s under a
     # lock: 5 workers gate-checking at once must not spawn 5 chain
     # cap enrichments for the same directory snapshot.
     with miner_cache_lock:
@@ -2708,8 +2714,9 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
 def journal_escrow(slot):
-    """Escrow channel berjalan/resume dari jurnalnya sendiri; tier
-    adaptif hanya untuk channel BARU, tidak mengubah yang berjalan."""
+    """Escrow of a running/resumed channel from its own journal; the
+    adaptive tier applies only to NEW channels and never changes a
+    running one."""
     try:
         with open(journal_path(slot)) as f:
             return float(json.load(f)["escrow"])
@@ -3481,7 +3488,7 @@ def record_channel_failure(slot, reason, channel_id=None,
         save_state(st)
     log(f"w{slot} channel failure counted ({reason}; "
         f"operator={operator or 'unknown'} class={klass})"
-        + ("; circuit breaker: pause opens 1 jam" if tripped else
+        + ("; circuit breaker: pause opens for 1h" if tripped else
            "; adaptive breaker: no global pause "
            "(different operator/class)" if adaptive_no_pause else ""))
     try:
@@ -3536,7 +3543,7 @@ def worker(slot):
                 time.sleep(60); continue
             ext = external_process("spend_multiturn.mjs", journal_path(slot))
             if ext:
-                log(f"w{slot} spend eksternal pid={ext} masih jalan (orphan supervisor lama); tunggu, tidak resume dobel")
+                log(f"w{slot} external spend pid={ext} still running (orphan of a previous supervisor); waiting, no duplicate resume")
                 time.sleep(30); continue
             pending = journal_pending(slot)
             # Circuit breaker pauses NEW opens only; a journal-proven
@@ -3546,7 +3553,7 @@ def worker(slot):
                 time.sleep(300); continue
             if not pending and open_paused():
                 log(f"w{slot} OPEN_PAUSED: new opens paused, "
-                    f"resume/close tetap jalan; cek lagi 300s")
+                    f"resume/close still run; recheck in 300s")
                 time.sleep(300); continue
             if pending:
                 jr = journal_record(slot) or {}
@@ -3557,11 +3564,11 @@ def worker(slot):
                 # journal/evidence is untouched.
                 park_remaining = expired_resume_park_remaining(slot, jr)
                 if park_remaining > 0:
-                    log(f"w{slot} expired resume parked: probe lagi "
-                        f"{park_remaining}s (journal tetap, tidak "
-                        f"buka pengganti)")
+                    log(f"w{slot} expired resume parked: probe again in "
+                        f"{park_remaining}s (journal retained, no "
+                        f"replacement open)")
                     time.sleep(min(park_remaining, 300)); continue
-                # Resume close segera; journal lama slot0 tanpa --journal custom
+                # Resume close immediately; legacy slot0 journal without a custom --journal
                 resume_target = configured_slot_escrow_target(slot)
                 try:
                     if float(jr.get("escrow") or 0) < resume_target:
@@ -3641,10 +3648,10 @@ def worker(slot):
                         f"failures={park['failures']} "
                         f"block={park.get('block')} "
                         f"expiry={park.get('expiryBlock')} "
-                        f"probe lagi {park['sleepSeconds']}s; "
-                        f"journal/escrow tidak ditandai terminal")
+                        f"probe again in {park['sleepSeconds']}s; "
+                        f"journal/escrow not marked terminal")
                     time.sleep(park["sleepSeconds"]); continue
-                log(f"w{slot} resume belum settle, retry 60s")
+                log(f"w{slot} resume not settled yet, retry in 60s")
                 time.sleep(60); continue
             # Finality precheck (new opens only; pending resume above
             # is exempt so a live channel keeps closing): SDK 0.19
@@ -3653,18 +3660,19 @@ def worker(slot):
             # here instead of burning a launch on a certain refusal.
             pending_open = other_slot_open_pending(slot)
             if pending_open is not None:
-                log(f"w{slot} tunggu open w{pending_open} terbukti "
+                log(f"w{slot} waiting for w{pending_open} open to be proven "
                     f"(journal prepared, nonce stagger); 30s")
                 time.sleep(30); continue
             lag = finality_lag_blocks()
             if lag is not None and lag > 7:
-                log(f"w{slot} finality lag {lag} blocks >7; tunggu {SCAN_INTERVAL_SECONDS}s "
+                log(f"w{slot} finality lag {lag} blocks >7; waiting {SCAN_INTERVAL_SECONDS}s "
                     f"(SDK guard would refuse to sign)")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
-            # Escrow adaptif: tier terendah yang punya miner lolos
-            # gate penuh. Offer gagal pre-open menaikkan tier satu
-            # tingkat per retry (pool murah tanpa signed offer tidak
-            # boleh menjebak worker), lalu wrap ke tier terendah.
+            # Adaptive escrow: the lowest tier with a miner passing
+            # the full gate. A failed pre-open offer raises the tier
+            # by one step per retry (a cheap pool without a signed
+            # offer must not trap the worker), then wraps back to
+            # the lowest tier.
             escrow = ESCROW_TIERS[0]
             planned_max = escrow
             chosen_miner = None
@@ -3691,8 +3699,8 @@ def worker(slot):
                 reserved_miners, reserved_ops, blockers = \
                     reserved_miners_operators(slot, rows=data)
                 if blockers:
-                    log(f"w{slot} open ditahan: {'; '.join(blockers)}; "
-                        f"scan lagi {SCAN_INTERVAL_SECONDS}s")
+                    log(f"w{slot} open held: {'; '.join(blockers)}; "
+                        f"rescan in {SCAN_INTERVAL_SECONDS}s")
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
                 escrow_target = active_slot_escrow_target(slot)
                 priority_ops = escrow_target_priority_operators(
@@ -3720,13 +3728,13 @@ def worker(slot):
                     reset_note = ""
                     if tier_offset and not escrow_target:
                         tier_offset = tier_offset_after_empty_scan(tier_offset)
-                        reset_note = "; reset tier, scan berikut semua tier"
+                        reset_note = "; tier reset, next scan covers all tiers"
                     target_note = (
                         f"; escrow-target {escrow_target} idle, "
                         "no lower-tier fallback" if escrow_target else "")
-                    log(f"w{slot} tidak ada miner lolos gate di tier {list(scanned_tiers)} "
-                        f"(minEscrow terendah={lowest}, reject={breakdown}); "
-                        f"scan lagi {SCAN_INTERVAL_SECONDS}s{reset_note}{target_note}")
+                    log(f"w{slot} no miner passes the gate at tiers {list(scanned_tiers)} "
+                        f"(lowest minEscrow={lowest}, reject={breakdown}); "
+                        f"rescan in {SCAN_INTERVAL_SECONDS}s{reset_note}{target_note}")
                     metric({"kind": "miner-gate", "escrowTiers": list(ESCROW_TIERS),
                             "lowestMinEscrow": lowest, "ready": len(ready),
                             "reject": breakdown})
@@ -3738,14 +3746,14 @@ def worker(slot):
                     exclude_operators=reserved_ops,
                     escrow_target=escrow_target)
                 if not band:
-                    log(f"w{slot} quality band habis / miner dipakai slot lain; "
-                        f"scan lagi {SCAN_INTERVAL_SECONDS}s")
+                    log(f"w{slot} quality band exhausted / miners taken by other slots; "
+                        f"rescan in {SCAN_INTERVAL_SECONDS}s")
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
                 pick = band[0]
                 chosen_rows = [m for m in band if m.get("miner")]
                 chosen_candidates = [m.get("miner") for m in chosen_rows]
                 chosen_miner = pick.get("miner")
-                skip_note = (f"tier {skipped} dilewati: 0 miner lolos gate; "
+                skip_note = (f"tiers {skipped} skipped: 0 miners pass the gate; "
                              if skipped else "")
                 pick_outcomes = load_miner_outcomes()
                 planned_max = max(
@@ -3759,7 +3767,7 @@ def worker(slot):
                     escrow_target=escrow_target) or {}
                 pick_expected = pick_plan.get("expected") or {}
                 pick_gate = pick_plan.get("gate") or {}
-                log(f"w{slot} escrow ceiling {escrow} planned<={planned_max} dipilih; {skip_note}"
+                log(f"w{slot} escrow ceiling {escrow} planned<={planned_max} selected; {skip_note}"
                     f"miner {pick.get('endpoint')} operator={pick.get('operator')} "
                     f"reservedOps={sorted(reserved_ops)} "
                     f"minEscrow={pick.get('minEscrowFlop')} "
@@ -3769,8 +3777,8 @@ def worker(slot):
                     f"gateVoucherEst={pick_gate.get('voucher', 0):.4f} "
                     f"ratio={pick_expected.get('allowanceRatio', 0):.0f} "
                     f"gateRatio={pick_gate.get('allowanceRatio', 0):.0f} "
-                    f"offerProbe={len(chosen_candidates)} kandidat "
-                    f"({len(pool)} miner lolos gate tier {escrow}, "
+                    f"offerProbe={len(chosen_candidates)} candidates "
+                    f"({len(pool)} miners pass the gate at tier {escrow}, "
                     f"floor={gate_floor} escrowTarget={escrow_target} "
                     f"capitalEst={pick_expected.get('capitalEstimate', 0):.4f} "
                     f"refillUnlock={pick_expected.get('refillUnlock', 0):.2f} "
@@ -3793,8 +3801,8 @@ def worker(slot):
                 # launch an unpinned spend that can land on another
                 # slot's operator. Announcement is not capacity, and
                 # an exception is not a pick.
-                log(f"w{slot} miner gate check gagal ({e}); "
-                    f"tidak open, scan lagi {SCAN_INTERVAL_SECONDS}s")
+                log(f"w{slot} miner gate check failed ({e}); "
+                    f"not opening, rescan in {SCAN_INTERVAL_SECONDS}s")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
             # Reserve gate + stagger open
             with open_lock:
@@ -3847,7 +3855,7 @@ def worker(slot):
                 # locks job-sized escrow per candidate.
                 cost = channel_cost(planned_max)
                 if bal - cost < RESERVE:
-                    log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (planned escrow {planned_max}, ceiling {escrow}); claim dulu")
+                    log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (planned escrow {planned_max}, ceiling {escrow}); claim first")
                     need_claim = True
                 else:
                     need_claim = False
@@ -3860,8 +3868,8 @@ def worker(slot):
                         slot,
                         chosen_rows or [{"miner": chosen_miner}],
                         escrow=planned_max)
-                    # Jalankan spend di thread ini tapi lepas open_lock setelah
-                    # journal confirmed terdeteksi oleh monitor thread.
+                    # Run spend on this thread but release open_lock once
+                    # the monitor thread detects a confirmed journal.
                     proc_holder = {}
                     def run_spend():
                         proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow,
@@ -3871,9 +3879,10 @@ def worker(slot):
                     t = threading.Thread(target=run_spend, daemon=True)
                     spend_thread = t
                     t.start()
-                    # Tunggu journal confirmed / proses selesai sebelum open
-                    # berikutnya, tanpa batas waktu: melepas lock saat open
-                    # outcome belum terbukti melanggar invariant nonce
+                    # Wait for a confirmed journal or process exit before
+                    # the next open, with no time bound: releasing the
+                    # lock while the open outcome is unproven would
+                    # violate the nonce invariant
                     # (observed 2026-12-22, open unknown >240s).
                     lock_wait_start = time.time(); lock_wait_logged = 0
                     while True:
@@ -3939,7 +3948,7 @@ def worker(slot):
                 claim_now("settle")
                 time.sleep(30); continue
             if r.get("pendingStop"):
-                log(f"w{slot} pending-channel guard (reader lag/paralel penuh), transient retry 180s")
+                log(f"w{slot} pending-channel guard (reader lag / parallel slots full), transient retry 180s")
                 time.sleep(180); continue
             if r.get("strictMinerFailed") or (
                     r.get("allMinersFailed")
@@ -3962,22 +3971,22 @@ def worker(slot):
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
             if r["allMinersFailed"] or r["noMiners"]:
                 if escrow_target:
-                    log(f"w{slot} pre-open gagal escrow-target={escrow_target}; "
+                    log(f"w{slot} pre-open failed escrow-target={escrow_target}; "
                         "retry 30s, no lower-tier fallback")
                 else:
                     tier_offset = next_tier_offset(tier_offset, ESCROW_TIERS)
-                    log(f"w{slot} pre-open gagal (offer/miner) escrow={escrow}; "
-                        f"retry 30s dari tier {ESCROW_TIERS[tier_offset]}")
+                    log(f"w{slot} pre-open failed (offer/miner) escrow={escrow}; "
+                        f"retry in 30s from tier {ESCROW_TIERS[tier_offset]}")
                 time.sleep(30); continue
             if journal_pending(slot):
-                log(f"w{slot} spend gagal journal pending: loop resume"); continue
+                log(f"w{slot} spend failed with journal pending: resume loop"); continue
             record_channel_failure(slot, "spend terminal failure",
                                    journal_state(slot)[1])
             time.sleep(300)
         except RepickMiner:
             if spend_thread is None or not spend_thread.is_alive():
                 clear_open_intent(slot)
-            log(f"w{slot} pick dipakai slot lain di open_lock; re-pick {SCAN_INTERVAL_SECONDS}s")
+            log(f"w{slot} pick taken by another slot inside open_lock; re-pick in {SCAN_INTERVAL_SECONDS}s")
             time.sleep(SCAN_INTERVAL_SECONDS)
         except Exception as e:
             if spend_thread is None or not spend_thread.is_alive():
@@ -4084,17 +4093,17 @@ def validate_strategy_config(env=None):
 def main():
     validate_strategy_config()
     if not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,64}", ADDR):
-        raise SystemExit("FLOP_ADDRESS wajib diisi alamat SS58 testnet kamu "
-                         "sendiri, mis. FLOP_ADDRESS=5... python3 supervisor.py")
+        raise SystemExit("FLOP_ADDRESS must be set to your own testnet SS58 "
+                         "address, e.g. FLOP_ADDRESS=5... python3 supervisor.py")
     if not os.path.exists(PASSPHRASE_FILE):
-        raise SystemExit(f"passphrase file tidak ditemukan: {PASSPHRASE_FILE} "
-                         "(isi FLOP_PASSPHRASE_FILE, file lokal 0600)")
+        raise SystemExit(f"passphrase file not found: {PASSPHRASE_FILE} "
+                         "(set FLOP_PASSPHRASE_FILE to a local 0600 file)")
     if os.name == "posix" and (os.stat(PASSPHRASE_FILE).st_mode & 0o077) != 0:
-        raise SystemExit(f"passphrase file {PASSPHRASE_FILE} terbaca group/other; "
-                         "wajib chmod 600 sebelum supervisor jalan")
+        raise SystemExit(f"passphrase file {PASSPHRASE_FILE} is readable by group/other; "
+                         "chmod 600 is required before the supervisor starts")
     if fcntl is None:
-        raise SystemExit("supervisor.py butuh Linux/POSIX (fcntl untuk lock); "
-                         "di Windows jalankan lewat WSL")
+        raise SystemExit("supervisor.py requires Linux/POSIX (fcntl for locking); "
+                         "on Windows, run it under WSL")
     os.makedirs(os.path.dirname(LOCK) or ".", exist_ok=True)
     lockf = open(LOCK, "w")
     try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4105,7 +4114,7 @@ def main():
         st["maxParallel"] = MAX_PARALLEL  # env/default authoritative; stale state 3 must not resurrect old default
         st["escrowTiers"] = list(ESCROW_TIERS)
         st["slotEscrowTargets"] = list(SLOT_ESCROW_TARGETS)
-        st["escrow"] = ESCROW_TIERS[0]  # tier terendah; per-channel bisa naik adaptif
+        st["escrow"] = ESCROW_TIERS[0]  # lowest tier; per-channel escrow can rise adaptively
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
     active_slots = [i for i in range(MAX_PARALLEL) if i not in SKIP_SLOTS]
