@@ -1348,6 +1348,25 @@ def background_claim_decision(est=None, settled_since_last_claim=0,
             if amount >= CLAIM_CYCLE_TARGET_REFILL else "below-target"))
     return out
 
+def claim_rate_limit_pause_seconds(text):
+    """Return the supervisor pause for a claim HTTP 429 outcome.
+
+    The claim worker emits a structured STOP marker containing the
+    faucet reason and Retry-After value. Older segments only contain
+    the generic STOP [429] text, so both forms are recognised. A
+    six-hour minimum preserves the existing IP-budget protection;
+    a longer server Retry-After always wins.
+    """
+    text = str(text or "")
+    if "ip_daily_budget" not in text and "STOP [429]" not in text:
+        return 0
+    match = re.search(r"retry_after_seconds=(\d+)", text)
+    if not match:
+        match = re.search(r"Retry-After\s+(\d+)s", text)
+    retry_after = int(match.group(1)) if match else 0
+    return max(6 * 3600, retry_after)
+
+
 def claim_now(reason, escrow=None):
     """Run one single-flight claim session without queueing callers.
 
@@ -1481,7 +1500,7 @@ def _claim_now_locked(reason, escrow=None):
     m = re.search(r"CLAIM SUCCEEDED! \+([\d.]+) FLOP", text)
     metric({"kind": "claim", "ok": ok, "reason": reason,
             "amount": float(m.group(1)) if m else None,
-            "ipBudget": "ip_daily_budget" in text, "exit": ec})
+            "ipBudget": claim_rate_limit_pause_seconds(text) > 0, "exit": ec})
     with state_lock:
         st = load_state()
         if ok:
@@ -1500,9 +1519,11 @@ def _claim_now_locked(reason, escrow=None):
                 total = settled_spend_total()
                 if total is not None:
                     st["settledTotalAtLastClaim"] = total
-        elif "ip_daily_budget" in text:
-            st["claimPauseUntil"] = time.time() + 6 * 3600; st["claimRetry"] = False
-            log("claim ip_daily_budget: pause 6 jam")
+        elif claim_rate_limit_pause_seconds(text):
+            pause_seconds = claim_rate_limit_pause_seconds(text)
+            st["claimPauseUntil"] = time.time() + pause_seconds
+            st["claimRetry"] = False
+            log(f"claim rate limited: pause {pause_seconds}s")
         else: st["claimRetry"] = True
         save_state(st)
     log(f"claim ({reason}) ok={ok}")

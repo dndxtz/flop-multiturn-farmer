@@ -501,7 +501,7 @@ async function main() {
     if (decision === 'rate_limited') {
       persist();
       const ra = Number(r.headers.get('retry-after') || 0);
-      console.error(`STOP [429]: Retry-After ${ra || '?'}s. Do not retry — wait until cooldown expires.`);
+      console.error(`STOP [429] reason=${reason || 'rate_limited'} retry_after_seconds=${ra || 0}: do not retry until cooldown expires.`);
       process.exit(1);
     }
 

@@ -94,6 +94,22 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(st["maxParallel"], self.sup.MAX_PARALLEL)
         self.assertFalse(os.path.exists(self.sup.STATE))  # quarantined
 
+
+    def test_claim_rate_limit_pause_recognizes_structured_and_legacy_429(self):
+        pause = self.sup.claim_rate_limit_pause_seconds
+        self.assertEqual(
+            pause("STOP [429] reason=ip_daily_budget "
+                  "retry_after_seconds=3600: do not retry"),
+            6 * 3600)
+        self.assertEqual(
+            pause("STOP [429]: Retry-After 3600s. Do not retry"),
+            6 * 3600)
+        self.assertEqual(
+            pause("STOP [429] reason=rate_limited "
+                  "retry_after_seconds=28800: do not retry"),
+            28800)
+        self.assertEqual(pause("503 faucet_busy busy_queue"), 0)
+
     def test_claim_gate_unchanged(self):
         d = self.sup.claim_gate_decision
         self.assertEqual(d("settle", 100, 0.69), "run")
