@@ -23,7 +23,6 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady } from '@polkadot/util-crypto';
-import { connectFlopApi } from '@flop-labs/sdk';
 import {
   buildChildEnv, debugLog, expandHome, fetchVoucherTotals, formatFlop, getConfig, getPassphrase,
   numArg, parseFlopToRaw, readJsonSafe, toRawBigInt,
@@ -31,6 +30,7 @@ import {
 import { channelAffordable, circuitBreakerDecision, preflightDecision } from './lib/guard.mjs';
 import { EXIT_UNKNOWN } from './lib/journal.mjs';
 import { gatherPreflight } from './lib/reconcile.mjs';
+import { connectVerifiedRpc } from './lib/rpc.mjs';
 import { farmResumeGate, farmStateResumable, loadFarmState, saveFarmState } from './lib/state.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -90,7 +90,7 @@ function parseArgs(argv) {
 async function rpcQuery(rpc, fn) {
   let api;
   try {
-    api = await connectFlopApi(rpc, undefined, { timeoutMs: 12_000 });
+    api = (await connectVerifiedRpc([rpc], { timeoutMs: 12_000 })).api;
     return await fn(api);
   } catch (e) {
     debugLog('farm-rpc', e);

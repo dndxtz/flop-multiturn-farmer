@@ -109,9 +109,14 @@ test('default channel duration leaves room for session-open stalls', () => {
   assert.equal(DEFAULT_MAX_DURATION_SECONDS, 3600);
 });
 
-test('default RPC profile falls back WSS then HTTPS; env override wins', () => {
+test('default RPC profile has independent providers; env override wins', () => {
   assert.deepEqual(getConfig({}).rpcs, [
-    'wss://testnet.flop.network', 'https://testnet.flop.network',
+    'wss://testnet.flop.network',
+    'wss://flop-testnet-rpc.publicnode.com',
+    'wss://flop-testnet-rpc.rubynodes.io',
+    'https://testnet.flop.network',
+    'https://flop-testnet-rpc.publicnode.com',
+    'https://flop-testnet-rpc.rubynodes.io',
   ]);
   assert.deepEqual(getConfig({ FLOP_RPC_URLS: 'https://only.example' }).rpcs, ['https://only.example']);
 });

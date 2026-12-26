@@ -79,6 +79,10 @@ Configuration is via environment variables — fill in your own:
                          and finishTier >= 3, never
                          fall back to a lower tier, and stop after
                          two consecutive terminal failures.
+  FLOP_RPC_URLS          comma-separated RPC providers in failover
+                         order (default: official, PublicNode,
+                         RubyNodes over WSS then HTTPS; genesis
+                         and finalized lag verified before use)
   FLOP_FLOPSCAN_SHADOW   log-only Flopscan similar-escrow and
                          typical-Gn/pace evidence for shortlisted
                          miners (default: 1; set 0 to disable).
@@ -419,6 +423,38 @@ def parse_flopscan_shadow_env(env):
 
 
 FLOPSCAN_SHADOW = parse_flopscan_shadow_env(os.environ)
+
+TESTNET_GENESIS = (
+    "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800")
+DEFAULT_RPC_URLS = (
+    "wss://testnet.flop.network",
+    "wss://flop-testnet-rpc.publicnode.com",
+    "wss://flop-testnet-rpc.rubynodes.io",
+    "https://testnet.flop.network",
+    "https://flop-testnet-rpc.publicnode.com",
+    "https://flop-testnet-rpc.rubynodes.io",
+)
+
+
+def _env_list(env, names, default):
+    for name in names:
+        raw = str(env.get(name) or "").strip()
+        if raw:
+            return tuple(x.strip().rstrip("/") for x in raw.split(",")
+                         if x.strip())
+    return tuple(default)
+
+
+RPC_URLS = _env_list(
+    os.environ, ("FLOP_RPC_URLS", "FLOP_RPC_URL"), DEFAULT_RPC_URLS)
+HTTPS_RPC_URLS = tuple(u for u in RPC_URLS if u.startswith("https://"))
+READER_URLS = _env_list(
+    os.environ, ("FLOP_READER_URLS", "FLOP_READER_URL"),
+    ("https://testnet-reader.flop.network",
+     "https://testnet.flopscan.io"))
+FLOPMESH_MINERS_URL = str(
+    os.environ.get("FLOP_FLOPMESH_MINERS_URL")
+    or "https://flopmesh.com/api/miners?all=1")
 
 GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
 # Miner gate quality target: at least 16 turns of allowance potential.
@@ -946,15 +982,22 @@ def run_segment(kind, cmd, timeout):
     return ec, text
 
 def balance():
-    # ADDR lewat argv, bukan interpolasi string ke kode JS.
-    js = ("import('@polkadot/api').then(async({ApiPromise,HttpProvider})=>{"
-          "const api=await ApiPromise.create({provider:new HttpProvider('https://testnet.flop.network')});"
-          "try{const a=await api.query.system.account(process.argv[1]);"
-          "console.log(Number(BigInt(a.data.free.toString()))/1e18)}"
-          "finally{await api.disconnect().catch(()=>{});process.exit(0)}})"
-          ".catch(()=>process.exit(1))")
+    # Address and provider list travel via argv, never string
+    # interpolation into JS. lib/rpc.mjs verifies genesis/finality
+    # and fails over across independent HTTPS providers.
+    js = (
+        "import('./lib/rpc.mjs').then(async({connectVerifiedRpc})=>{"
+        "const urls=JSON.parse(process.argv[2]);"
+        "const {api}=await connectVerifiedRpc(urls,{timeoutMs:20000});"
+        "try{const a=await api.query.system.account(process.argv[1]);"
+        "console.log(Number(BigInt(a.data.free.toString()))/1e18)}"
+        "finally{await api.disconnect().catch(()=>{});process.exit(0)}})"
+        ".catch(()=>process.exit(1))")
     try:
-        r = subprocess.run(["node", "-e", js, ADDR], cwd=REPO, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(
+            ["node", "--input-type=module", "-e", js, ADDR,
+             json.dumps(list(HTTPS_RPC_URLS))],
+            cwd=REPO, capture_output=True, text=True, timeout=90)
         return float(r.stdout.strip().splitlines()[-1])
     except Exception as e:
         log(f"balance check failed: {e}"); return None
@@ -1192,8 +1235,7 @@ def settled_spend_total():
     """Reader inference-spend total (85% miner share of settled escrow).
     None when unreadable: never guess a refill."""
     import urllib.request
-    for base in ("https://testnet-reader.flop.network",
-                 "https://testnet.flopscan.io"):
+    for base in READER_URLS:
         try:
             req = urllib.request.Request(
                 f"{base}/api/accounts/{ADDR}/inference-spend",
@@ -2513,22 +2555,27 @@ def finality_lag_blocks():
     Observed 2026-12-24: lag 97-100 blocks during a finality stall,
     guard refused at 78.7s finalized age, zero tx/fee.
     """
-    def rpc(method, params=None):
+    def rpc(url, method, params=None):
         req = urllib.request.Request(
-            "https://testnet.flop.network",
+            url,
             data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                              "params": params or []}).encode(),
             headers={"content-type": "application/json",
                      "user-agent": "flop-supervisor/1.0"})
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.load(r)["result"]
-    try:
-        fin = rpc("chain_getFinalizedHead")
-        finalized = int(rpc("chain_getHeader", [fin])["number"], 16)
-        head = int(rpc("chain_getHeader")["number"], 16)
-        return head - finalized
-    except Exception:
-        return None
+    for url in HTTPS_RPC_URLS:
+        try:
+            genesis = rpc(url, "chain_getBlockHash", [0])
+            if str(genesis).lower() != TESTNET_GENESIS:
+                continue
+            fin = rpc(url, "chain_getFinalizedHead")
+            finalized = int(rpc(url, "chain_getHeader", [fin])["number"], 16)
+            head = int(rpc(url, "chain_getHeader")["number"], 16)
+            return head - finalized
+        except Exception:
+            continue
+    return None
 
 def fetch_miners():
     # urllib berulang kena IncompleteRead dari flopmesh (teramati
@@ -2544,14 +2591,14 @@ def fetch_miners():
         try:
             r = subprocess.run(["curl", "-sS", "-m", "25", "--retry", "2",
                                 "-H", "user-agent: flop-supervisor/1.0",
-                                "https://flopmesh.com/api/miners?all=1"],
+                                FLOPMESH_MINERS_URL],
                                capture_output=True, text=True, timeout=60)
             if r.returncode == 0 and r.stdout.strip():
                 rows = json.loads(r.stdout).get("data", [])
         except Exception:
             pass
         if rows is None:
-            req = urllib.request.Request("https://flopmesh.com/api/miners?all=1",
+            req = urllib.request.Request(FLOPMESH_MINERS_URL,
                 headers={"user-agent": "flop-supervisor/1.0"})
             rows = json.load(urllib.request.urlopen(req, timeout=20)).get("data", [])
         rows = _enrich_miner_caps(rows)

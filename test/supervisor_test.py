@@ -248,7 +248,8 @@ class SupervisorStateTest(unittest.TestCase):
         # settled_spend_total (minor consistency audit, 2026-12-24).
         orig = self.sup.urllib.request.urlopen
         seen_headers = []
-        results = iter(["0xabc", {"number": "0x64"}, {"number": "0x69"}])
+        results = iter([self.sup.TESTNET_GENESIS, "0xabc",
+                        {"number": "0x64"}, {"number": "0x69"}])
         class FakeResp:
             def __enter__(self): return self
             def __exit__(self, *a): return False
@@ -261,7 +262,7 @@ class SupervisorStateTest(unittest.TestCase):
         self.sup.urllib.request.urlopen = fake_urlopen
         try:
             self.assertEqual(self.sup.finality_lag_blocks(), 5)
-            self.assertEqual(seen_headers, ["flop-supervisor/1.0"] * 3)
+            self.assertEqual(seen_headers, ["flop-supervisor/1.0"] * 4)
         finally:
             self.sup.urllib.request.urlopen = orig
         # Unreadable RPC must fail open to the SDK guard, not block.

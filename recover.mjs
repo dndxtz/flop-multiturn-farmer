@@ -9,17 +9,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { connectFlopApi } from '@flop-labs/sdk';
 import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady } from '@polkadot/util-crypto';
 import {
   debugLog, expandHome, formatFlop, getConfig, getFlagValue, getPassphrase,
   recoverDecision, toRawBigInt,
+  splitList,
 } from './lib/common.mjs';
+import { connectVerifiedRpc } from './lib/rpc.mjs';
 
 const argv = process.argv.slice(2);
 const config = getConfig();
-const RPC = getFlagValue(argv, '--rpc') || config.rpc;
+const RPCS = splitList(getFlagValue(argv, '--rpc') || config.rpcs.join(','));
 const READER = (getFlagValue(argv, '--reader') || config.reader).replace(/\/$/, '');
 const KEYSTORE = expandHome(getFlagValue(argv, '--keystore') || path.join(os.homedir(), '.flop', 'keystore.json'));
 const STATUS_ONLY = argv.includes('--status');
@@ -72,7 +73,11 @@ async function main() {
     pair.decodePkcs8(pass);
   }
 
-  const api = await connectFlopApi(RPC, undefined, { timeoutMs: 25_000 });
+  const { api, url: rpcUrl } = await connectVerifiedRpc(RPCS, {
+    timeoutMs: 25_000,
+    log: (line) => console.log(`   ${line}`),
+  });
+  console.log(`rpc   : ${rpcUrl}`);
   try {
     const blockNow = (await api.query.system.number()).toNumber();
     console.log(`block now    : ${blockNow}`);

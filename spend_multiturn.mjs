@@ -15,13 +15,13 @@ import path from 'node:path';
 import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
-import { connectFlopApi } from '@flop-labs/sdk';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
-import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
+import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
+import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision, terminalJournalRestoreState } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
@@ -353,19 +353,14 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
 }
 
 async function connectWithRetry() {
-  for (let i = 1; i <= 3; i++) {
-    for (const ep of RPCS) {
-      try {
-        const api = await connectFlopApi(ep, undefined, { timeoutMs: 20_000 });
-        console.log(`Connected to   : ${ep}`);
-        return api;
-      } catch (e) {
-        console.log(`   RPC ${ep} (${i}/3) failed: ${String(e.message).slice(0, 70)}`);
-      }
-    }
-    await sleep(4000);
-  }
-  throw new Error('Unable to connect to testnet RPC');
+  const connected = await connectVerifiedRpc(RPCS, {
+    log: (line) => console.log(`   ${line}`),
+  });
+  console.log(
+    `Connected to   : ${connected.url} chain=${connected.chain} ` +
+    `best=${connected.best} finalized=${connected.finalized} ` +
+    `lag=${connected.lag}`);
+  return connected.api;
 }
 
 async function getFreeBalanceRaw(api, address) {
@@ -535,7 +530,9 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     // finalized evidence proves opened/dead/unknown. Same hash, same
     // nonce, same era -- rebroadcast can never open a second channel.
     try {
-      openHttpsApi = await connectFlopApi(HTTPS_RPC, undefined, { timeoutMs: 20_000 });
+      openHttpsApi = (await connectVerifiedRpc(
+        rpcUrlsForScheme(RPCS, 'https'),
+        { log: (line) => console.log(`   ${line}`) })).api;
     } catch (e) {
       console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`);
     }
@@ -606,7 +603,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       throw openErr;
     }
     if (journal?.txHash) {
-      const ev = await gatherJournalEvidence(journal, rt.agentAddress, READERS);
+      const ev = await gatherJournalEvidence(journal, rt.agentAddress, READERS, RPCS);
       const jd = journalDecision({ journal, ...ev });
       console.log(`   [journal] outcome=${jd.outcome}${jd.reason ? ` (${jd.reason})` : ''}`);
       if (jd.outcome === 'dead') {
@@ -625,7 +622,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     console.log(`   Open outcome unconfirmed${txHash ? ` (tx ${txHash})` : ''} — reconciling before any further escrow...`);
     const rec = await reconcileOpen({
       txHash, beforeIds: preOpenIds ? [...preOpenIds] : null,
-      address: rt.agentAddress, readers: READERS,
+      address: rt.agentAddress, readers: READERS, rpcs: RPCS,
       log: (m) => console.log(m),
     });
     if (rec.outcome === 'not_opened') throw openErr;
@@ -1187,7 +1184,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   let httpsRt = null;
   const connectHttpsRt = async () => {
     if (httpsApi) await Promise.race([httpsApi.disconnect().catch(() => {}), sleep(2000)]);
-    httpsApi = await connectFlopApi(HTTPS_RPC, undefined, { timeoutMs: 20_000 });
+    httpsApi = (await connectVerifiedRpc(
+      rpcUrlsForScheme(RPCS, 'https'),
+      { log: (line) => console.log(`   ${line}`) })).api;
     httpsRt = await makeRt(httpsApi);
     return httpsRt;
   };
@@ -1541,7 +1540,7 @@ async function main() {
   }
   if (journal?.txHash && journal.address === address && !isTerminalJournal(journal) && !opts.clearPending) {
     console.log(`Open journal found (state=${journal.state}, tx ${journal.txHash}) — reconciling from chain...`);
-    const ev = await gatherJournalEvidence(journal, address, READERS);
+    const ev = await gatherJournalEvidence(journal, address, READERS, RPCS);
     const jd = journalDecision({ journal, ...ev });
     console.log(`[journal] outcome=${jd.outcome}${jd.reason ? ` (${jd.reason})` : ''}`);
     if (jd.outcome === 'dead') {
@@ -1582,7 +1581,7 @@ async function main() {
   if (savedPending?.txHash && savedPending.address === address && !opts.clearPending) {
     console.log(`Pending unreconciled open found (tx ${savedPending.txHash}, miner ${savedPending.miner}) — reconciling...`);
     const rec = await reconcileOpen({
-      txHash: savedPending.txHash, beforeIds: null, address, readers: READERS,
+      txHash: savedPending.txHash, beforeIds: null, address, readers: READERS, rpcs: RPCS,
       attempts: 4, log: (m) => console.log(m),
     });
     if (rec.outcome === 'not_opened') {
