@@ -515,14 +515,6 @@ SLOT_ESCROW_TARGET_MIN_FINISH_TIER = _parse_bounded_int_env(
 SLOT_ESCROW_TARGET_DURATION = _parse_bounded_int_env(
     os.environ, "FLOP_SLOT_ESCROW_TARGET_DURATION", 0, 180, 7200)
 SLOT_ESCROW_TARGET_STOP_LOSS_FAILURES = 2
-SLOT_OPERATOR_FILTERS = tuple(
-    part.strip().lower()
-    for part in os.environ.get("FLOP_SLOT_OPERATOR_FILTERS", "").split(",")
-    if part.strip() or "," in os.environ.get("FLOP_SLOT_OPERATOR_FILTERS", ""))
-def slot_operator_filter(slot):
-    if 0 <= int(slot) < len(SLOT_OPERATOR_FILTERS):
-        return SLOT_OPERATOR_FILTERS[int(slot)]
-    return ""
 TERMINAL_FAIL_STATES = ("expired-open", "close-unknown",
                         "closed-unverified", "retired-cap0",
                         "retired-session")
@@ -2310,8 +2302,7 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     return 0 if session_failed else 1
 
 def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
-                       exclude_operators=(), escrow_target=0.0,
-                       only_operator=""):
+                       exclude_operators=(), escrow_target=0.0):
     """Pilih tier+pool berdasarkan efisiensi lintas tier.
 
     Return (tier, pool_terurut, tier_kosong, voucher_floor_used).
@@ -2378,9 +2369,6 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
                     not in excluded_miners
                     and str(m.get("operator") or "").lower()
                     not in excluded_ops
-                    and (not only_operator
-                         or str(m.get("operator") or "").lower()
-                         == only_operator)
                     and miner_passes_gate(
                         m, tier, banned, outcomes,
                         min_voucher_est=floor,
@@ -3721,8 +3709,7 @@ def worker(slot):
                     data, scan_tiers, banned,
                     exclude_miners=reserved_miners,
                     exclude_operators=reserved_ops,
-                    escrow_target=escrow_target,
-                    only_operator=slot_operator_filter(slot))
+                    escrow_target=escrow_target)
                 ready = [m for m in data if m.get("ready") and not m.get("gasPaused")]
                 lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
                 if tier is None:
