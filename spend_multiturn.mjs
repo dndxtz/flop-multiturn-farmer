@@ -1765,8 +1765,8 @@ async function main() {
           plan.plannedEscrow < Math.max(0, Number(opts.minPlannedEscrow) || 0) ||
           (opts.escrowTarget > 0 &&
             (Math.abs(plan.plannedEscrow - opts.escrowTarget) > 1e-9 ||
-             effDur < 2400 ||
-             minerFinishTier({ ...fr, miner: target.miner }, outcomes) < 3)) ||
+             effDur < opts.escrowTargetDuration ||
+             minerFinishTier({ ...fr, miner: target.miner }, outcomes) < opts.escrowTargetMinFinishTier)) ||
           (!opts.escrowTarget && plan.plannedEscrow >= 1.10 &&
             effDur < 3600 &&
             !(gatePlan.turns >= 16 && gatePlan.voucherEstimate >= 0.30))) {

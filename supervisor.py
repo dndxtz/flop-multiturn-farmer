@@ -2749,6 +2749,10 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             "--min-planned-escrow", str(max(
                 MIN_PLANNED_ESCROW, float(escrow_target or 0))),
             "--escrow-target", str(float(escrow_target or 0)),
+            "--escrow-target-duration",
+            str(SLOT_ESCROW_TARGET_DURATION),
+            "--escrow-target-min-finish-tier",
+            str(SLOT_ESCROW_TARGET_MIN_FINISH_TIER),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
 def journal_escrow(slot):
