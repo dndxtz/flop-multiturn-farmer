@@ -1034,6 +1034,7 @@ def parse_spend(text):
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
         "endpointUnreachable": "endpoint unreachable" in text.lower(),
+        "capacityFullyReserved": "capacity reservation fully_reserved" in text,
         "noMiners": "No ready miners" in text,
         # Expired-resume park evidence (2026-12-25 w0/w1: Open past
         # openedAt+maxDuration, /session/info 401 every 60s for
@@ -3942,7 +3943,8 @@ def worker(slot):
                 time.sleep(180); continue
             if r.get("strictMinerFailed") or (
                     r.get("allMinersFailed")
-                    and r.get("endpointUnreachable")):
+                    and (r.get("endpointUnreachable")
+                         or r.get("capacityFullyReserved"))):
                 # Pick flapped out of the gate, or its endpoint was
                 # unreachable, before any signature: no escrow moved,
                 # not a channel failure. But the directory still
