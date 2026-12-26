@@ -100,6 +100,10 @@ Configuration is via environment variables — fill in your own:
                          require (default: 8). A fast miner runs
                          toward 40 turns while a slow miner brakes
                          near the floor and settles safely.
+  FLOP_CLOSE_MARGIN_BLOCKS
+                         base close-margin window in blocks
+                         (default: 1200; lower values open the
+                         allowance gate but leave less close time)
 Individual paths can also be overridden: FLOP_FARM_LOG,
 FLOP_SUPERVISOR_LOG, FLOP_SEGMENT_DIR, FLOP_SUPERVISOR_STATE,
 FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
@@ -234,6 +238,24 @@ def parse_turns_env(env):
     return max_turns, min_turns
 
 TURNS, MIN_TURNS = parse_turns_env(os.environ)
+def parse_close_margin_env(env):
+    """Base close margin. Default 1200 is the safe recipe; an
+    operator may deliberately lower it to adapt to a thin pool,
+    accepting less time for cooperative close. Invalid values
+    refuse to start."""
+    raw = env.get("FLOP_CLOSE_MARGIN_BLOCKS")
+    if raw is None or str(raw).strip() == "":
+        return 1200
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise SystemExit(
+            f"FLOP_CLOSE_MARGIN_BLOCKS must be an integer 0..2000, got: {raw!r}")
+    if str(value) != str(raw).strip() or not 0 <= value <= 2000:
+        raise SystemExit(
+            f"FLOP_CLOSE_MARGIN_BLOCKS must be an integer 0..2000, got: {raw!r}")
+    return value
+CLOSE_MARGIN_BLOCKS = parse_close_margin_env(os.environ)
 def parse_open_transport_env(env):
     """Open era/tip for congested pools. Era 64/tip 0 died unincluded
     repeatedly at ~5k pending extrinsics (2026-12-24); era 256 + tip
@@ -476,12 +498,11 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--prompt-mode", PROMPT_MODE,
               "--max-duration", "3600", "--min-duration", "1800",
               "--max-parallel", str(MAX_PARALLEL),
-              "--target-gn", str(GN_TARGET), "--close-margin-blocks", "1200",
+              "--target-gn", str(GN_TARGET), "--close-margin-blocks", str(CLOSE_MARGIN_BLOCKS),
               "--min-voucher-est", str(MIN_VOUCHER_EST),
               "--min-planned-escrow", str(MIN_PLANNED_ESCROW),
               "--open-era-period", str(OPEN_ERA_PERIOD),
               "--open-tip-flop", OPEN_TIP_FLOP]
-CLOSE_MARGIN_BLOCKS = 1200  # allowance must land before this window; raised after a 900-margin channel expired during close/RPC/restart delays (2026-12-26)
 # Parallel3 failure 2026-12-25: a 39-turn escrow-1.18 channel on a
 # 2400-block window had allowance satisfied with ~1236 blocks left,
 # then a hung close delivery + repeated machine restarts consumed
@@ -2194,7 +2215,7 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
         # Gate: at least 4 substantive turns of THIS model fit the
         # allowance window, or the old 16-turn Gn target passes.
         eff_dur = min(max_dur, 3600)
-        # Allowance entry check at the base 1200 margin; _job_efficiency
+        # Allowance entry check at the configured base margin; _job_efficiency
         # replans with 1800 only when PLANNED escrow reaches 1.18.
         allowance_gn = allowance_cap_estimate(m, outcomes, "conservative") * max(
             0, eff_dur - CLOSE_MARGIN_BLOCKS)
@@ -2698,7 +2719,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             str(SLOT_ESCROW_TARGET_DURATION if escrow_target else 1800),
               "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(QUALITY_TARGET_TURNS * GN_PER_TURN),
-            # Base margin 1200: --escrow is a ceiling, spend sizes
+            # Base margin: --escrow is a ceiling, spend sizes
             # escrow to the job and upgrades to the 1800 buffer at
             # signing only when planned escrow reaches 1.18.
             "--close-margin-blocks", str(CLOSE_MARGIN_BLOCKS),

@@ -418,6 +418,12 @@ class SupervisorStateTest(unittest.TestCase):
             self.sup.parse_open_transport_env({"FLOP_OPEN_ERA_PERIOD": "100"})
         with self.assertRaises(SystemExit):
             self.sup.parse_open_transport_env({"FLOP_OPEN_TIP_FLOP": "3"})
+        self.assertEqual(self.sup.parse_close_margin_env({}), 1200)
+        self.assertEqual(self.sup.parse_close_margin_env(
+            {"FLOP_CLOSE_MARGIN_BLOCKS": "650"}), 650)
+        with self.assertRaises(SystemExit):
+            self.sup.parse_close_margin_env(
+                {"FLOP_CLOSE_MARGIN_BLOCKS": "2001"})
 
     def test_spend_args_carry_adaptive_turns_min_gate(self):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
