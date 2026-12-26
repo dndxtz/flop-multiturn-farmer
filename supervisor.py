@@ -104,6 +104,10 @@ Configuration is via environment variables — fill in your own:
                          base close-margin window in blocks
                          (default: 1200; lower values open the
                          allowance gate but leave less close time)
+  FLOP_SLOT_ESCROW_TARGET_MIN_FINISH_TIER
+                         target-slot history floor (default: 3)
+  FLOP_SLOT_ESCROW_TARGET_DURATION
+                         target-slot duration floor (default: 2400)
 Individual paths can also be overridden: FLOP_FARM_LOG,
 FLOP_SUPERVISOR_LOG, FLOP_SEGMENT_DIR, FLOP_SUPERVISOR_STATE,
 FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
@@ -578,8 +582,21 @@ MIN_CHANNEL_DURATION = 1800  # short windows expire before cooperative close (20
 UNKNOWN_MINER_MAX_ESCROW = 0.8
 ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
     "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
-SLOT_ESCROW_TARGET_MIN_FINISH_TIER = 3
-SLOT_ESCROW_TARGET_DURATION = 2400
+def _parse_bounded_int_env(env, name, default, low, high):
+    raw = env.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise SystemExit(f"{name} must be an integer {low}..{high}, got: {raw!r}")
+    if str(value) != str(raw).strip() or not low <= value <= high:
+        raise SystemExit(f"{name} must be an integer {low}..{high}, got: {raw!r}")
+    return value
+SLOT_ESCROW_TARGET_MIN_FINISH_TIER = _parse_bounded_int_env(
+    os.environ, "FLOP_SLOT_ESCROW_TARGET_MIN_FINISH_TIER", 3, 0, 4)
+SLOT_ESCROW_TARGET_DURATION = _parse_bounded_int_env(
+    os.environ, "FLOP_SLOT_ESCROW_TARGET_DURATION", 2400, 1800, 3600)
 SLOT_ESCROW_TARGET_STOP_LOSS_FAILURES = 2
 TERMINAL_FAIL_STATES = ("expired-open", "close-unknown",
                         "closed-unverified", "retired-cap0",

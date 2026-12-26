@@ -424,6 +424,11 @@ class SupervisorStateTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.sup.parse_close_margin_env(
                 {"FLOP_CLOSE_MARGIN_BLOCKS": "2001"})
+        self.assertEqual(self.sup._parse_bounded_int_env(
+            {}, "FLOP_SLOT_ESCROW_TARGET_MIN_FINISH_TIER", 3, 0, 4), 3)
+        self.assertEqual(self.sup._parse_bounded_int_env(
+            {"FLOP_SLOT_ESCROW_TARGET_DURATION": "1800"},
+            "FLOP_SLOT_ESCROW_TARGET_DURATION", 2400, 1800, 3600), 1800)
 
     def test_spend_args_carry_adaptive_turns_min_gate(self):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
