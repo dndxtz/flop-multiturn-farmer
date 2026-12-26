@@ -447,7 +447,9 @@ def _env_list(env, names, default):
 
 RPC_URLS = _env_list(
     os.environ, ("FLOP_RPC_URLS", "FLOP_RPC_URL"), DEFAULT_RPC_URLS)
-HTTPS_RPC_URLS = tuple(u for u in RPC_URLS if u.startswith("https://"))
+HTTPS_RPC_URLS = tuple(u for u in RPC_URLS if u.startswith("https://")) or tuple(
+    "https://" + u[len("wss://"):] for u in RPC_URLS
+    if u.startswith("wss://"))
 READER_URLS = _env_list(
     os.environ, ("FLOP_READER_URLS", "FLOP_READER_URL"),
     ("https://testnet-reader.flop.network",

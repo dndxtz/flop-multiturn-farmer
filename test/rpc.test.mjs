@@ -87,3 +87,16 @@ test('stale finalized provider is skipped', async () => {
   });
   assert.equal(connected.url, 'https://fresh.example');
 });
+
+test('single wss RPC derives HTTPS counterpart and vice versa', () => {
+  assert.deepEqual(
+    rpcUrlsForScheme(['wss://only.example'], 'https'),
+    ['https://only.example']);
+  assert.deepEqual(
+    rpcUrlsForScheme(['https://only.example'], 'wss'),
+    ['wss://only.example']);
+  assert.deepEqual(
+    rpcUrlsForScheme(
+      ['wss://a.example', 'https://b.example'], 'https'),
+    ['https://b.example']);
+});
