@@ -69,6 +69,25 @@ Configuration is via environment variables — fill in your own:
                          optional planned-escrow floor (default: 0,
                          disabled; set 1.0 to require each new
                          channel to lock at least 1.0 FLOP escrow)
+  FLOP_SLOT_ESCROW_TARGETS
+                         optional per-slot exact planned-escrow
+                         targets, comma-separated by slot (default:
+                         disabled; ",,2.0" makes only slot 2 lock
+                         exactly 2.0 FLOP while other slots keep
+                         the normal tiers). Target slots require a
+                         3600 duration and finishTier >= 3, never
+                         fall back to a lower tier, and stop after
+                         two consecutive terminal failures.
+  FLOP_FLOPSCAN_SHADOW   log-only Flopscan similar-escrow and
+                         typical-Gn/pace evidence for shortlisted
+                         miners (default: 1; set 0 to disable).
+                         It never affects gate, ranking, or picks.
+  FLOP_FLOPSCAN_URL      Flopscan base URL for shadow mode
+                         (default: https://testnet.flopscan.io)
+  FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS
+                         per-miner shadow cache TTL (default: 600)
+  FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS
+                         per-miner shadow fetch timeout (default: 4)
   FLOP_TURNS             maximum turns per channel (default: 40;
                          allowance/window/tariff brakes stop
                          weaker channels earlier)
@@ -83,6 +102,7 @@ FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
 Testnet only. The passphrase never leaves this machine: it is read
 from your local file and fed to child processes over stdin.
 """
+import concurrent.futures
 import functools, json, math, os, re, subprocess, threading, time, urllib.request
 try:
     import fcntl  # POSIX only; supervisor lock needs it
@@ -314,6 +334,91 @@ def parse_min_planned_escrow_env(env):
 
 MIN_PLANNED_ESCROW = parse_min_planned_escrow_env(os.environ)
 
+
+def parse_slot_escrow_targets_env(env, max_parallel, min_planned_escrow=0.0):
+    """Per-slot exact escrow targets; default disabled.
+
+    Empty entries keep the normal tier profile for that slot. A
+    positive entry is an exact planned-escrow test profile, not a
+    ceiling: supervisor planning and spend pre-sign both force the
+    planned escrow to that amount. Invalid shapes refuse to start
+    so a typo cannot silently turn every slot into a large bet.
+    """
+    raw = env.get("FLOP_SLOT_ESCROW_TARGETS")
+    if raw is None or str(raw).strip() == "":
+        return tuple(0.0 for _ in range(max_parallel))
+    parts = str(raw).split(",")
+    if len(parts) > max_parallel:
+        raise SystemExit(
+            "FLOP_SLOT_ESCROW_TARGETS must have at most "
+            f"{max_parallel} comma-separated entries, got: {raw!r}")
+    targets = []
+    for part in parts:
+        text = part.strip()
+        if text == "":
+            targets.append(0.0)
+            continue
+        try:
+            value = float(text)
+        except ValueError:
+            raise SystemExit(
+                "FLOP_SLOT_ESCROW_TARGETS entries must be numbers "
+                f"0..10, got: {raw!r}")
+        if not 0 <= value <= 10:
+            raise SystemExit(
+                "FLOP_SLOT_ESCROW_TARGETS entries must be numbers "
+                f"0..10, got: {raw!r}")
+        if 0 < value < float(min_planned_escrow or 0):
+            raise SystemExit(
+                "FLOP_SLOT_ESCROW_TARGETS positive entries must be "
+                "at least FLOP_MIN_PLANNED_ESCROW")
+        targets.append(value)
+    return tuple(targets + [0.0] * (max_parallel - len(targets)))
+
+
+SLOT_ESCROW_TARGETS = parse_slot_escrow_targets_env(
+    os.environ, MAX_PARALLEL, MIN_PLANNED_ESCROW)
+
+
+def parse_flopscan_shadow_env(env):
+    """Log-only Flopscan shadow configuration.
+
+    Shadow mode is on by default because it is fail-soft, cached,
+    timeout-bounded, and cannot affect gate/ranking/picks. Invalid
+    values refuse to start rather than silently changing behavior.
+    """
+    raw_enabled = str(env.get("FLOP_FLOPSCAN_SHADOW") or "1").strip()
+    if raw_enabled not in ("0", "1"):
+        raise SystemExit(
+            f"FLOP_FLOPSCAN_SHADOW must be 0 or 1, got: {raw_enabled!r}")
+    base_url = str(env.get("FLOP_FLOPSCAN_URL")
+                   or "https://testnet.flopscan.io").strip().rstrip("/")
+    if not base_url.startswith(("https://", "http://")):
+        raise SystemExit(
+            f"FLOP_FLOPSCAN_URL must be an http(s) URL, got: {base_url!r}")
+    def _bounded(name, default, low, high):
+        raw = str(env.get(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            raise SystemExit(f"{name} must be a number {low}..{high}, got: {raw!r}")
+        if not low <= value <= high:
+            raise SystemExit(f"{name} must be a number {low}..{high}, got: {raw!r}")
+        return value
+    return {
+        "enabled": raw_enabled == "1",
+        "baseUrl": base_url,
+        "cacheSeconds": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS", 600, 60, 1800),
+        "timeoutSeconds": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS", 4, 1, 10),
+    }
+
+
+FLOPSCAN_SHADOW = parse_flopscan_shadow_env(os.environ)
+
 GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
 # Miner gate quality target: at least 16 turns of allowance potential.
 # Gating only on MIN_TURNS (8) traps the farm in the cheapest tier even
@@ -409,6 +514,9 @@ MIN_CHANNEL_DURATION = 1800  # short windows expire before cooperative close (20
 UNKNOWN_MINER_MAX_ESCROW = 0.8
 ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
     "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
+SLOT_ESCROW_TARGET_MIN_FINISH_TIER = 3
+SLOT_ESCROW_TARGET_DURATION = 3600
+SLOT_ESCROW_TARGET_STOP_LOSS_FAILURES = 2
 TERMINAL_FAIL_STATES = ("expired-open", "close-unknown",
                         "closed-unverified", "retired-cap0",
                         "retired-session")
@@ -681,6 +789,90 @@ def save_state(st):
         with open(tmp, "w") as f:
             json.dump(st, f, indent=1); f.flush(); os.fsync(f.fileno())
         os.replace(tmp, STATE)
+def configured_slot_escrow_target(slot):
+    try:
+        return float(SLOT_ESCROW_TARGETS[int(slot)])
+    except Exception:
+        return 0.0
+
+
+def slot_escrow_target_state(slot, state=None):
+    state = load_state() if state is None else state
+    entries = state.get("slotEscrowTargetStopLoss") or {}
+    entry = entries.get(str(slot)) if isinstance(entries, dict) else None
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def active_slot_escrow_target(slot, state=None):
+    """Exact target for a new open, or 0 when disabled/stop-loss hit."""
+    target = configured_slot_escrow_target(slot)
+    if target <= 0:
+        return 0.0
+    if slot_escrow_target_state(slot, state).get("disabled"):
+        return 0.0
+    return target
+
+
+def record_slot_escrow_outcome(slot, escrow, settled, channel_id=None,
+                               reason="", now_ts=None):
+    """Persist the target-slot stop-loss counter.
+
+    Only terminal outcomes for a channel that actually locked the
+    configured target count. Success resets the streak; two
+    consecutive terminal failures disable only that slot's target
+    profile (the slot then returns to normal tiers). Channel-id
+    dedupe makes supervisor restarts safe.
+    """
+    target = configured_slot_escrow_target(slot)
+    try:
+        locked = float(escrow or 0)
+    except Exception:
+        locked = 0.0
+    if target <= 0 or locked + 1e-9 < target:
+        return False
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    changed = False
+    disabled_now = False
+    with state_lock:
+        st = load_state()
+        entries = st.get("slotEscrowTargetStopLoss")
+        if not isinstance(entries, dict):
+            entries = {}
+        entry = entries.get(str(slot))
+        if not isinstance(entry, dict):
+            entry = {}
+        if channel_id and entry.get("lastChannelId") == channel_id:
+            return bool(entry.get("disabled"))
+        failures = int(entry.get("consecutiveFailures") or 0)
+        if settled:
+            failures = 0
+            disabled = False
+        else:
+            failures += 1
+            disabled = failures >= SLOT_ESCROW_TARGET_STOP_LOSS_FAILURES
+            disabled_now = disabled and not entry.get("disabled")
+        entries[str(slot)] = {
+            "target": target,
+            "consecutiveFailures": failures,
+            "disabled": disabled,
+            "lastChannelId": channel_id,
+            "lastOutcome": "settled" if settled else "failed",
+            "lastReason": str(reason or ""),
+            "lastOutcomeAt": now_ts,
+        }
+        st["slotEscrowTargetStopLoss"] = entries
+        save_state(st)
+        changed = True
+    if changed:
+        log(f"w{slot} escrow-target outcome target={target} "
+            f"escrow={locked} settled={str(bool(settled)).lower()} "
+            f"consecutiveFailures={failures} "
+            f"disabled={str(disabled).lower()}"
+            + ("; stop-loss reached, slot returns to normal tiers"
+               if disabled_now else ""))
+    return disabled
+
+
 def metric(rec):
     rec["at"] = now()
     with log_lock:
@@ -1665,7 +1857,8 @@ def adaptive_outcome_probability(m, outcomes=None, now_ms=None):
     return {"pServe": p_serve, "pClose": p_close,
             "pSuccess": p_serve * p_close, **acc}
 
-def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
+def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None,
+                    escrow_target=0.0):
     """Expected voucher per (planned escrow+open fee) per
     allowance-hour. `tier` is a CEILING, not the amount locked:
     escrow is job-sized (job_sized_escrow) from the turns that fit
@@ -1680,7 +1873,9 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
             "expectedVoucherPerCapital": 0.0,
             "expectedVoucherPerHour": 0.0, "cycleNetEstimate": 0.0,
             "sustainabilityFactor": 0.0, "capitalEstimate": 0.0,
-            "disproportionateMinEscrow": False, "evGateOk": False}
+            "disproportionateMinEscrow": False, "evGateOk": False,
+            "escrowTarget": float(escrow_target or 0),
+            "targetForced": False, "refillUnlock": 0.0}
     try:
         gn_turn = _gn_per_turn(m.get("model"))
         cap_est = allowance_cap_estimate(m, outcomes, ratio_mode)
@@ -1688,6 +1883,9 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
         if not gn_turn or cap_est <= 0 or eff_dur < MIN_CHANNEL_DURATION:
             return zero
         min_escrow = float(m.get("minEscrowFlop", 9))
+        escrow_target = max(0.0, float(escrow_target or 0))
+        if escrow_target > float(tier) + 1e-9:
+            return zero
         def plan_at(margin):
             allowance_gn = cap_est * max(0, eff_dur - margin)
             turns = min(TURNS, int(allowance_gn // gn_turn))
@@ -1701,6 +1899,12 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
             planned = job_sized_escrow(potential, min_escrow, float(tier))
             if planned is None:
                 return None
+            if escrow_target:
+                # Exact test profile: a voucher-0.73 job normally
+                # sizes to escrow 1.0; the target slot deliberately
+                # locks 2.0 for refill economics. Voucher potential
+                # itself does not change.
+                planned = escrow_target
             # Tariff brake: payable stops at 75% of planned escrow.
             # Turns beyond the brake mint nothing, so plan/voucher/
             # allowance wait stop there (mirror servingJobPlan).
@@ -1715,6 +1919,8 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
                     potential, min_escrow, float(tier))
                 if planned is None:
                     return None
+                if escrow_target:
+                    planned = escrow_target
             return {"turns": turns, "aggregate": aggregate,
                     "voucherPotential": potential,
                     "plannedEscrow": planned, "margin": margin}
@@ -1764,7 +1970,17 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
              < ADAPTIVE_DISPROPORTIONATE_VOUCHER_RATIO)
             or capital_multiple
             > ADAPTIVE_DISPROPORTIONATE_CAPITAL_MULTIPLE))
-        ev_gate_ok = (not disproportionate) or (
+        target_forced = bool(escrow_target and planned > sized_escrow + 1e-9)
+        target_disproportionate = bool(target_forced and (
+            voucher / planned < ADAPTIVE_DISPROPORTIONATE_VOUCHER_RATIO
+            or capital_multiple
+            > ADAPTIVE_DISPROPORTIONATE_CAPITAL_MULTIPLE))
+        # A deliberate escrow-2 test is not rejected merely for
+        # voucher/escrow ratio: capital, refill, and cycle net are
+        # priced above. Only a truly lopsided target job needs the
+        # same proven pSuccess/EV evidence as minEscrow forcing.
+        ev_gate_ok = (not disproportionate
+                      and not target_disproportionate) or (
             adaptive["pSuccess"]
             >= ADAPTIVE_DISPROPORTIONATE_MIN_P_SUCCESS
             and ev_per_capital
@@ -1783,6 +1999,10 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
                 "sizedEscrow": sized_escrow,
                 "minEscrowBinds": min_escrow_binds,
                 "disproportionateMinEscrow": disproportionate,
+                "escrowTarget": escrow_target,
+                "targetForced": target_forced,
+                "targetDisproportionate": target_disproportionate,
+                "refillUnlock": 2 * planned,
                 "evGateOk": ev_gate_ok,
                 "feeEstimate": fee_est, "tipEstimate": tip_est,
                 "capitalEstimate": capital,
@@ -1798,7 +2018,8 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None):
     except Exception:
         return zero
 
-def canonical_job_plan(m, tier, outcomes=None, now_ms=None):
+def canonical_job_plan(m, tier, outcomes=None, now_ms=None,
+                       escrow_target=0.0):
     """One job, two historical-snapshot views.
 
     Expected (median currentCap/snapshotCap ratio) prices ranking
@@ -1809,9 +2030,11 @@ def canonical_job_plan(m, tier, outcomes=None, now_ms=None):
     no second snapshot database is needed.
     """
     expected = _job_efficiency(m, tier, outcomes, ratio_mode="expected",
-                               now_ms=now_ms)
+                               now_ms=now_ms,
+                               escrow_target=escrow_target)
     gate = _job_efficiency(m, tier, outcomes, ratio_mode="conservative",
-                           now_ms=now_ms)
+                           now_ms=now_ms,
+                           escrow_target=escrow_target)
     if not expected.get("plannedEscrow") or not gate.get("plannedEscrow"):
         return None
     return {"expected": expected, "gate": gate,
@@ -1821,7 +2044,7 @@ def canonical_job_plan(m, tier, outcomes=None, now_ms=None):
             "rankingScore": expected["score"]}
 
 def miner_passes_gate(m, tier, banned=(), outcomes=None,
-                      min_voucher_est=None):
+                      min_voucher_est=None, escrow_target=0.0):
     """Gate penuh satu miner untuk satu tier escrow at a voucher
     floor (default first-pass MIN_VOUCHER_EST; select_escrow_tier
     retries the same scan at fallback 0.09 only when nothing
@@ -1868,6 +2091,14 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
         max_dur = int(m.get("maxDurationSeconds", 0))
         if max_dur < MIN_CHANNEL_DURATION:
             return False
+        if escrow_target and max_dur < SLOT_ESCROW_TARGET_DURATION:
+            return False
+        if escrow_target and miner_finish_tier(m, outcomes) < \
+                SLOT_ESCROW_TARGET_MIN_FINISH_TIER:
+            # A deliberate large-escrow test needs our own miner or
+            # operator cooperative-settle history, not merely a
+            # directory-credited or unknown miner.
+            return False
         max_turns = m.get("maxTurns")
         if max_turns is not None and int(max_turns) < 4:
             return False
@@ -1889,7 +2120,8 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
             return False
         floor = MIN_VOUCHER_EST if min_voucher_est is None \
             else float(min_voucher_est)
-        job = _job_efficiency(m, tier, outcomes, ratio_mode="conservative")
+        job = _job_efficiency(m, tier, outcomes, ratio_mode="conservative",
+                              escrow_target=escrow_target)
         if floor > 0 and not job.get("evGateOk"):
             # Disproportionate minEscrow-forced capital without
             # proven adaptive success: the 0.09 fallback admits
@@ -1898,6 +2130,9 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
         if floor > 0 and job["voucher"] < FALLBACK_MIN_VOUCHER_EST:
             return False
         if (job.get("plannedEscrow") or 0) < MIN_PLANNED_ESCROW:
+            return False
+        if escrow_target and abs(
+                (job.get("plannedEscrow") or 0) - escrow_target) > 1e-9:
             return False
         if (job.get("plannedEscrow") or 0) >= HIGH_ESCROW_THRESHOLD and eff_dur < 3600:
             # Short high-escrow window: the 1800-block close buffer
@@ -1991,7 +2226,7 @@ def miner_finish_tier(m, outcomes=None, now_ms=None):
     return 0 if session_failed else 1
 
 def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
-                       exclude_operators=()):
+                       exclude_operators=(), escrow_target=0.0):
     """Pilih tier+pool berdasarkan efisiensi lintas tier.
 
     Return (tier, pool_terurut, tier_kosong, voucher_floor_used).
@@ -2011,8 +2246,8 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
         # risk). Directory hint is tiebreak only
         # inside a 1% score band, after finish tier. Mirror
         # filterAndRankMiners sort in lib/common.mjs.
-        score_a = _job_efficiency(a, tier, outcomes)["score"]
-        score_b = _job_efficiency(b, tier, outcomes)["score"]
+        score_a = _job_efficiency(a, tier, outcomes, escrow_target=escrow_target)["score"]
+        score_b = _job_efficiency(b, tier, outcomes, escrow_target=escrow_target)["score"]
         # 1% log buckets keep the comparator transitive in big
         # pools: same bucket = efficiency tie for ft/hint.
         def _bucket(score):
@@ -2058,8 +2293,10 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
                     not in excluded_miners
                     and str(m.get("operator") or "").lower()
                     not in excluded_ops
-                    and miner_passes_gate(m, tier, banned, outcomes,
-                                          min_voucher_est=floor)]
+                    and miner_passes_gate(
+                        m, tier, banned, outcomes,
+                        min_voucher_est=floor,
+                        escrow_target=escrow_target)]
             # Recent session/close failure and operator ack
             # cooldown (tier <= 0) never enter the pool, even if
             # they are the only gate-passers: idle beats a proven
@@ -2075,7 +2312,9 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
                 # Fallback small jobs plan well under the cap.
                 pool = [m for m in pool
                         if miner_finish_tier(m, outcomes) >= 2
-                        or (_job_efficiency(m, tier, outcomes)
+                        or (_job_efficiency(
+                                m, tier, outcomes,
+                                escrow_target=escrow_target)
                             .get("plannedEscrow") or 9)
                         <= UNKNOWN_MINER_MAX_ESCROW]
             if not pool:
@@ -2085,12 +2324,16 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
                 lambda a, b, _t=tier: _rank_cmp(a, b, _t)))
             best = pool[0]
             candidates.append({
-                "score": _job_efficiency(best, tier, outcomes)["score"],
+                "score": _job_efficiency(
+                    best, tier, outcomes,
+                    escrow_target=escrow_target)["score"],
                 "tier": tier, "pool": pool,
             })
         return candidates, empty
     floors = [MIN_VOUCHER_EST]
-    if MIN_VOUCHER_EST > FALLBACK_MIN_VOUCHER_EST:
+    # Target profile keeps the configured voucher floor; it does
+    # not quietly fall back to a smaller job to fill the slot.
+    if not escrow_target and MIN_VOUCHER_EST > FALLBACK_MIN_VOUCHER_EST:
         floors.append(FALLBACK_MIN_VOUCHER_EST)
     candidates, empty, floor_used = [], [], floors[-1]
     for floor in floors:
@@ -2119,7 +2362,8 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     skipped = [t for t in tiers if t < tier and t in empty]
     return tier, pool, skipped, floor_used
 
-def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None):
+def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None,
+                             escrow_target=0.0):
     """Sequential funnel at the highest tier considered, so an idle
     scan logs WHY qualifying=0 instead of a blind count (P0 audit:
     pool saturation vs calibration vs voucher floor need different
@@ -2153,21 +2397,32 @@ def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None):
             if int(m.get("maxDurationSeconds", 0)) < MIN_CHANNEL_DURATION or \
                     (m.get("maxTurns") is not None and int(m.get("maxTurns")) < 4):
                 bump("duration_turns"); continue
+            if escrow_target and int(m.get("maxDurationSeconds", 0)) < \
+                    SLOT_ESCROW_TARGET_DURATION:
+                bump("target_duration"); continue
+            if escrow_target and miner_finish_tier(m, outcomes) < \
+                    SLOT_ESCROW_TARGET_MIN_FINISH_TIER:
+                bump("target_history"); continue
             # Breakdown reflects the loosest pass that could
             # serve (the fallback floor), so pass counts match
             # the two-pass select; calibration/queue counts
             # unchanged.
-            breakdown_floor = (min(MIN_VOUCHER_EST,
+            breakdown_floor = (MIN_VOUCHER_EST if escrow_target else
+                               min(MIN_VOUCHER_EST,
                                    FALLBACK_MIN_VOUCHER_EST)
                                if MIN_VOUCHER_EST > 0 else 0)
-            if not miner_passes_gate(m, tier, banned, outcomes,
-                                     min_voucher_est=breakdown_floor):
+            if not miner_passes_gate(
+                    m, tier, banned, outcomes,
+                    min_voucher_est=breakdown_floor,
+                    escrow_target=escrow_target):
                 bump("allowance_voucher"); continue
             ft = miner_finish_tier(m, outcomes)
             if ft < 1:
                 bump("finish_tier"); continue
             if (not ALLOW_UNKNOWN_HIGH_ESCROW and ft < 2
-                    and (_job_efficiency(m, tier, outcomes)
+                    and (_job_efficiency(
+                            m, tier, outcomes,
+                            escrow_target=escrow_target)
                          .get("plannedEscrow") or 9)
                     > UNKNOWN_MINER_MAX_ESCROW):
                 bump("unknown_high_escrow"); continue
@@ -2221,10 +2476,12 @@ def _enrich_miner_caps(rows):
                     and free >= SERVING_MIN_FREE_SLOTS
                     and in_progress / max(1, in_progress + free) <= SERVING_MAX_UTILISATION
                     and int(m.get("maxDurationSeconds", 0)) >= 1200
-                    and float(m.get("minEscrowFlop", 9)) <= ESCROW_TIERS[-1])
+                    and float(m.get("minEscrowFlop", 9)) <= max(
+                        ESCROW_TIERS[-1], max(SLOT_ESCROW_TARGETS)))
         if not any(_candidate(m) for m in rows):
             return rows
-        payload = json.dumps({"rows": rows, "maxEscrow": ESCROW_TIERS[-1],
+        payload = json.dumps({"rows": rows, "maxEscrow": max(
+            ESCROW_TIERS[-1], max(SLOT_ESCROW_TARGETS)),
                               "minDuration": 1200,
                               "selfMiner": ADDR})
         r = subprocess.run(["node", "lib/miner_caps.mjs"], cwd=REPO,
@@ -2298,7 +2555,7 @@ def fetch_miners():
         return rows
 
 def spend_args(escrow=None, max_turns=None, min_turns=None,
-               min_voucher_est=None):
+               min_voucher_est=None, escrow_target=0.0):
     if escrow is None:
         escrow = ESCROW_TIERS[0]
     max_turns = TURNS if max_turns is None else max_turns
@@ -2307,7 +2564,8 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             "--min-turns", str(min_turns), "--max-tokens", "8",
             "--max-fee", "105", "--safe-blocks", "1500",
             "--prompt-tokens", "31000", "--repeat-prompt",
-            "--max-duration", "3600", "--min-duration", "1800",
+            "--max-duration", "3600", "--min-duration",
+            str(SLOT_ESCROW_TARGET_DURATION if escrow_target else 1800),
               "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(QUALITY_TARGET_TURNS * GN_PER_TURN),
             # Base margin 1200: --escrow is a ceiling, spend sizes
@@ -2320,7 +2578,9 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             "--min-voucher-est", str(MIN_VOUCHER_EST
                                      if min_voucher_est is None
                                      else min_voucher_est),
-            "--min-planned-escrow", str(MIN_PLANNED_ESCROW),
+            "--min-planned-escrow", str(max(
+                MIN_PLANNED_ESCROW, float(escrow_target or 0))),
+            "--escrow-target", str(float(escrow_target or 0)),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
 def journal_escrow(slot):
@@ -2334,7 +2594,8 @@ def journal_escrow(slot):
 
 def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
                              exclude=(), exclude_operators=(),
-                             limit=OFFER_PROBE_CANDIDATES):
+                             limit=OFFER_PROBE_CANDIDATES,
+                             escrow_target=0.0):
     """Ordered quality band for live-offer probing: at least half
     the best ranking score (finish tier already priced into the
     score as a bounded factor, so a far more efficient lower-tier
@@ -2361,10 +2622,13 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
             return []
     outcomes = outcomes if outcomes is not None else load_miner_outcomes()
     best = pool[0]
-    best_score = _job_efficiency(best, tier, outcomes)["score"]
+    best_score = _job_efficiency(
+        best, tier, outcomes, escrow_target=escrow_target)["score"]
     band = [m for m in pool
             if best_score <= 0
-            or _job_efficiency(m, tier, outcomes)["score"] >= 0.5 * best_score]
+            or _job_efficiency(
+                m, tier, outcomes,
+                escrow_target=escrow_target)["score"] >= 0.5 * best_score]
     if not band:
         band = [best]
     start = (slot + attempt) % len(band)
@@ -2385,11 +2649,311 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
     return deduped[:max(1, int(limit))]
 
 def pick_from_pool(pool, tier, slot, attempt, outcomes=None, exclude=(),
-                   exclude_operators=()):
+                   exclude_operators=(), escrow_target=0.0):
     band = candidate_band_from_pool(
         pool, tier, slot, attempt, outcomes=outcomes, exclude=exclude,
-        exclude_operators=exclude_operators)
+        exclude_operators=exclude_operators,
+        escrow_target=escrow_target)
     return band[0] if band else None
+
+# --- Flopscan shadow evidence (log only) ---
+# Similar-escrow channel ends and typical Gn/pace are recorded for
+# the already-shortlisted band so predictions can be compared with
+# real outcomes before either signal is allowed near ranking. This
+# code must never mutate candidate rows, reorder the band, or raise
+# into the pick path: Flopscan down means one unavailable log line.
+FLOPSCAN_SHADOW_WINDOW_MS = 6 * 3600_000
+FLOPSCAN_SHADOW_LONG_GN = 2_000_000
+_flopscan_shadow_cache = {}
+_flopscan_shadow_lock = threading.Lock()
+
+
+def _shadow_int(value):
+    try:
+        return int(float(str(value)))
+    except Exception:
+        return 0
+
+
+def flopscan_shadow_sessions(record, now_ms=None, own_agent=None):
+    """Normalize recent Flopscan sessions; drop our own channels.
+
+    Schema (read-only miner record): work.recentSessions[] with
+    paymentStatus, status, escrow (raw units), openedAt/updatedAt
+    (ms), agent, capGflopsPerSec, aggregateGn, channelId.
+    """
+    now = time.time() * 1000 if now_ms is None else float(now_ms)
+    own = str(own_agent or "").strip()
+    sessions = (((record or {}).get("work") or {})
+                .get("recentSessions") or [])
+    out = []
+    for row in sessions if isinstance(sessions, list) else []:
+        if not isinstance(row, dict):
+            continue
+        agent = str(row.get("agent") or "")
+        if own and agent == own:
+            continue  # dedupe: never learn from our own channels twice
+        opened = _shadow_int(row.get("openedAt"))
+        if opened <= 0 or now - opened > FLOPSCAN_SHADOW_WINDOW_MS \
+                or opened - now > 5 * 60_000:
+            continue
+        gn = _shadow_int(row.get("aggregateGn"))
+        payment = str(row.get("paymentStatus") or "").upper()
+        cap = row.get("capGflopsPerSec")
+        cap_zero = cap is not None and _shadow_int(cap) == 0
+        if payment == "PAID" and gn >= FLOPSCAN_SHADOW_LONG_GN:
+            end = "paid"
+        elif cap_zero and payment != "PAID":
+            end = "dropped"
+        elif payment == "REFUNDED":
+            end = "refunded"
+        else:
+            end = None
+        out.append({
+            "channelId": str(row.get("channelId") or ""),
+            "agent": agent or None,
+            "escrowRaw": _shadow_int(row.get("escrow")),
+            "aggregateGn": gn,
+            "openedAt": opened,
+            "updatedAt": _shadow_int(row.get("updatedAt")),
+            "paymentStatus": payment,
+            "capZero": cap_zero,
+            "end": end,
+        })
+    return sorted(out, key=lambda s: s["openedAt"], reverse=True)
+
+
+def _shadow_similar_escrow(escrow_raw, planned_escrow):
+    planned_raw = int(round(float(planned_escrow or 0) * 10**18))
+    if escrow_raw <= 0 or planned_raw <= 0:
+        return False
+    # 0.8x..1.25x planned escrow, integer arithmetic.
+    return escrow_raw * 5 >= planned_raw * 4 \
+        and escrow_raw * 4 <= planned_raw * 5
+
+
+def flopscan_shadow_summary(sessions, planned_escrow, served_agents=()):
+    """Similar-escrow ends + typical Gn/pace for one session list."""
+    served = set(served_agents or ())
+    ends = [s for s in sessions or []
+            if s.get("end") and _shadow_similar_escrow(
+                s.get("escrowRaw") or 0, planned_escrow)
+            and (s["end"] == "paid" or s.get("agent") in served)]
+    counts = {kind: sum(1 for s in ends if s["end"] == kind)
+              for kind in ("paid", "dropped", "refunded")}
+    latest3 = ends[:3]
+    would_skip_miner = sum(
+        1 for s in latest3 if s["end"] == "dropped") >= 2
+
+    done = [s for s in sessions or []
+            if s.get("paymentStatus") == "PAID"
+            and (s.get("aggregateGn") or 0) > 0
+            and ((s.get("aggregateGn") or 0) >= FLOPSCAN_SHADOW_LONG_GN
+                 or s.get("agent") in served)
+            and _shadow_similar_escrow(
+                s.get("escrowRaw") or 0, planned_escrow)][:12]
+    typical_gn = None
+    typical_median_gn = None
+    if len(done) >= 3:
+        values = sorted(s["aggregateGn"] for s in done)
+        typical_gn = round(sum(values) / len(values))
+        mid = len(values) // 2
+        typical_median_gn = values[mid] if len(values) % 2 \
+            else round((values[mid - 1] + values[mid]) / 2)
+
+    paces = []
+    for s in done:
+        minutes = ((s.get("updatedAt") or 0)
+                   - (s.get("openedAt") or 0)) / 60_000
+        if (s.get("aggregateGn") or 0) >= FLOPSCAN_SHADOW_LONG_GN \
+                and minutes > 0:
+            paces.append(s["aggregateGn"] / minutes)
+    paces.sort()
+    pace = None
+    if paces:
+        mid = len(paces) // 2
+        pace = round(paces[mid] if len(paces) % 2
+                     else (paces[mid - 1] + paces[mid]) / 2)
+    return {
+        **counts,
+        "sample": len(ends),
+        "wouldSkipMiner": would_skip_miner,
+        "typicalGn": typical_gn,
+        "typicalMedianGn": typical_median_gn,
+        "typicalSample": len(done),
+        "paceGnPerMin": pace,
+        "paceSample": len(paces),
+    }
+
+
+def _flopscan_shadow_operator_summary(sessions, planned_escrow,
+                                      served_agents=()):
+    summary = flopscan_shadow_summary(
+        sessions, planned_escrow, served_agents)
+    ends = [s for s in sessions or []
+            if s.get("end") and _shadow_similar_escrow(
+                s.get("escrowRaw") or 0, planned_escrow)
+            and (s["end"] == "paid"
+                 or s.get("agent") in set(served_agents or ()))]
+    latest10 = ends[:10]
+    summary["wouldSkipOperator"] = sum(
+        1 for s in latest10 if s["end"] == "dropped") >= 6
+    summary["operatorSample"] = len(ends)
+    return summary
+
+
+def fetch_flopscan_shadow_record(miner, base_url, timeout_seconds):
+    req = urllib.request.Request(
+        f"{base_url}/api/miners/{miner}",
+        headers={"accept": "application/json",
+                 "user-agent": "flop-multiturn-farmer-shadow/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        return json.load(resp)
+
+
+def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
+                            now_ms=None, fetcher=None,
+                            log_fn=None, metric_fn=None,
+                            escrow_target=0.0):
+    """Log shadow evidence for the shortlisted band; return summaries.
+
+    The caller ignores the return value for picking. Fetch set is the
+    band (already gate-passing, at most five) plus at most one
+    same-operator gate-passing peer per band operator, so operator
+    evidence is not just one miner. Every failure is fail-soft.
+    """
+    log_fn = log_fn or log
+    metric_fn = metric_fn or metric
+    if not FLOPSCAN_SHADOW["enabled"] or not band:
+        return []
+    now = time.time() * 1000 if now_ms is None else float(now_ms)
+    outcomes = outcomes if outcomes is not None else load_miner_outcomes()
+    band_rows = [dict(m) for m in band if isinstance(m, dict) and m.get("miner")]
+    fetch_rows = list(band_rows)
+    seen = {str(m["miner"]).lower() for m in fetch_rows}
+    for row in band_rows:
+        operator = str(row.get("operator") or "").lower()
+        if not operator:
+            continue
+        for peer in pool or []:
+            miner = str((peer or {}).get("miner") or "")
+            if miner.lower() in seen:
+                continue
+            if str(peer.get("operator") or "").lower() == operator:
+                fetch_rows.append(dict(peer))
+                seen.add(miner.lower())
+                break
+    fetch_rows = fetch_rows[:10]
+
+    def load(row):
+        miner = str(row["miner"])
+        with _flopscan_shadow_lock:
+            hit = _flopscan_shadow_cache.get(miner)
+            if hit and now - hit["at"] < \
+                    FLOPSCAN_SHADOW["cacheSeconds"] * 1000:
+                return miner, hit["sessions"], True, None
+        try:
+            if fetcher is not None:
+                record = fetcher(miner)
+            else:
+                record = fetch_flopscan_shadow_record(
+                    miner, FLOPSCAN_SHADOW["baseUrl"],
+                    FLOPSCAN_SHADOW["timeoutSeconds"])
+            sessions = flopscan_shadow_sessions(
+                record, now_ms=now, own_agent=ADDR)
+        except Exception as e:
+            return miner, None, False, str(e)[:120]
+        with _flopscan_shadow_lock:
+            _flopscan_shadow_cache[miner] = {
+                "at": now, "sessions": sessions}
+            # Bound memory: shadow cache is evidence, not state.
+            while len(_flopscan_shadow_cache) > 128:
+                oldest = min(_flopscan_shadow_cache,
+                             key=lambda k: _flopscan_shadow_cache[k]["at"])
+                del _flopscan_shadow_cache[oldest]
+        return miner, sessions, False, None
+
+    loaded = {}
+    try:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(6, len(fetch_rows))) as ex:
+            for miner, sessions, cached, error in ex.map(load, fetch_rows):
+                loaded[miner] = {
+                    "sessions": sessions, "cached": cached,
+                    "error": error}
+    except Exception as e:
+        log_fn(f"[flopscan-shadow] w{slot} unavailable ({str(e)[:120]}); "
+               "pick unchanged")
+        return []
+
+    served = {s["agent"] for item in loaded.values()
+              for s in (item["sessions"] or [])
+              if s.get("end") == "paid" and s.get("agent")}
+    by_operator = {}
+    for row in fetch_rows:
+        item = loaded.get(str(row["miner"])) or {}
+        if item.get("sessions") is None:
+            continue
+        operator = str(row.get("operator") or row["miner"]).lower()
+        by_operator.setdefault(operator, []).extend(item["sessions"])
+    for sessions in by_operator.values():
+        sessions.sort(key=lambda s: s["openedAt"], reverse=True)
+
+    summaries = []
+    for row in band_rows:
+        miner = str(row["miner"])
+        item = loaded.get(miner) or {}
+        plan = canonical_job_plan(
+            row, tier, outcomes, escrow_target=escrow_target) or {}
+        planned = plan.get("plannedEscrow") or tier
+        if item.get("sessions") is None:
+            log_fn(f"[flopscan-shadow] w{slot} miner={miner} "
+                   f"operator={row.get('operator')} "
+                   f"plannedEscrow={planned} unavailable "
+                   f"({item.get('error') or 'no record'}); pick unchanged")
+            continue
+        summary = flopscan_shadow_summary(
+            item["sessions"], planned, served)
+        operator = str(row.get("operator") or miner).lower()
+        operator_summary = _flopscan_shadow_operator_summary(
+            by_operator.get(operator) or [], planned, served)
+        operator_miners = sum(
+            1 for r in fetch_rows
+            if str(r.get("operator") or r["miner"]).lower() == operator
+            and (loaded.get(str(r["miner"])) or {}).get("sessions")
+            is not None)
+        record = {
+            "kind": "flopscan-shadow", "slot": slot, "miner": miner,
+            "operator": row.get("operator"),
+            "plannedEscrow": planned, **summary,
+            "wouldSkipOperator": operator_summary["wouldSkipOperator"],
+            "operatorSample": operator_summary["operatorSample"],
+            "operatorMiners": operator_miners,
+            "cached": item["cached"],
+        }
+        summaries.append(record)
+        log_fn(
+            f"[flopscan-shadow] w{slot} miner={miner} "
+            f"operator={row.get('operator')} plannedEscrow={planned} "
+            f"likeEscrow paid={summary['paid']} "
+            f"dropped={summary['dropped']} "
+            f"refunded={summary['refunded']} sample={summary['sample']} "
+            f"wouldSkipMiner={str(summary['wouldSkipMiner']).lower()} "
+            f"wouldSkipOperator="
+            f"{str(operator_summary['wouldSkipOperator']).lower()} "
+            f"operatorSample={operator_summary['operatorSample']} "
+            f"operatorMiners={operator_miners} "
+            f"typicalGn={summary['typicalGn']} "
+            f"typicalMedianGn={summary['typicalMedianGn']} "
+            f"typicalSample={summary['typicalSample']} "
+            f"paceGnMin={summary['paceGnPerMin']} "
+            f"paceSample={summary['paceSample']} "
+            f"cached={str(item['cached']).lower()}; pick unchanged")
+        try:
+            metric_fn(record)
+        except Exception:
+            pass
+    return summaries
 
 def other_slot_open_pending(slot):
     """Slot whose open tx outcome is unproven (journal prepared/
@@ -2681,7 +3245,7 @@ def failure_class(reason):
     return "other"
 
 def record_channel_failure(slot, reason, channel_id=None,
-                           operator=None, now_ts=None):
+                           operator=None, now_ts=None, escrow=None):
     """Count a terminal channel failure toward the adaptive
     circuit breaker, deduped by channelId so a supervisor restart
     between the terminal journal write and this count cannot
@@ -2733,6 +3297,15 @@ def record_channel_failure(slot, reason, channel_id=None,
         st = load_state()
         counted = st.get("countedFailureChannels") or []
         if channel_id and channel_id in counted:
+            # Stop-loss has its own channel dedupe; replaying it here
+            # covers a restart between breaker and stop-loss writes.
+            try:
+                record_slot_escrow_outcome(
+                    slot, journal_escrow(slot) if escrow is None else escrow,
+                    False, channel_id=channel_id, reason=reason,
+                    now_ts=now_ts)
+            except Exception:
+                pass
             return False
         if channel_id:
             counted = (counted + [channel_id])[-50:]
@@ -2767,14 +3340,22 @@ def record_channel_failure(slot, reason, channel_id=None,
         + ("; circuit breaker: pause opens 1 jam" if tripped else
            "; adaptive breaker: no global pause "
            "(different operator/class)" if adaptive_no_pause else ""))
+    try:
+        record_slot_escrow_outcome(
+            slot, journal_escrow(slot) if escrow is None else escrow,
+            False,
+            channel_id=channel_id, reason=reason, now_ts=now_ts)
+    except Exception:
+        pass
     return tripped
 
 def spend_cmd(slot, miner=None, escrow=None, candidates=None,
-              min_voucher_est=None):
+              min_voucher_est=None, escrow_target=0.0):
     if escrow is None:
         escrow = journal_escrow(slot)
     cmd = ["node", "spend_multiturn.mjs",
-           *spend_args(escrow, min_voucher_est=min_voucher_est),
+           *spend_args(escrow, min_voucher_est=min_voucher_est,
+                       escrow_target=escrow_target),
            "--slot", str(slot), "--journal", journal_path(slot)]
     cand = [str(c) for c in (candidates or []) if c]
     if len(cand) > 1:
@@ -2873,14 +3454,19 @@ def worker(slot):
                 metric(r)
                 if settled:
                     clear_expired_resume_park(slot)
+                    record_slot_escrow_outcome(
+                        slot, jr.get("escrow"), True,
+                        channel_id=jr.get("channelId"),
+                        reason="resume settled")
                     log(f"w{slot} resume settle Gn={r['totalGn']} voucherTotal={r['voucherTotal']}")
                     claim_now("settle")
                     continue
                 if r["allowanceImpossible"]:
                     log(f"w{slot} channel expired allowance impossible: clear journal")
                     run_segment(f"clear-w{slot}", cmd + ["--clear-pending", "--dry-run"], timeout=300)
-                    record_channel_failure(slot, "allowance-impossible",
-                                           journal_state(slot)[1])
+                    record_channel_failure(
+                        slot, "allowance-impossible",
+                        jr.get("channelId"), escrow=jr.get("escrow"))
                     continue
                 jstate, jchannel = journal_state(slot)
                 if jstate in TERMINAL_FAIL_STATES or "ack timed out" in text:
@@ -2934,6 +3520,7 @@ def worker(slot):
             chosen_candidates = []
             chosen_rows = []
             gate_floor = MIN_VOUCHER_EST
+            escrow_target = active_slot_escrow_target(slot)
             data = []
             try:
                 data = fetch_miners()
@@ -2956,23 +3543,31 @@ def worker(slot):
                     log(f"w{slot} open ditahan: {'; '.join(blockers)}; "
                         f"scan lagi {SCAN_INTERVAL_SECONDS}s")
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
+                escrow_target = active_slot_escrow_target(slot)
+                scan_tiers = ((escrow_target,) if escrow_target
+                              else ESCROW_TIERS[tier_offset:])
                 tier, pool, skipped, gate_floor = select_escrow_tier(
-                    data, ESCROW_TIERS[tier_offset:], banned,
+                    data, scan_tiers, banned,
                     exclude_miners=reserved_miners,
-                    exclude_operators=reserved_ops)
+                    exclude_operators=reserved_ops,
+                    escrow_target=escrow_target)
                 ready = [m for m in data if m.get("ready") and not m.get("gasPaused")]
                 lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
                 if tier is None:
-                    scanned_tiers = ESCROW_TIERS[tier_offset:]
+                    scanned_tiers = scan_tiers
                     breakdown = gate_rejection_breakdown(
-                        data, scanned_tiers, banned)
+                        data, scanned_tiers, banned,
+                        escrow_target=escrow_target)
                     reset_note = ""
-                    if tier_offset:
+                    if tier_offset and not escrow_target:
                         tier_offset = tier_offset_after_empty_scan(tier_offset)
                         reset_note = "; reset tier, scan berikut semua tier"
+                    target_note = (
+                        f"; escrow-target {escrow_target} idle, "
+                        "no lower-tier fallback" if escrow_target else "")
                     log(f"w{slot} tidak ada miner lolos gate di tier {list(scanned_tiers)} "
                         f"(minEscrow terendah={lowest}, reject={breakdown}); "
-                        f"scan lagi {SCAN_INTERVAL_SECONDS}s{reset_note}")
+                        f"scan lagi {SCAN_INTERVAL_SECONDS}s{reset_note}{target_note}")
                     metric({"kind": "miner-gate", "escrowTiers": list(ESCROW_TIERS),
                             "lowestMinEscrow": lowest, "ready": len(ready),
                             "reject": breakdown})
@@ -2981,7 +3576,8 @@ def worker(slot):
                 band = candidate_band_from_pool(
                     pool, tier, slot, attempt,
                     exclude=reserved_miners,
-                    exclude_operators=reserved_ops)
+                    exclude_operators=reserved_ops,
+                    escrow_target=escrow_target)
                 if not band:
                     log(f"w{slot} quality band habis / miner dipakai slot lain; "
                         f"scan lagi {SCAN_INTERVAL_SECONDS}s")
@@ -2994,11 +3590,14 @@ def worker(slot):
                              if skipped else "")
                 pick_outcomes = load_miner_outcomes()
                 planned_max = max(
-                    (_job_efficiency(m, escrow, pick_outcomes)
+                    (_job_efficiency(
+                        m, escrow, pick_outcomes,
+                        escrow_target=escrow_target)
                      .get("plannedEscrow") or escrow)
                     for m in chosen_rows) if chosen_rows else escrow
                 pick_plan = canonical_job_plan(
-                    pick, escrow, pick_outcomes) or {}
+                    pick, escrow, pick_outcomes,
+                    escrow_target=escrow_target) or {}
                 pick_expected = pick_plan.get("expected") or {}
                 pick_gate = pick_plan.get("gate") or {}
                 log(f"w{slot} escrow ceiling {escrow} planned<={planned_max} dipilih; {skip_note}"
@@ -3013,7 +3612,23 @@ def worker(slot):
                     f"gateRatio={pick_gate.get('allowanceRatio', 0):.0f} "
                     f"offerProbe={len(chosen_candidates)} kandidat "
                     f"({len(pool)} miner lolos gate tier {escrow}, "
-                    f"floor={gate_floor})")
+                    f"floor={gate_floor} escrowTarget={escrow_target} "
+                    f"capitalEst={pick_expected.get('capitalEstimate', 0):.4f} "
+                    f"refillUnlock={pick_expected.get('refillUnlock', 0):.2f} "
+                    f"cycleNet={pick_expected.get('cycleNetEstimate', 0):.4f} "
+                    f"sizedEscrow={pick_expected.get('sizedEscrow', 0):.2f} "
+                    f"targetForced={pick_expected.get('targetForced', False)})")
+                # Log-only evidence for the shortlisted band. The
+                # result is deliberately ignored: shadow mode must
+                # not affect gate, ranking, band order, or the pick.
+                try:
+                    flopscan_shadow_observe(
+                        slot, band, pool, escrow,
+                        outcomes=pick_outcomes,
+                        escrow_target=escrow_target)
+                except Exception as shadow_err:
+                    log(f"[flopscan-shadow] w{slot} unavailable "
+                        f"({str(shadow_err)[:120]}); pick unchanged")
             except Exception as e:
                 # Fail closed: an unreadable directory/gate must not
                 # launch an unpinned spend that can land on another
@@ -3086,7 +3701,8 @@ def worker(slot):
                     def run_spend():
                         proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow,
                                           candidates=chosen_candidates,
-                                          min_voucher_est=gate_floor), timeout=5400)
+                                          min_voucher_est=gate_floor,
+                                          escrow_target=escrow_target), timeout=5400)
                     t = threading.Thread(target=run_spend, daemon=True)
                     spend_thread = t
                     t.start()
@@ -3150,6 +3766,10 @@ def worker(slot):
             metric(r)
             if settled:
                 tier_offset = 0
+                record_slot_escrow_outcome(
+                    slot, journal_escrow(slot), True,
+                    channel_id=r.get("channelId") or journal_state(slot)[1],
+                    reason="spend settled")
                 log(f"w{slot} settle channel={r.get('channelId')} turns={r['turnsOk']} Gn={r['totalGn']} voucherThis={r.get('voucherThisChannel')} total={r['voucherTotal']} bal {r['balanceBefore']}->{r['balanceAfter']}")
                 claim_now("settle")
                 time.sleep(30); continue
@@ -3175,9 +3795,13 @@ def worker(slot):
                     f"re-pick {SCAN_INTERVAL_SECONDS}s")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
             if r["allMinersFailed"] or r["noMiners"]:
-                tier_offset = next_tier_offset(tier_offset, ESCROW_TIERS)
-                log(f"w{slot} pre-open gagal (offer/miner) escrow={escrow}; "
-                    f"retry 30s dari tier {ESCROW_TIERS[tier_offset]}")
+                if escrow_target:
+                    log(f"w{slot} pre-open gagal escrow-target={escrow_target}; "
+                        "retry 30s, no lower-tier fallback")
+                else:
+                    tier_offset = next_tier_offset(tier_offset, ESCROW_TIERS)
+                    log(f"w{slot} pre-open gagal (offer/miner) escrow={escrow}; "
+                        f"retry 30s dari tier {ESCROW_TIERS[tier_offset]}")
                 time.sleep(30); continue
             if journal_pending(slot):
                 log(f"w{slot} spend gagal journal pending: loop resume"); continue
@@ -3216,11 +3840,12 @@ def main():
         st = load_state()
         st["maxParallel"] = MAX_PARALLEL  # env/default authoritative; stale state 3 must not resurrect old default
         st["escrowTiers"] = list(ESCROW_TIERS)
+        st["slotEscrowTargets"] = list(SLOT_ESCROW_TARGETS)
         st["escrow"] = ESCROW_TIERS[0]  # tier terendah; per-channel bisa naik adaptif
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
     active_slots = [i for i in range(MAX_PARALLEL) if i not in SKIP_SLOTS]
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8 voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} slotEscrowTargets={list(SLOT_ESCROW_TARGETS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8 voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in active_slots]
     for t in threads: t.start()

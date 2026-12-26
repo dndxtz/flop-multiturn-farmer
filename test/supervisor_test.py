@@ -872,6 +872,106 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn('job.get("plannedEscrow") or 0) < MIN_PLANNED_ESCROW', src)
         self.assertIn('"--min-planned-escrow", str(MIN_PLANNED_ESCROW)', src)
 
+    def test_slot_escrow_targets_env_and_isolation(self):
+        sup = self.sup
+        parse = sup.parse_slot_escrow_targets_env
+        self.assertEqual(parse({}, 3), (0.0, 0.0, 0.0))
+        self.assertEqual(
+            parse({"FLOP_SLOT_ESCROW_TARGETS": ",,2.0"}, 3),
+            (0.0, 0.0, 2.0))
+        for raw in ("1,2,3,4", "abc", "11", "-1"):
+            with self.assertRaises(SystemExit):
+                parse({"FLOP_SLOT_ESCROW_TARGETS": raw}, 3)
+        with self.assertRaises(SystemExit):
+            parse({"FLOP_SLOT_ESCROW_TARGETS": ",,0.5"}, 3,
+                  min_planned_escrow=1.0)
+
+        # Same miner/job: normal slot job-sizes below 2, target
+        # slot plans exactly 2 with unchanged voucher potential,
+        # 1800 close margin, refill unlock 4, and priced capital.
+        row = self._miner("mTarget", 0.10, cap=660175, max_dur=3600)
+        row.update({"operator": "test-op", "offerOnly": False,
+                    "maxTurns": 32})
+        outcomes = sup.load_miner_outcomes()
+        normal = sup.canonical_job_plan(row, 1.18, outcomes)
+        target = sup.canonical_job_plan(
+            row, 2.0, outcomes, escrow_target=2.0)
+        self.assertLess(normal["plannedEscrow"], 2.0)
+        self.assertEqual(target["plannedEscrow"], 2.0)
+        self.assertEqual(target["gate"]["plannedEscrow"], 2.0)
+        self.assertAlmostEqual(
+            target["voucherEstimate"], normal["voucherEstimate"])
+        self.assertEqual(target["expected"]["closeMarginBlocks"], 1800)
+        self.assertEqual(target["expected"]["refillUnlock"], 4.0)
+        self.assertTrue(target["expected"]["targetForced"])
+        self.assertGreater(
+            target["expected"]["capitalEstimate"],
+            normal["expected"]["capitalEstimate"])
+        self.assertTrue(target["gate"]["evGateOk"])
+
+        # Target gate: duration 3600 and finishTier >= 3 only.
+        self.assertTrue(sup.miner_passes_gate(
+            row, 2.0, outcomes=outcomes, min_voucher_est=0.55,
+            escrow_target=2.0))
+        short = dict(row, maxDurationSeconds=2400)
+        self.assertFalse(sup.miner_passes_gate(
+            short, 2.0, outcomes=outcomes, min_voucher_est=0.55,
+            escrow_target=2.0))
+        unknown = dict(row, operator="unknown-op")
+        self.assertFalse(sup.miner_passes_gate(
+            unknown, 2.0, outcomes={"miners": {}, "operators": {}},
+            min_voucher_est=0.55, escrow_target=2.0))
+        tier, pool, _, floor = sup.select_escrow_tier(
+            [row], (2.0,), escrow_target=2.0)
+        self.assertEqual((tier, len(pool)), (2.0, 1))
+
+        # Spend receives exact target/min-planned/min-duration;
+        # normal slots keep defaults.
+        cmd = sup.spend_cmd(2, miner=row["miner"], escrow=2.0,
+                            escrow_target=2.0)
+        self.assertEqual(cmd[cmd.index("--escrow-target") + 1], "2.0")
+        self.assertEqual(
+            cmd[cmd.index("--min-planned-escrow") + 1], "2.0")
+        self.assertEqual(cmd[cmd.index("--min-duration") + 1], "3600")
+        normal_cmd = sup.spend_cmd(0, miner=row["miner"], escrow=1.18)
+        self.assertEqual(
+            normal_cmd[normal_cmd.index("--escrow-target") + 1], "0.0")
+        self.assertEqual(
+            normal_cmd[normal_cmd.index("--min-duration") + 1], "1800")
+        # Reserve accounting prices the full target channel.
+        self.assertAlmostEqual(
+            sup.channel_cost(2.0),
+            2.0 + sup.SIGNED_OFFER_FEE_EST + float(sup.OPEN_TIP_FLOP))
+
+    def test_slot_escrow_target_stop_loss_persists_and_resets(self):
+        sup = self.sup
+        old = sup.SLOT_ESCROW_TARGETS
+        try:
+            sup.SLOT_ESCROW_TARGETS = (0.0, 0.0, 2.0)
+            self.assertEqual(sup.active_slot_escrow_target(2), 2.0)
+            self.assertEqual(sup.active_slot_escrow_target(0), 0.0)
+            # Smaller-escrow failure does not count.
+            self.assertFalse(sup.record_slot_escrow_outcome(
+                2, 1.18, False, channel_id="0xsmall"))
+            self.assertFalse(sup.record_slot_escrow_outcome(
+                2, 2.0, False, channel_id="0xone"))
+            # Dedupe across restart/replay.
+            self.assertFalse(sup.record_slot_escrow_outcome(
+                2, 2.0, False, channel_id="0xone"))
+            # Success resets the streak.
+            self.assertFalse(sup.record_slot_escrow_outcome(
+                2, 2.0, True, channel_id="0xwin"))
+            self.assertFalse(sup.record_slot_escrow_outcome(
+                2, 2.0, False, channel_id="0xtwo"))
+            self.assertTrue(sup.record_slot_escrow_outcome(
+                2, 2.0, False, channel_id="0xthree"))
+            self.assertEqual(sup.active_slot_escrow_target(2), 0.0)
+            entry = sup.slot_escrow_target_state(2)
+            self.assertEqual(entry["consecutiveFailures"], 2)
+            self.assertTrue(entry["disabled"])
+        finally:
+            sup.SLOT_ESCROW_TARGETS = old
+
     def test_record_channel_failure_breaker_and_dedupe(self):
         # Ack timeout on resume must count toward the breaker;
         # same channel counted once even across restarts.
@@ -1204,7 +1304,7 @@ class SupervisorStateTest(unittest.TestCase):
         # gate; omitting it falls back to ratio 32 and understates
         # voucher/planned escrow versus spend pre-sign.
         src = open(os.path.join(ROOT, "supervisor.py")).read()
-        self.assertIn("canonical_job_plan(\n                    pick, escrow, pick_outcomes)", src)
+        self.assertIn("escrow_target=escrow_target", src)
         # Quality band is the exact offer-probe set; weak miner excluded.
         best = self._miner("bandBest", 0.10, cap=648699, max_dur=3600)
         best["operator"] = "band-op-best"
@@ -1594,6 +1694,116 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn("clear_expired_resume_park(slot)", src)
         # OPEN_PAUSED still only gates new opens, not resume/park.
         self.assertIn("OPEN_PAUSED: new opens paused", src)
+
+    def test_flopscan_shadow_env_defaults_and_validation(self):
+        parse = self.sup.parse_flopscan_shadow_env
+        self.assertEqual(parse({}), {
+            "enabled": True,
+            "baseUrl": "https://testnet.flopscan.io",
+            "cacheSeconds": 600,
+            "timeoutSeconds": 4,
+        })
+        self.assertFalse(parse({"FLOP_FLOPSCAN_SHADOW": "0"})["enabled"])
+        for env in ({"FLOP_FLOPSCAN_SHADOW": "yes"},
+                    {"FLOP_FLOPSCAN_URL": "ftp://example"},
+                    {"FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS": "10"},
+                    {"FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS": "99"}):
+            with self.assertRaises(SystemExit, msg=str(env)):
+                parse(env)
+
+    def _shadow_record(self, now, rows):
+        return {"work": {"recentSessions": [
+            {"channelId": f"0x{i}", "agent": agent,
+             "escrow": str(int(escrow * 10**18)),
+             "aggregateGn": gn, "openedAt": now - age_min * 60_000,
+             "updatedAt": now - age_min * 60_000 + minutes * 60_000,
+             "paymentStatus": payment, "status": "closed",
+             "capGflopsPerSec": cap}
+            for i, (agent, escrow, gn, age_min, minutes, payment, cap)
+            in enumerate(rows)]}}
+
+    def test_flopscan_shadow_summary_filters_and_typical_pace(self):
+        sup = self.sup
+        now = 10_000_000_000
+        record = self._shadow_record(now, [
+            # Newest first after normalization. Two dropped in the
+            # latest three similar-escrow ends -> would-skip miner.
+            ("served-a", 1.0, 0, 10, 5, "REFUNDED", 0),
+            ("served-a", 1.1, 0, 20, 5, "REFUNDED", 0),
+            ("served-a", 0.9, 12_000_000, 30, 20, "PAID", 40000),
+            ("served-b", 1.0, 18_000_000, 40, 30, "PAID", 40000),
+            ("served-c", 1.2, 24_000_000, 50, 40, "PAID", 40000),
+            # Unserved agent refund is noise and must not count.
+            ("never-served", 1.0, 0, 60, 5, "REFUNDED", 0),
+            # Escrow outside 0.8x..1.25x of planned 1.0.
+            ("served-a", 2.0, 30_000_000, 70, 30, "PAID", 40000),
+            # Our own channel is deduped before summary.
+            (sup.ADDR, 1.0, 0, 5, 5, "REFUNDED", 0),
+        ])
+        sessions = sup.flopscan_shadow_sessions(
+            record, now_ms=now, own_agent=sup.ADDR)
+        self.assertNotIn(sup.ADDR, [s["agent"] for s in sessions])
+        summary = sup.flopscan_shadow_summary(
+            sessions, 1.0, {"served-a", "served-b", "served-c"})
+        self.assertEqual(
+            (summary["paid"], summary["dropped"],
+             summary["refunded"], summary["sample"]), (3, 2, 0, 5))
+        self.assertTrue(summary["wouldSkipMiner"])
+        self.assertEqual(summary["typicalGn"], 18_000_000)
+        self.assertEqual(summary["typicalMedianGn"], 18_000_000)
+        self.assertEqual(summary["typicalSample"], 3)
+        # Paces: 600k, 600k, 600k Gn/min.
+        self.assertEqual(summary["paceGnPerMin"], 600_000)
+        self.assertEqual(summary["paceSample"], 3)
+
+    def test_flopscan_shadow_observe_is_log_only_cached_and_fail_soft(self):
+        sup = self.sup
+        sup._flopscan_shadow_cache.clear()
+        now = 10_000_000_000
+        band = [self._miner("shadow-a", 0.5),
+                self._miner("shadow-b", 0.5)]
+        band[0]["operator"] = "op-a"
+        band[1]["operator"] = "op-b"
+        peer = self._miner("shadow-peer", 0.5)
+        peer["operator"] = "op-a"
+        pool = band + [peer]
+        before = [dict(m) for m in band]
+        calls = []
+
+        def fetcher(miner):
+            calls.append(miner)
+            if miner == band[1]["miner"]:
+                raise RuntimeError("flopscan down")
+            # Six dropped operator ends across miner + peer.
+            return self._shadow_record(now, [
+                ("served-a", 1.0, 0, 10 + i, 5, "REFUNDED", 0)
+                for i in range(3)] + [
+                ("served-a", 1.0, 12_000_000, 100, 20, "PAID", 40000)])
+
+        logs = []
+        metrics = []
+        summaries = sup.flopscan_shadow_observe(
+            0, band, pool, 1.18, outcomes={"miners": {}, "operators": {}},
+            now_ms=now, fetcher=fetcher,
+            log_fn=logs.append, metric_fn=metrics.append)
+        # Band order/content untouched; unavailable miner fail-soft.
+        self.assertEqual(band, before)
+        self.assertEqual(len(summaries), 1)
+        self.assertTrue(summaries[0]["wouldSkipMiner"])
+        self.assertTrue(summaries[0]["wouldSkipOperator"])
+        self.assertEqual(summaries[0]["operatorMiners"], 2)
+        self.assertTrue(any("unavailable" in line for line in logs))
+        self.assertTrue(all("pick unchanged" in line for line in logs))
+        self.assertEqual(len(metrics), 1)
+
+        # Second observe inside TTL uses cache for successful miners;
+        # only the failed miner is retried.
+        calls.clear()
+        sup.flopscan_shadow_observe(
+            0, band, pool, 1.18, outcomes={"miners": {}, "operators": {}},
+            now_ms=now + 60_000, fetcher=fetcher,
+            log_fn=logs.append, metric_fn=metrics.append)
+        self.assertEqual(calls, [band[1]["miner"]])
 
 
 if __name__ == "__main__":

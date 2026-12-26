@@ -20,7 +20,7 @@ import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
   adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
-import { allowanceBudgetBlocks, allowanceDecision, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, HTTPS_RPC, reconcileOpen } from './lib/reconcile.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision, terminalJournalRestoreState } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
@@ -347,6 +347,7 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
     maxTurns: opts.turns, promptTokens: opts.promptTokens || 31000,
     minVoucherEstimate: opts.minVoucherEstimate,
     minPlannedEscrow: opts.minPlannedEscrow,
+    escrowTarget: opts.escrowTarget || 0,
     tipEstimate: opts.openTipFlop,
   });
 }
@@ -662,6 +663,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
   let opened;
   let openedBlock;
+  let openedSnapshotAtMs = null;
   let remainingBlocks;
   // Force-opened channels sit in PendingAck until the miner forceAcks
   // (ackWindow 600 blocks); offer-opened channels are Open at once.
@@ -672,6 +674,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     if (channel && channel.state === 'Open') {
       opened = channel;
       openedBlock = block;
+      openedSnapshotAtMs = Date.now();
       remainingBlocks = opened.openedAt + opened.maxDuration - block;
       break;
     }
@@ -916,29 +919,66 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   const repeatPromptText = opts.repeatPrompt ? buildRepeatPrompt(opts.promptTokens || 30000) : null;
   if (repeatPromptText) console.log(`[repeat-prompt] ${repeatPromptText.length} chars (~${Math.round(repeatPromptText.length / 3.3)} tokens) fresh context every turn, max_tokens=${opts.maxTokens}`);
 
-  const turnsStartedAt = Date.now();
+  // Actual best head for the brake, one bounded read per turn
+  // (turns take tens of seconds, so this is not hot-path RPC).
+  // Best head is the safe side for expiry: it is ahead of finalized.
+  // On RPC failure, estimate from the proven Open-snapshot anchor at
+  // a calibrated conservative block time; never resurrect the old
+  // 1 block/sec-from-turn-start age that truncated W2 at 21/32.
+  let lastKnownBlock = BigInt(openedBlock || 0);
+  const currentBlockForBrake = async () => {
+    try {
+      const header = await Promise.race([
+        api.rpc.chain.getHeader(),
+        sleep(3000).then(() => { throw new Error('best-head read timeout'); }),
+      ]);
+      const block = BigInt(header.number.toString());
+      if (block > lastKnownBlock) lastKnownBlock = block;
+      return { block: lastKnownBlock, source: 'best-head' };
+    } catch (e) {
+      debugLog('brake-current-block', e);
+      const estimated = estimateCurrentBlock({
+        anchorBlock: openedBlock, anchorAtMs: openedSnapshotAtMs,
+      });
+      const block = estimated > lastKnownBlock ? estimated : lastKnownBlock;
+      return { block, source: 'estimate' };
+    }
+  };
+  let observedTurnMs = 0;
+  let observedTurnCount = 0;
+  const expectedTurnBlocks = () => {
+    const avgMs = observedTurnCount > 0
+      ? observedTurnMs / observedTurnCount : 60_000;
+    return BigInt(Math.ceil(avgMs / 1000 / BRAKE_BLOCK_SECONDS_EST));
+  };
+  const brakeDecision = async () => {
+    const current = await currentBlockForBrake();
+    return preTurnCapDecision({
+      turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap,
+      safeBlocks: BigInt(opts.safeBlocks),
+      openedAt: opened.openedAt, authoredOpenedAt: opened.authoredOpenedAt,
+      maxDuration: opened.maxDuration, currentBlock: current.block,
+      currentBlockSource: current.source,
+      expectedTurnBlocks: expectedTurnBlocks(),
+      closeMarginBlocks: BigInt(opts.closeMarginBlocks),
+    });
+  };
+  const logBrake = (brake, phase) => {
+    console.log(`[brake] phase=${phase} turns=${turnsOk} stop=${brake.stop} reason=${brake.stopReason || 'none'} currentBlock=${brake.currentBlock} source=${brake.currentBlockSource || 'unknown'} remainingBlocks=${brake.remainingBlocks ?? 'unknown'} closeMargin=${brake.closeMarginBlocks} waitBlocks=${brake.waitBlocks ?? 'unknown'} occupancyBlocks=${brake.occupancyBlocks} requiredBlocks=${brake.requiredBlocks ?? 'unknown'} totalGn=${totalGn} nextGn~${brake.avgGnPerTurn} projectedGn=${brake.projectedGn} cap=${brake.capGnPerBlock}/blk targetGn=${brake.targetGn}`);
+  };
   for (let t = turnsOk; t < effectiveMaxTurns; t++) {
     const userPrompt = repeatPromptText || PROMPTS[t % PROMPTS.length];
     if (repeatPromptText) messages.length = 0; // fresh ~30k context per turn, no accumulation
     messages.push({ role: 'user', content: userPrompt });
 
-    // Pre-turn allowance brake (machine profile): total Gn must fit
-    // cap x safe-blocks budget, or allowance outlives the channel window
-    // (24-25 turns at cap 7,419-8,390 retired before settle).
-    // Conservative current-block estimate: 1 block/sec from the open
-    // snapshot (observed ~1.35s/block, so age is over-estimated and
-    // the window brake errs early, never late).
-    const currentBlockEst = BigInt(openedBlock) + BigInt(Math.floor((Date.now() - turnsStartedAt) / 1000));
-    const brake = preTurnCapDecision({
-      turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap,
-      safeBlocks: BigInt(opts.safeBlocks),
-      openedAt: opened.openedAt, authoredOpenedAt: opened.authoredOpenedAt,
-      maxDuration: opened.maxDuration, currentBlock: currentBlockEst,
-      closeMarginBlocks: BigInt(opts.closeMarginBlocks),
-    });
+    // Pre-turn allowance/window brake: projected Gn must fit the
+    // allowance budget, and the later of allowance wait / next-turn
+    // occupancy plus close margin must fit the real remaining window.
+    const brake = await brakeDecision();
+    if (turnsOk >= 1) logBrake(brake, 'pre-turn');
     if (brake.stop) {
       messages.pop();
-      console.log(`  -> Adaptive brake (${brake.stopReason}) at ${turnsOk} turns: next ~${brake.avgGnPerTurn} G_n, cap=${brake.capGnPerBlock}/blk, safe target=${brake.targetGn} — proceeding to settle!`);
+      console.log(`  -> Adaptive brake (${brake.stopReason}) at ${turnsOk} turns — proceeding to settle!`);
       break;
     }
 
@@ -1077,6 +1117,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
 
     messages.push({ role: 'assistant', content: replyText });
+    observedTurnMs += Date.now() - turnStart;
+    observedTurnCount += 1;
     turnsOk = session.turnsVerified();
     totalGn = session.aggregateGn();
     lastTurnTokens = Math.ceil(Number(receipt.gN || 0) / 30);
@@ -1088,17 +1130,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
       break;
     }
-    // Post-turn brake must carry the same window data as the
+    // Post-turn brake must carry the same actual window data as the
     // pre-turn brake: without it the budget fell back to fixed
     // safe-blocks and stopped the proof channel at 5 turns.
-    const postBlockEst = BigInt(openedBlock) + BigInt(Math.floor((Date.now() - turnsStartedAt) / 1000));
-    const postBrake = preTurnCapDecision({
-      turnsOk, totalGn, snapshotCap: opened.snapshotCap, currentCap: opened.currentCap,
-      safeBlocks: BigInt(opts.safeBlocks),
-      openedAt: opened.openedAt, authoredOpenedAt: opened.authoredOpenedAt,
-      maxDuration: opened.maxDuration, currentBlock: postBlockEst,
-      closeMarginBlocks: BigInt(opts.closeMarginBlocks),
-    });
+    const postBrake = await brakeDecision();
+    logBrake(postBrake, 'post-turn');
     if (postBrake.capGnPerBlock > 0n && totalGn >= postBrake.targetGn) {
       console.log(`  -> total_Gn (${totalGn}) reached allowance budget target (${postBrake.capGnPerBlock}/block x ${postBrake.budgetBlocks} ${postBrake.budgetSource} blocks) — proceeding to settle!`);
       break;
@@ -1453,7 +1489,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 async function main() {
   const opts = parseSpendArgs(process.argv.slice(2), { defaultMaxDuration: DEFAULT_MAX_DURATION_SECONDS });
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs [--escrow 0.8] [--turns 40] [--min-turns 8] [--max-tokens 8] [--max-fee 105]  [--miner SS58] [--miner-candidates SS58,SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N]');
+    console.log('Usage: node spend_multiturn.mjs [--escrow 0.8] [--turns 40] [--min-turns 8] [--max-tokens 8] [--max-fee 105]  [--miner SS58] [--miner-candidates SS58,SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N] [--escrow-target FLOP]');
     process.exit(0);
   }
   opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);
@@ -1705,10 +1741,11 @@ async function main() {
       // A candidate whose fresh plan no longer clears the voucher
       // floor (or the high-escrow short-window rule at its PLANNED
       // escrow) is skipped pre-sign, never signed at the ceiling.
-      const canonical = canonicalJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes: loadMinerOutcomes(), maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
+      const outcomes = loadMinerOutcomes();
+      const canonical = canonicalJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, plannedEscrowTarget: opts.escrowTarget || 0, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes, maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
       const plan = canonical?.expected;
       const gatePlan = canonical?.gate;
-      if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} gateVoucherEst~${gatePlan.voucherEstimate.toFixed(4)} gateTurns=${gatePlan.turns} pServe=${plan.pServe.toFixed(3)} pClose=${plan.pClose.toFixed(3)} pSuccess=${plan.pSuccess.toFixed(3)} expectedVoucher~${plan.expectedVoucher.toFixed(4)} evPerCapital=${plan.expectedVoucherPerCapital.toFixed(4)} evPerHour=${plan.expectedVoucherPerHour.toFixed(4)} cycleNet~${plan.cycleNetEstimate.toFixed(4)} sustain=${plan.sustainabilityFactor.toFixed(3)} evGateOk=${gatePlan.evGateOk} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} gateRatio=${gatePlan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)}`);
+      if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} gateVoucherEst~${gatePlan.voucherEstimate.toFixed(4)} gateTurns=${gatePlan.turns} pServe=${plan.pServe.toFixed(3)} pClose=${plan.pClose.toFixed(3)} pSuccess=${plan.pSuccess.toFixed(3)} expectedVoucher~${plan.expectedVoucher.toFixed(4)} evPerCapital=${plan.expectedVoucherPerCapital.toFixed(4)} evPerHour=${plan.expectedVoucherPerHour.toFixed(4)} cycleNet~${plan.cycleNetEstimate.toFixed(4)} sustain=${plan.sustainabilityFactor.toFixed(3)} evGateOk=${gatePlan.evGateOk} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} gateRatio=${gatePlan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)} escrowTarget=${plan.escrowTarget || 0} sizedEscrow=${plan.sizedEscrow.toFixed(2)} targetForced=${plan.targetForced}`);
       const effDur = effectiveChannelDuration(fr, opts.maxDuration);
       // Pick floor = pre-sign floor. Supervisor passes the exact
       // floor it picked at; standalone spend carries the floor
@@ -1722,9 +1759,13 @@ async function main() {
           (effectiveFloor > 0 &&
             gatePlan.voucherEstimate < effectiveFloor) ||
           plan.plannedEscrow < Math.max(0, Number(opts.minPlannedEscrow) || 0) ||
+          (opts.escrowTarget > 0 &&
+            (Math.abs(plan.plannedEscrow - opts.escrowTarget) > 1e-9 ||
+             effDur < 3600 ||
+             minerFinishTier({ ...fr, miner: target.miner }, outcomes) < 3)) ||
           (plan.plannedEscrow >= 1.10 && effDur < 3600 &&
             !(gatePlan.turns >= 16 && gatePlan.voucherEstimate >= 0.30))) {
-        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (fresh canonical job plan below floor: gateTurns=${gatePlan?.turns ?? 0} gateVoucherEst=${gatePlan?.voucherEstimate?.toFixed(4) ?? 'n/a'} expectedVoucherEst=${plan?.voucherEstimate?.toFixed(4) ?? 'n/a'} plannedEscrow=${plan?.plannedEscrow ?? 'n/a'} floor=${effectiveFloor} minPlannedEscrow=${opts.minPlannedEscrow || 0}); no escrow opened`);
+        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (fresh canonical job plan below floor: gateTurns=${gatePlan?.turns ?? 0} gateVoucherEst=${gatePlan?.voucherEstimate?.toFixed(4) ?? 'n/a'} expectedVoucherEst=${plan?.voucherEstimate?.toFixed(4) ?? 'n/a'} plannedEscrow=${plan?.plannedEscrow ?? 'n/a'} floor=${effectiveFloor} minPlannedEscrow=${opts.minPlannedEscrow || 0} escrowTarget=${opts.escrowTarget || 0} duration=${effDur}); no escrow opened`);
         return null;
       }
       // Capacity reservation is chain state, not directory queue

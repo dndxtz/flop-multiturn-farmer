@@ -225,7 +225,7 @@ test('farm state persists pendingOpen + stopReason; resume must reconcile first'
 import {
   ALLOWANCE_SAFE_BLOCKS, allowanceBudgetBlocks, allowanceCapTargetGn,
   allowanceDecision, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, CLOSE_MARGIN_BLOCKS,
-  effectiveTurnTarget, formatChannelWindow,
+  effectiveTurnTarget, estimateCurrentBlock, formatChannelWindow,
   preTurnCapDecision, shouldBanMinerForCloseFailure,
 } from '../lib/guard.mjs';
 
@@ -504,6 +504,59 @@ test('dynamic allowance brake: near-expiry and short window brake earlier', () =
   }), { budgetBlocks: 1150n, budgetSource: 'window' });
 });
 
+
+test('adaptive brake: W2 actual remaining window does not stop at 21 turns', () => {
+  // Live 2026-12-26: plan 32 turns, escrow 1.0, cap 40071,
+  // duration 2400, close margin 1200. After 21 turns total Gn was
+  // 24,045,924; allowance was satisfied at block 2011231 with
+  // openedAt 2010625 and expiry 2013025 (1794 blocks remaining).
+  // The old 1 block/sec age estimate stopped here anyway.
+  const base = {
+    turnsOk: 21, totalGn: 24_045_924n,
+    snapshotCap: 40071n, currentCap: 641150n,
+    safeBlocks: 1500n, openedAt: 2010625n,
+    authoredOpenedAt: 2010630n, maxDuration: 2400n,
+    closeMarginBlocks: 1200n, expectedTurnBlocks: 48n,
+  };
+  const go = preTurnCapDecision({
+    ...base, currentBlock: 2011231n, currentBlockSource: 'best-head',
+  });
+  assert.equal(go.stop, false);
+  assert.equal(go.currentBlockSource, 'best-head');
+  assert.equal(go.remainingBlocks, 1794n);
+  assert.equal(go.closeMarginBlocks, 1200n);
+  assert.equal(go.occupancyBlocks, 48n);
+  assert.ok(go.requiredBlocks <= go.remainingBlocks);
+  assert.equal(go.targetGn, 48_085_200n);
+
+  // Near expiry still stops: 1100 blocks remain, less than the
+  // 1200-block close margin plus next-turn occupancy.
+  const nearExpiry = preTurnCapDecision({
+    ...base, currentBlock: 2011925n, currentBlockSource: 'best-head',
+  });
+  assert.equal(nearExpiry.stop, true);
+  assert.equal(nearExpiry.stopReason, 'window');
+  assert.equal(nearExpiry.remainingBlocks, 1100n);
+
+  // Allowance cap brake is preserved even with window to spare:
+  // projected Gn beyond cap x (duration - margin) stops.
+  const allowanceStop = preTurnCapDecision({
+    ...base, turnsOk: 42, totalGn: 48_091_848n,
+    currentBlock: 2011231n, currentBlockSource: 'best-head',
+  });
+  assert.equal(allowanceStop.stop, true);
+  assert.ok(allowanceStop.projectedGn > allowanceStop.targetGn);
+});
+
+test('adaptive brake: fallback block estimate is anchored and calibrated', () => {
+  // Twenty minutes after the Open snapshot: 1200s / 1.2s-per-block
+  // = 1000 blocks plus the 30-block safety pad, not 1200 blocks.
+  assert.equal(estimateCurrentBlock({
+    anchorBlock: 2010630n, anchorAtMs: 1_000_000,
+    nowMs: 1_000_000 + 20 * 60_000,
+  }), 2011660n);
+  assert.equal(estimateCurrentBlock({ anchorBlock: 0n, anchorAtMs: 1 }), 0n);
+});
 
 test('safe defaults: close margin 1200, close delivery budget by remaining lifetime', () => {
   assert.equal(CLOSE_MARGIN_BLOCKS, 1200n);

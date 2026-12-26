@@ -745,6 +745,56 @@ test('canonical job plan keeps expected ranking and conservative gate together',
   assert.equal(plan.rankingScore, plan.expected.rankingScore);
 });
 
+test('exact escrow target forces planned escrow without changing voucher', () => {
+  const row = miner({ miner: '5Target', operator: 'target-op',
+    cap_gflops: 660175, model: 'qwen/qwen3-14b', minEscrowFlop: 0.1,
+    maxDurationSeconds: 3600, maxTurns: 32,
+    endpoint: 'https://target.example.com', offerOnly: false });
+  const outcomes = { miners: {}, operators: {
+    'target-op': { coopSettles: 2 } } };
+  const normal = canonicalJobPlan(row, {
+    escrowTarget: 1.18, escrowCap: 1.18, outcomes, maxTurns: 32,
+    durationSeconds: 3600,
+  });
+  const target = canonicalJobPlan(row, {
+    escrowTarget: 2.0, plannedEscrowTarget: 2.0, escrowCap: 2.0,
+    outcomes, maxTurns: 32, durationSeconds: 3600,
+  });
+  assert.ok(normal.plannedEscrow < 2.0);
+  assert.equal(target.plannedEscrow, 2.0);
+  assert.equal(target.gate.plannedEscrow, 2.0);
+  assert.equal(target.voucherEstimate, normal.voucherEstimate);
+  assert.equal(target.expected.closeMarginBlocks, 1800);
+  assert.equal(target.expected.refillUnlock, 4.0);
+  assert.equal(target.expected.targetForced, true);
+  assert.ok(target.expected.capitalEstimate >
+    normal.expected.capitalEstimate);
+  assert.equal(target.gate.evGateOk, true);
+
+  const ranked = filterAndRankMiners([row], {
+    maxEscrow: 2.0, escrowTarget: 2.0, minPlannedEscrow: 2.0,
+    minVoucherEstimate: 0.55, targetGn: 1, maxTurns: 32,
+    outcomes, requireCalibration: false,
+  });
+  assert.deepEqual(ranked.map((m) => m.miner), ['5Target']);
+  assert.equal(ranked[0].plannedEscrow, 2.0);
+  // Short duration and unknown history never take the target bet.
+  assert.equal(filterAndRankMiners([
+    { ...row, maxDurationSeconds: 2400 },
+  ], {
+    maxEscrow: 2.0, escrowTarget: 2.0, minPlannedEscrow: 2.0,
+    minVoucherEstimate: 0.55, targetGn: 1, maxTurns: 32, outcomes,
+  }).length, 0);
+  assert.equal(filterAndRankMiners([row], {
+    maxEscrow: 2.0, escrowTarget: 2.0, minPlannedEscrow: 2.0,
+    minVoucherEstimate: 0.55, targetGn: 1, maxTurns: 32,
+    outcomes: { miners: {}, operators: {} },
+  }).length, 0);
+  assert.equal(parseSpendArgs([]).escrowTarget, 0);
+  assert.equal(
+    parseSpendArgs(['--escrow-target', '2']).escrowTarget, 2);
+});
+
 test('serving job plan respects the configured turn ceiling when sizing escrow', () => {
   // Regression: a miner can fit more turns than the configured
   // ceiling; pre-sign planning must size escrow for the ceiling.
