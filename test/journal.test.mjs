@@ -75,6 +75,21 @@ test('cap0 + session-open 409 retirement + 0 turns -> retired-cap0, slot freed',
   assert.equal(d.expiryBlock, 1822902);
 });
 
+test('cap0 + reservation released 409 + 0 turns -> retired-cap0, slot freed', () => {
+  // Live 2026-12-25: delayed open evidence, miner released the
+  // capacity reservation, snapshotCap=0, session-open 409 three
+  // times. Retrying until expiry only blocks the worker slot.
+  const d = retiredCap0Decision({
+    snapshotCap: 0,
+    sessionOpenError: 'https://miner.example/session/open → 409 {"error":"channel capacity reservation released; open another channel"}',
+    turnsOk: 0, hasCheckpoint: false,
+    channelId: '0x' + '22'.repeat(32), escrow: '1', openedAt: 1972999, maxDuration: 2400,
+  });
+  assert.equal(d.retire, true);
+  assert.equal(d.state, 'retired-cap0');
+  assert.equal(d.expiryBlock, 1975399);
+});
+
 test('cap0 alone or 409 with turns/checkpoint never retires', () => {
   const base = { snapshotCap: 0, turnsOk: 0, hasCheckpoint: false, openedAt: 100, maxDuration: 3600 };
   assert.equal(retiredCap0Decision({ ...base, sessionOpenError: null }).retire, false);
@@ -86,7 +101,7 @@ test('cap0 alone or 409 with turns/checkpoint never retires', () => {
   assert.equal(retiredCap0Decision({ ...base, journalSnapshotCap: '9656', sessionOpenError: '409 channel retirement' }).retire, false);
 });
 
-import { isTerminalJournal } from '../lib/journal.mjs';
+import { isTerminalJournal, terminalJournalRestoreState } from '../lib/journal.mjs';
 test('journal: retired-cap0 journal is terminal, never resumes even if channel open', () => {
   const j = { ...J, state: 'retired-cap0', channelId: '0xcc' };
   assert.equal(isTerminalJournal(j), true);
@@ -101,6 +116,15 @@ test('journal: retired evidence for another channel or with checkpoint is not te
   assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xdd', retired: { channelId: '0xcc' } }), false);
   assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc' }, checkpoint: { stage: 'allowance_close' } }), false);
   assert.equal(isTerminalJournal({ ...J, state: 'confirmed', channelId: '0xcc' }), false);
+});
+
+test('journal: retired evidence restores precise cap0 vs session label', () => {
+  assert.equal(terminalJournalRestoreState({ state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc', snapshotCap: 0 } }), 'retired-cap0');
+  assert.equal(terminalJournalRestoreState({ state: 'retired-cap0', channelId: '0xcc', snapshotCap: '6343', retired: { channelId: '0xcc', snapshotCap: '6343' } }), 'retired-session');
+  assert.equal(terminalJournalRestoreState({ state: 'confirmed', channelId: '0xdd', retired: { channelId: '0xcc', snapshotCap: 0 } }), null);
+  assert.equal(terminalJournalRestoreState({ state: 'settled', channelId: '0xcc', retired: { channelId: '0xcc', snapshotCap: 0 } }), null);
+  assert.equal(terminalJournalRestoreState({ state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc' } }), null);
+  assert.equal(terminalJournalRestoreState({ state: 'confirmed', channelId: '0xcc', retired: { channelId: '0xcc', snapshotCap: '0.5' } }), 'retired-session');
 });
 
 import { retiredSessionDecision } from '../lib/journal.mjs';
@@ -131,4 +155,20 @@ test('journal: close-unknown and expired-open are terminal for automated resume'
     assert.equal(isTerminalJournal(j), true);
     assert.equal(journalDecision({ journal: j, channelId: j.channelId, channelState: 'open' }).outcome, 'terminal');
   }
+});
+
+test('journal: resume carries ackDeadline from evidence, journal fallback', () => {
+  // Resume PendingAck with ackDeadline=unknown polled past the
+  // deadline on 2026-12-24 because the decision dropped it.
+  const d = journalDecision({ journal: J, channelId: '0xcc',
+    channelState: 'pendingAck', ackDeadline: '1919370' });
+  assert.equal(d.outcome, 'resume');
+  assert.equal(d.ackDeadline, '1919370');
+  const fallback = journalDecision({
+    journal: { ...J, ackDeadline: '1919105' }, channelId: '0xcc',
+    channelState: 'pendingAck' });
+  assert.equal(fallback.ackDeadline, '1919105');
+  const none = journalDecision({ journal: J, channelId: '0xcc',
+    channelState: 'open' });
+  assert.equal(none.ackDeadline, null);
 });

@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   preflightDecision, extractTxHash, reconcileDecision, circuitBreakerDecision,
-  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate, pendingChannelDecision,
+  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate, pendingChannelDecision, recentOpenChannelCount,
 } from '../lib/guard.mjs';
 import { getConfig, resolveSessionTimeoutMs } from '../lib/common.mjs';
-import { txScanRange } from '../lib/reconcile.mjs';
+import { extractChannelOpenEvent, parseReaderTxLookup, scanTxHttps, txScanRange } from '../lib/reconcile.mjs';
 import { saveFarmState, loadFarmState, farmResumeGate } from '../lib/state.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -106,12 +106,17 @@ test('spend balance gate does not block journal resume (escrow already locked)',
 });
 
 test('default channel duration leaves room for session-open stalls', () => {
-  assert.equal(DEFAULT_MAX_DURATION_SECONDS, 1800);
+  assert.equal(DEFAULT_MAX_DURATION_SECONDS, 3600);
 });
 
-test('default RPC profile falls back WSS then HTTPS; env override wins', () => {
+test('default RPC profile has independent providers; env override wins', () => {
   assert.deepEqual(getConfig({}).rpcs, [
-    'wss://testnet.flop.network', 'https://testnet.flop.network',
+    'wss://testnet.flop.network',
+    'wss://flop-testnet-rpc.publicnode.com',
+    'wss://flop-testnet-rpc.rubynodes.io',
+    'https://testnet.flop.network',
+    'https://flop-testnet-rpc.publicnode.com',
+    'https://flop-testnet-rpc.rubynodes.io',
   ]);
   assert.deepEqual(getConfig({ FLOP_RPC_URLS: 'https://only.example' }).rpcs, ['https://only.example']);
 });
@@ -131,6 +136,16 @@ test('stage retry only for transient timeout/network within budget', () => {
   assert.equal(stageRetryDecision({ error: timeout, elapsedMs: 300_000, budgetMs: 300_000 }).retry, false);
   assert.equal(stageRetryDecision({ error: new Error('invalid signature'), elapsedMs: 1_000, budgetMs: 300_000 }).retry, false);
   assert.equal(stageRetryDecision({ error: new Error('fetch failed ECONNRESET'), elapsedMs: 1_000, budgetMs: 300_000 }).retry, true);
+  const warmup = stageRetryDecision({
+    error: new Error('503 miner takes no new session now: its worker started 149 s ago (warm-up 600 s)'),
+    elapsedMs: 300_000, budgetMs: 300_000,
+  });
+  assert.equal(warmup.retry, true);
+  assert.equal(warmup.delayMs, 453_000);
+  assert.equal(stageRetryDecision({
+    error: new Error('worker started 0 s ago (warm-up 1200 s)'),
+    elapsedMs: 0, budgetMs: 300_000,
+  }).retry, false);
 });
 
 test('extractTxHash finds hash in timeout error', () => {
@@ -224,8 +239,8 @@ test('farm state persists pendingOpen + stopReason; resume must reconcile first'
 
 import {
   ALLOWANCE_SAFE_BLOCKS, allowanceBudgetBlocks, allowanceCapTargetGn,
-  allowanceDecision, closeDeliveryBudget, closeFailureDecision, closeScanFromBlock, CLOSE_MARGIN_BLOCKS,
-  effectiveTurnTarget, formatChannelWindow,
+  allowanceDecision, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, CLOSE_MARGIN_BLOCKS,
+  effectiveTurnTarget, estimateCurrentBlock, formatChannelWindow,
   preTurnCapDecision, shouldBanMinerForCloseFailure,
 } from '../lib/guard.mjs';
 
@@ -351,6 +366,20 @@ test('pending channel guard allows intended 3 parallel, never blocks resume', ()
   // Resume of a journal-proven channel is never blocked by the count:
   // its own channel is one of the open rows.
   assert.equal(pendingChannelDecision({ recentOpen: 4, maxParallel: 3, resume: true }).ok, true);
+});
+
+test('pending channel count excludes exact terminal journals, counts unknown opens', () => {
+  const now = 10_000_000_000;
+  const rows = [
+    { status: 'open', channelId: '0xRETIRED', updatedAt: now },
+    { status: 'open', channelId: '0xw1', updatedAt: now },
+    { status: 'open', channelId: '0xw2', updatedAt: now },
+    { status: 'open', channelId: '0xolder-locked', updatedAt: now },
+    { status: 'open', channelId: '0xstale', updatedAt: now - 3 * 3600 * 1000 },
+    { status: 'closed', channelId: '0xclosed', updatedAt: now },
+  ];
+  assert.equal(recentOpenChannelCount(rows, { nowMs: now, terminalChannelIds: ['0xretired'] }), 3);
+  assert.equal(recentOpenChannelCount(rows, { nowMs: now }), 4);
 });
 
 test('tx scan range follows journal era, not only last 90 blocks', () => {
@@ -491,11 +520,207 @@ test('dynamic allowance brake: near-expiry and short window brake earlier', () =
 });
 
 
-test('safe defaults: close margin 900, close delivery budget by remaining lifetime', () => {
-  assert.equal(CLOSE_MARGIN_BLOCKS, 900n);
+test('adaptive brake: W2 actual remaining window does not stop at 21 turns', () => {
+  // Live 2026-12-26: plan 32 turns, escrow 1.0, cap 40071,
+  // duration 2400, close margin 1200. After 21 turns total Gn was
+  // 24,045,924; allowance was satisfied at block 2011231 with
+  // openedAt 2010625 and expiry 2013025 (1794 blocks remaining).
+  // The old 1 block/sec age estimate stopped here anyway.
+  const base = {
+    turnsOk: 21, totalGn: 24_045_924n,
+    snapshotCap: 40071n, currentCap: 641150n,
+    safeBlocks: 1500n, openedAt: 2010625n,
+    authoredOpenedAt: 2010630n, maxDuration: 2400n,
+    closeMarginBlocks: 1200n, expectedTurnBlocks: 48n,
+  };
+  const go = preTurnCapDecision({
+    ...base, currentBlock: 2011231n, currentBlockSource: 'best-head',
+  });
+  assert.equal(go.stop, false);
+  assert.equal(go.currentBlockSource, 'best-head');
+  assert.equal(go.remainingBlocks, 1794n);
+  assert.equal(go.closeMarginBlocks, 1200n);
+  assert.equal(go.occupancyBlocks, 48n);
+  assert.ok(go.requiredBlocks <= go.remainingBlocks);
+  assert.equal(go.targetGn, 48_085_200n);
+
+  // Near expiry still stops: 1100 blocks remain, less than the
+  // 1200-block close margin plus next-turn occupancy.
+  const nearExpiry = preTurnCapDecision({
+    ...base, currentBlock: 2011925n, currentBlockSource: 'best-head',
+  });
+  assert.equal(nearExpiry.stop, true);
+  assert.equal(nearExpiry.stopReason, 'window');
+  assert.equal(nearExpiry.remainingBlocks, 1100n);
+
+  // Allowance cap brake is preserved even with window to spare:
+  // projected Gn beyond cap x (duration - margin) stops.
+  const allowanceStop = preTurnCapDecision({
+    ...base, turnsOk: 42, totalGn: 48_091_848n,
+    currentBlock: 2011231n, currentBlockSource: 'best-head',
+  });
+  assert.equal(allowanceStop.stop, true);
+  assert.ok(allowanceStop.projectedGn > allowanceStop.targetGn);
+});
+
+test('adaptive brake: fallback block estimate is anchored and calibrated', () => {
+  // Twenty minutes after the Open snapshot: 1200s / 1.2s-per-block
+  // = 1000 blocks plus the 30-block safety pad, not 1200 blocks.
+  assert.equal(estimateCurrentBlock({
+    anchorBlock: 2010630n, anchorAtMs: 1_000_000,
+    nowMs: 1_000_000 + 20 * 60_000,
+  }), 2011660n);
+  assert.equal(estimateCurrentBlock({ anchorBlock: 0n, anchorAtMs: 1 }), 0n);
+});
+
+test('safe defaults: close margin 1200, close delivery budget by remaining lifetime', () => {
+  assert.equal(CLOSE_MARGIN_BLOCKS, 1200n);
   assert.equal(closeDeliveryBudget(2102n), 8); // boarders13p2 margin: absorbs session/close 502 resubmits
   assert.equal(closeDeliveryBudget(301n), 8);
   assert.equal(closeDeliveryBudget(300n), 5);
   assert.equal(closeDeliveryBudget(146n), 5); // near-expiry: poll, do not spam close
   assert.equal(closeDeliveryBudget(null), 5);
+});
+
+
+test('close escalation: in-progress critical window resubmits bounded, near expiry polls', () => {
+  assert.equal(closeEscalationDecision({
+    category: 'in-progress', remainingBlocks: 600n, escalations: 0,
+  }).action, 'brief-poll-resubmit');
+  assert.equal(closeEscalationDecision({
+    category: 'in-progress', remainingBlocks: 121n, escalations: 1,
+  }).countEscalation, true);
+  assert.equal(closeEscalationDecision({
+    category: 'in-progress', remainingBlocks: 120n, escalations: 0,
+  }).action, 'poll-expiry');
+  assert.equal(closeEscalationDecision({
+    category: 'in-progress', remainingBlocks: 600n, escalations: 2,
+  }).action, 'poll-expiry');
+  assert.equal(closeEscalationDecision({
+    category: 'in-progress', remainingBlocks: 601n, escalations: 0,
+  }).action, 'poll-to-critical');
+  assert.equal(closeEscalationDecision({
+    category: 'in-progress', remainingBlocks: 1000n, escalations: 2,
+  }).action, 'poll-expiry');
+  assert.equal(closeEscalationDecision({
+    category: 'reconciliation-unknown', remainingBlocks: 1000n,
+    closeAttempt: 7, deliveryBudget: 8,
+  }).action, 'brief-poll-resubmit');
+  assert.equal(closeEscalationDecision({
+    category: 'reconciliation-unknown', remainingBlocks: 1000n,
+    closeAttempt: 8, deliveryBudget: 8,
+  }).action, 'poll-expiry');
+  const watchdog = Object.assign(
+    new Error('close delivery watchdog timeout after 180s; channel still Open'),
+    { code: 'CLOSE_DELIVERY_TIMEOUT' });
+  assert.equal(closeFailureDecision(watchdog).category, 'reconciliation-unknown');
+  assert.equal(closeFailureDecision(watchdog).banMiner, false);
+});
+
+test('reader tx lookup: exact hash + sender/method verification', () => {
+  const txHash = '0x' + '1'.repeat(64);
+  const blockHash = '0x' + '2'.repeat(64);
+  const payload = [
+    { hash: '0x' + '3'.repeat(64), blockHash, method: 'forceOpen',
+      section: 'computeChannel', sender: '5Agent', success: true },
+    { hash: txHash, blockHash, method: 'forceOpen',
+      section: 'computeChannel', sender: '5Agent', success: true },
+  ];
+  assert.deepEqual(parseReaderTxLookup(payload, { txHash, address: '5Agent' }), {
+    txHash, blockHash, blockNumber: null, success: true,
+    sender: '5Agent', section: 'computeChannel', method: 'forceOpen',
+  });
+  assert.equal(parseReaderTxLookup(payload, { txHash, address: '5Other' }), null);
+  assert.equal(parseReaderTxLookup(
+    [{ ...payload[1], method: 'closeChannel' }], { txHash, address: '5Agent' }), null);
+  assert.equal(parseReaderTxLookup(
+    [{ ...payload[1], section: 'balances' }], { txHash, address: '5Agent' }), null);
+});
+
+test('channel open event extraction only counts exact extrinsic phase', () => {
+  const channelId = '0x' + 'a'.repeat(64);
+  const other = '0x' + 'b'.repeat(64);
+  const data = Object.assign([channelId, {
+      // Polkadot u32 codec shape: toHex is hex, toString decimal.
+      toHex: () => '0x001d6f3c', toString: () => '1929420',
+    }],
+    { names: ['channelId', 'ackDeadline'] });
+  const events = [
+    { phaseIndex: 4, section: 'computeChannel', method: 'ForceOpenRequested',
+      data: Object.assign([other, '1'], { names: ['channelId', 'ackDeadline'] }) },
+    { phaseIndex: 5, section: 'computeChannel', method: 'ForceOpenRequested', data },
+  ];
+  assert.deepEqual(extractChannelOpenEvent(events, 5),
+    { channelId, ackDeadline: '1929420', failed: false });
+  assert.equal(extractChannelOpenEvent(events, 6).channelId, null);
+});
+
+test('scanTxHttps direct reader lookup finds channel without block scan', async () => {
+  const txHash = '0x' + '1'.repeat(64);
+  const blockHash = '0x' + '2'.repeat(64);
+  const channelId = '0x' + 'a'.repeat(64);
+  let blockHashCalls = 0;
+  const api = {
+    rpc: { chain: {
+      getHeader: async () => ({ number: { toNumber: () => 1928823 } }),
+      getBlockHash: async () => { blockHashCalls++; throw new Error('scan must not run'); },
+      getBlock: async () => ({ block: { extrinsics: [
+        { hash: { toHex: () => txHash } },
+      ] } }),
+    } },
+    query: { system: { events: { at: async () => [{
+      phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } },
+      event: { section: 'computeChannel', method: 'ForceOpenRequested',
+        data: Object.assign([channelId, '1929420'],
+          { names: ['channelId', 'ackDeadline'] }) },
+    }] } } },
+    disconnect: async () => {},
+  };
+  const out = await scanTxHttps(txHash, {
+    address: '5Agent', readers: ['https://reader.example'],
+    fetchJsonImpl: async (url) => {
+      assert.match(url, /\/api\/accounts\/5Agent\/transactions$/);
+      return [{ hash: txHash, blockHash, method: 'forceOpen',
+        section: 'computeChannel', sender: '5Agent', success: true }];
+    },
+    connectApi: async () => api,
+  });
+  assert.equal(out.status, 'in_block');
+  assert.equal(out.channelId, channelId);
+  assert.equal(out.ackDeadline, '1929420');
+  assert.equal(out.via, 'reader-tx');
+  assert.equal(out.checkedBlocks, 1);
+  assert.equal(blockHashCalls, 0);
+});
+
+test('scanTxHttps parallel fallback: errors make unknown, all checked makes not_found', async () => {
+  const txHash = '0x' + '1'.repeat(64);
+  const makeApi = (failBlocks) => ({
+    rpc: { chain: {
+      getHeader: async () => ({ number: { toNumber: () => 100 } }),
+      getBlockHash: async (n) => {
+        if (failBlocks.has(n)) throw new Error(`RPC boom ${n}`);
+        return '0x' + String(n).padStart(64, '0');
+      },
+      getBlock: async () => ({ block: { extrinsics: [] } }),
+    } },
+    query: { system: { events: { at: async () => [] } } },
+    disconnect: async () => {},
+  });
+  const incomplete = await scanTxHttps(txHash, {
+    eraBirth: 90, eraPeriod: 10, concurrency: 4,
+    connectApi: async () => makeApi(new Set([99, 95])),
+  });
+  assert.equal(incomplete.status, 'unknown');
+  assert.equal(incomplete.totalBlocks, 16);
+  assert.ok(incomplete.checkedBlocks < incomplete.totalBlocks);
+  assert.match(incomplete.error, /scan incomplete: 2\/16 blocks failed/);
+
+  const complete = await scanTxHttps(txHash, {
+    eraBirth: 90, eraPeriod: 10, concurrency: 4,
+    connectApi: async () => makeApi(new Set()),
+  });
+  assert.equal(complete.status, 'not_found');
+  assert.equal(complete.checkedBlocks, 16);
+  assert.equal(complete.totalBlocks, 16);
 });
