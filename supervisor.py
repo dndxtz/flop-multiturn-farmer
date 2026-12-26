@@ -1555,7 +1555,11 @@ def _claim_now_locked(reason, escrow=None):
 def claim_retry_loop():
     last = 0.0
     last_background_check = 0.0
+    last_log_rotation = time.time()
     while True:
+        if time.time() - last_log_rotation >= 6 * 3600:
+            rotate_supervisor_logs()
+            last_log_rotation = time.time()
         st = load_state()
         pending = claim_state_pending()
         due = (pending or st.get("claimRetry")) and \
