@@ -747,7 +747,7 @@ test('canonical job plan keeps expected ranking and conservative gate together',
 
 test('exact escrow target forces planned escrow without changing voucher', () => {
   const row = miner({ miner: '5Target', operator: 'target-op',
-    cap_gflops: 660175, model: 'qwen/qwen3-14b', minEscrowFlop: 0.1,
+    cap_gflops: 1100000, model: 'qwen/qwen3-14b', minEscrowFlop: 0.1,
     maxDurationSeconds: 3600, maxTurns: 32,
     endpoint: 'https://target.example.com', offerOnly: false });
   const outcomes = { miners: {}, operators: {
@@ -764,7 +764,7 @@ test('exact escrow target forces planned escrow without changing voucher', () =>
   assert.equal(target.plannedEscrow, 2.0);
   assert.equal(target.gate.plannedEscrow, 2.0);
   assert.equal(target.voucherEstimate, normal.voucherEstimate);
-  assert.equal(target.expected.closeMarginBlocks, 1800);
+  assert.equal(target.expected.closeMarginBlocks, 1200);
   assert.equal(target.expected.refillUnlock, 4.0);
   assert.equal(target.expected.targetForced, true);
   assert.ok(target.expected.capitalEstimate >
@@ -778,12 +778,21 @@ test('exact escrow target forces planned escrow without changing voucher', () =>
   });
   assert.deepEqual(ranked.map((m) => m.miner), ['5Target']);
   assert.equal(ranked[0].plannedEscrow, 2.0);
-  // Short duration and unknown history never take the target bet.
+  // A 2400 window fits the target profile at margin 1200;
+  // shorter windows and unknown history never take the bet.
   assert.equal(filterAndRankMiners([
     { ...row, maxDurationSeconds: 2400 },
   ], {
     maxEscrow: 2.0, escrowTarget: 2.0, minPlannedEscrow: 2.0,
     minVoucherEstimate: 0.55, targetGn: 1, maxTurns: 32, outcomes,
+    requireCalibration: false,
+  }).length, 1);
+  assert.equal(filterAndRankMiners([
+    { ...row, maxDurationSeconds: 1800 },
+  ], {
+    maxEscrow: 2.0, escrowTarget: 2.0, minPlannedEscrow: 2.0,
+    minVoucherEstimate: 0.55, targetGn: 1, maxTurns: 32, outcomes,
+    requireCalibration: false,
   }).length, 0);
   assert.equal(filterAndRankMiners([row], {
     maxEscrow: 2.0, escrowTarget: 2.0, minPlannedEscrow: 2.0,
@@ -995,7 +1004,7 @@ test('adaptive duration gate: 1800 high-cap passes, low-cap and 1200 fail', () =
   const rows = [
     miner({ miner: '5Short1800', cap_gflops: 570000, maxDurationSeconds: 1800, endpoint: 'https://s.example.com', minEscrowFlop: 0.69 }),
     miner({ miner: '5Low1800', cap_gflops: 211286, maxDurationSeconds: 1800, endpoint: 'https://l.example.com', minEscrowFlop: 0.69 }),
-    miner({ miner: '5Short1200', cap_gflops: 660175, maxDurationSeconds: 1200, endpoint: 'https://x.example.com', minEscrowFlop: 0.69 }),
+    miner({ miner: '5Short1200', cap_gflops: 900000, maxDurationSeconds: 1200, endpoint: 'https://x.example.com', minEscrowFlop: 0.69 }),
   ];
   assert.deepEqual(filterAndRankMiners(rows, {
     maxEscrow: 0.69, targetGn, maxDuration: 2400, minDuration: 1800, closeMarginBlocks: 650,

@@ -75,7 +75,8 @@ Configuration is via environment variables — fill in your own:
                          disabled; ",,2.0" makes only slot 2 lock
                          exactly 2.0 FLOP while other slots keep
                          the normal tiers). Target slots require a
-                         3600 duration and finishTier >= 3, never
+                         2400 duration, 1200-block close margin,
+                         and finishTier >= 3, never
                          fall back to a lower tier, and stop after
                          two consecutive terminal failures.
   FLOP_FLOPSCAN_SHADOW   log-only Flopscan similar-escrow and
@@ -515,7 +516,7 @@ UNKNOWN_MINER_MAX_ESCROW = 0.8
 ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
     "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
 SLOT_ESCROW_TARGET_MIN_FINISH_TIER = 3
-SLOT_ESCROW_TARGET_DURATION = 3600
+SLOT_ESCROW_TARGET_DURATION = 2400
 SLOT_ESCROW_TARGET_STOP_LOSS_FAILURES = 2
 TERMINAL_FAIL_STATES = ("expired-open", "close-unknown",
                         "closed-unverified", "retired-cap0",
@@ -1927,7 +1928,8 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None,
         plan = plan_at(CLOSE_MARGIN_BLOCKS)
         if plan is None:
             return zero
-        if (plan["plannedEscrow"] >= HIGH_ESCROW_THRESHOLD
+        if (not escrow_target
+                and plan["plannedEscrow"] >= HIGH_ESCROW_THRESHOLD
                 and CLOSE_MARGIN_BLOCKS < HIGH_ESCROW_CLOSE_MARGIN_BLOCKS):
             plan = plan_at(HIGH_ESCROW_CLOSE_MARGIN_BLOCKS)
             if plan is None:
@@ -2134,7 +2136,9 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
         if escrow_target and abs(
                 (job.get("plannedEscrow") or 0) - escrow_target) > 1e-9:
             return False
-        if (job.get("plannedEscrow") or 0) >= HIGH_ESCROW_THRESHOLD and eff_dur < 3600:
+        if (not escrow_target
+                and (job.get("plannedEscrow") or 0) >= HIGH_ESCROW_THRESHOLD
+                and eff_dur < 3600):
             # Short high-escrow window: the 1800-block close buffer
             # already shrank the job in _job_efficiency. Only take
             # it when the shrunken job is still substantive; a
@@ -3418,7 +3422,14 @@ def worker(slot):
                         f"buka pengganti)")
                     time.sleep(min(park_remaining, 300)); continue
                 # Resume close segera; journal lama slot0 tanpa --journal custom
-                cmd = spend_cmd(slot) if pending == journal_path(slot) else \
+                resume_target = configured_slot_escrow_target(slot)
+                try:
+                    if float(jr.get("escrow") or 0) < resume_target:
+                        resume_target = 0.0
+                except Exception:
+                    resume_target = 0.0
+                cmd = spend_cmd(slot, escrow_target=resume_target) \
+                    if pending == journal_path(slot) else \
                     ["node", "spend_multiturn.mjs", *spend_args()]
                 # Persist operator reservation for the whole resume
                 # spend: if this supervisor dies, the orphan resume

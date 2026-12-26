@@ -1682,7 +1682,7 @@ async function main() {
       // passes journal_escrow): a >=1.10 channel keeps its 1800
       // close buffer even though fresh opens now start at 1200 and
       // upgrade only when the planned escrow reaches 1.10.
-      const resumeOpts = opts.escrow >= 1.10
+      const resumeOpts = opts.escrow >= 1.10 && !opts.escrowTarget
         ? { ...opts, closeMarginBlocks: Math.max(opts.closeMarginBlocks, 1800) }
         : opts;
       result = await runMultiTurnChannel(api, pair, target, resumeOpts, resume);
@@ -1761,9 +1761,10 @@ async function main() {
           plan.plannedEscrow < Math.max(0, Number(opts.minPlannedEscrow) || 0) ||
           (opts.escrowTarget > 0 &&
             (Math.abs(plan.plannedEscrow - opts.escrowTarget) > 1e-9 ||
-             effDur < 3600 ||
+             effDur < 2400 ||
              minerFinishTier({ ...fr, miner: target.miner }, outcomes) < 3)) ||
-          (plan.plannedEscrow >= 1.10 && effDur < 3600 &&
+          (!opts.escrowTarget && plan.plannedEscrow >= 1.10 &&
+            effDur < 3600 &&
             !(gatePlan.turns >= 16 && gatePlan.voucherEstimate >= 0.30))) {
         console.log(`   Skip miner ${target.miner.slice(0, 14)}… (fresh canonical job plan below floor: gateTurns=${gatePlan?.turns ?? 0} gateVoucherEst=${gatePlan?.voucherEstimate?.toFixed(4) ?? 'n/a'} expectedVoucherEst=${plan?.voucherEstimate?.toFixed(4) ?? 'n/a'} plannedEscrow=${plan?.plannedEscrow ?? 'n/a'} floor=${effectiveFloor} minPlannedEscrow=${opts.minPlannedEscrow || 0} escrowTarget=${opts.escrowTarget || 0} duration=${effDur}); no escrow opened`);
         return null;
@@ -1790,7 +1791,8 @@ async function main() {
       const signingOpts = {
         ...opts,
         escrow: plan.plannedEscrow,
-        closeMarginBlocks: plan.plannedEscrow >= 1.10
+        closeMarginBlocks: plan.plannedEscrow >= 1.10 &&
+          !opts.escrowTarget
           ? Math.max(opts.closeMarginBlocks, 1800)
           : opts.closeMarginBlocks,
       };

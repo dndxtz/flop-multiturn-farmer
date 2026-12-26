@@ -133,7 +133,7 @@ class SupervisorStateTest(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=str(env)):
                 self.sup.parse_turns_env(env)
 
-    def _miner(self, name, min_escrow, cap=660175, max_dur=3600, free=5):
+    def _miner(self, name, min_escrow, cap=900000, max_dur=3600, free=5):
         return {"name": name, "miner": "5" + name.ljust(47, "A"),
                 "endpoint": f"https://{name}.example", "ready": True,
                 "gasPaused": False, "capacity_free_slots": free,
@@ -301,7 +301,7 @@ class SupervisorStateTest(unittest.TestCase):
         # 1200 never passes: duration floor stays 1800
         # (2026-12-24 pick was maxDur 1200 voucherEst 0.0109
         # through a 1200 gate floor).
-        self.assertFalse(gate(self._miner("m1200", 0.45, cap=660175, max_dur=1200), 0.69))
+        self.assertFalse(gate(self._miner("m1200", 0.45, cap=900000, max_dur=1200), 0.69))
         self.assertFalse(gate(self._miner("m1200lo", 0.45, cap=200000, max_dur=1200), 0.69))
 
     def test_gate_duration_capped_at_recipe_3600(self):
@@ -842,7 +842,7 @@ class SupervisorStateTest(unittest.TestCase):
         # on the second pass. First pass remains 0.20.
         tiny = self._miner("mTinyFloor", 0.0, cap=90000, max_dur=3600)
         tiny.update({"model": "qwen/qwen3-4b", "maxTurns": 12})
-        medium = self._miner("mMediumFloor", 0.0, cap=660175,
+        medium = self._miner("mMediumFloor", 0.0, cap=900000,
                              max_dur=3600)
         medium.update({"maxTurns": 8})
         old = sup.FALLBACK_MIN_VOUCHER_EST
@@ -888,8 +888,8 @@ class SupervisorStateTest(unittest.TestCase):
 
         # Same miner/job: normal slot job-sizes below 2, target
         # slot plans exactly 2 with unchanged voucher potential,
-        # 1800 close margin, refill unlock 4, and priced capital.
-        row = self._miner("mTarget", 0.10, cap=660175, max_dur=3600)
+        # 1200 close margin, refill unlock 4, and priced capital.
+        row = self._miner("mTarget", 0.10, cap=1100000, max_dur=3600)
         row.update({"operator": "test-op", "offerOnly": False,
                     "maxTurns": 32})
         outcomes = sup.load_miner_outcomes()
@@ -901,7 +901,7 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(target["gate"]["plannedEscrow"], 2.0)
         self.assertAlmostEqual(
             target["voucherEstimate"], normal["voucherEstimate"])
-        self.assertEqual(target["expected"]["closeMarginBlocks"], 1800)
+        self.assertEqual(target["expected"]["closeMarginBlocks"], 1200)
         self.assertEqual(target["expected"]["refillUnlock"], 4.0)
         self.assertTrue(target["expected"]["targetForced"])
         self.assertGreater(
@@ -909,11 +909,15 @@ class SupervisorStateTest(unittest.TestCase):
             normal["expected"]["capitalEstimate"])
         self.assertTrue(target["gate"]["evGateOk"])
 
-        # Target gate: duration 3600 and finishTier >= 3 only.
+        # Target gate: duration >= 2400 and finishTier >= 3 only.
         self.assertTrue(sup.miner_passes_gate(
             row, 2.0, outcomes=outcomes, min_voucher_est=0.55,
             escrow_target=2.0))
-        short = dict(row, maxDurationSeconds=2400)
+        self.assertTrue(sup.miner_passes_gate(
+            dict(row, maxDurationSeconds=2400), 2.0,
+            outcomes=outcomes, min_voucher_est=0.55,
+            escrow_target=2.0))
+        short = dict(row, maxDurationSeconds=1800)
         self.assertFalse(sup.miner_passes_gate(
             short, 2.0, outcomes=outcomes, min_voucher_est=0.55,
             escrow_target=2.0))
@@ -932,7 +936,7 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--escrow-target") + 1], "2.0")
         self.assertEqual(
             cmd[cmd.index("--min-planned-escrow") + 1], "2.0")
-        self.assertEqual(cmd[cmd.index("--min-duration") + 1], "3600")
+        self.assertEqual(cmd[cmd.index("--min-duration") + 1], "2400")
         normal_cmd = sup.spend_cmd(0, miner=row["miner"], escrow=1.18)
         self.assertEqual(
             normal_cmd[normal_cmd.index("--escrow-target") + 1], "0.0")
@@ -1131,21 +1135,21 @@ class SupervisorStateTest(unittest.TestCase):
             tiny, 1.18, min_voucher_est=0.09))
         # 14b 8 turns = 0.183: fallback band (planned 0.25);
         # 12 turns = 0.275 clears Tier A on a 3600 window.
-        big = self._miner("mBig8", 0.0, cap=660175, max_dur=3600)
+        big = self._miner("mBig8", 0.0, cap=900000, max_dur=3600)
         big.update({"maxTurns": 8})
         self.assertFalse(self.sup.miner_passes_gate(big, 1.18))
         self.assertTrue(self.sup.miner_passes_gate(
             big, 1.18, min_voucher_est=0.09))
         big.update({"maxTurns": 12})
         self.assertTrue(self.sup.miner_passes_gate(big, 1.18))
-        short = self._miner("mShort12", 0.0, cap=660175, max_dur=2400)
+        short = self._miner("mShort12", 0.0, cap=900000, max_dur=2400)
         short.update({"maxTurns": 12})
         # Planned escrow sizes to 0.37 under the 1.18 ceiling, so
         # the high-escrow short-window rule does not bind.
         self.assertTrue(self.sup.miner_passes_gate(short, 1.18))
         # minEscrow 1.18 forces planned 1.18: shrunken 1800-margin
         # job (10 turns/0.229) fails >=16 turns / >=0.30 voucher.
-        dear = self._miner("mShortDear", 1.18, cap=660175, max_dur=2400)
+        dear = self._miner("mShortDear", 1.18, cap=900000, max_dur=2400)
         dear.update({"maxTurns": 12})
         self.assertFalse(self.sup.miner_passes_gate(dear, 1.18))
         # Learned ratio16 cap40434, minEscrow 1.0: at margin 900
@@ -1211,7 +1215,7 @@ class SupervisorStateTest(unittest.TestCase):
         # minEscrow 1.18 forces planned 1.18 for voucher ~0.229
         # with no adaptive proof; lowering floor admits no
         # lopsided lock.
-        dear = self._miner("mDearB", 1.18, cap=660175, max_dur=2400)
+        dear = self._miner("mDearB", 1.18, cap=900000, max_dur=2400)
         dear.update({"maxTurns": 12, "operator": "dear-op"})
         self.assertFalse(sup.miner_passes_gate(
             dear, 1.18, min_voucher_est=0.09))
