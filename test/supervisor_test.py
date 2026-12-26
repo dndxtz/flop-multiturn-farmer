@@ -108,7 +108,29 @@ class SupervisorStateTest(unittest.TestCase):
             pause("STOP [429] reason=rate_limited "
                   "retry_after_seconds=28800: do not retry"),
             28800)
+        self.assertEqual(
+            pause("STOP [429] reason=rate_limited "
+                  "retry_after_seconds=60: do not retry"),
+            60)
         self.assertEqual(pause("503 faucet_busy busy_queue"), 0)
+
+
+    def test_strategy_config_rejects_invalid_bounds(self):
+        env = dict(os.environ)
+        env.update({
+            "FLOP_RESERVE": "-5", "FLOP_MAX_FEE": "0",
+            "FLOP_OPEN_ERA_PERIOD": "0",
+            "FLOP_CLAIM_BACKGROUND_DURATION_SEC": "0",
+            "FLOP_CLAIM_BACKGROUND_TRIES": "0",
+        })
+        with self.assertRaises(SystemExit) as raised:
+            self.sup.validate_strategy_config(env)
+        message = str(raised.exception)
+        for name in ("FLOP_RESERVE", "FLOP_MAX_FEE",
+                     "FLOP_OPEN_ERA_PERIOD",
+                     "FLOP_CLAIM_BACKGROUND_DURATION_SEC",
+                     "FLOP_CLAIM_BACKGROUND_TRIES"):
+            self.assertIn(name, message)
 
     def test_claim_gate_unchanged(self):
         d = self.sup.claim_gate_decision

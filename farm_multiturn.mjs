@@ -32,6 +32,11 @@ import { farmResumeGate, farmStateResumable, loadFarmState, saveFarmState } from
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function numericOption(raw, transform = (value) => value) {
+  const value = numArg(raw, null);
+  return value === null || !Number.isFinite(value) ? null : transform(value);
+}
+
 function parseArgs(argv) {
   const opts = {
     keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
@@ -56,12 +61,12 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--channels' && argv[i + 1]) opts.channels = Math.max(1, Math.floor(numArg(argv[++i], opts.channels)));
-    else if (a === '--escrow' && argv[i + 1]) opts.escrow = Math.max(0.51, numArg(argv[++i], opts.escrow));
-    else if (a === '--turns' && argv[i + 1]) opts.turns = Math.max(1, Math.min(40, Math.floor(numArg(argv[++i], opts.turns))));
-    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(8, Math.min(1024, Math.floor(numArg(argv[++i], opts.maxTokens))));
-    else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, numArg(argv[++i], opts.maxFee));
-    else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = Math.max(10, Math.floor(numArg(argv[++i], opts.claimTries)));
-    else if (a === '--claim-every' && argv[i + 1]) opts.claimEvery = Math.max(0, Math.floor(numArg(argv[++i], opts.claimEvery)));
+    else if (a === '--escrow' && argv[i + 1]) opts.escrow = numericOption(argv[++i], (value) => Math.max(0.51, value));
+    else if (a === '--turns' && argv[i + 1]) opts.turns = numericOption(argv[++i], (value) => Math.max(1, Math.min(40, Math.floor(value))));
+    else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = numericOption(argv[++i], (value) => Math.max(8, Math.min(1024, Math.floor(value))));
+    else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = numericOption(argv[++i], (value) => Math.max(1, value));
+    else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = numericOption(argv[++i], (value) => Math.max(10, Math.floor(value)));
+    else if (a === '--claim-every' && argv[i + 1]) opts.claimEvery = numericOption(argv[++i], (value) => Math.max(0, Math.floor(value)));
     else if ([
       '--min-turns', '--max-duration', '--min-duration', '--safe-blocks',
       '--close-margin-blocks', '--open-era-period', '--open-tip-flop',
@@ -75,8 +80,8 @@ function parseArgs(argv) {
     else if (a === '--fresh') opts.fresh = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--skip-preflight') opts.skipPreflight = true;
-    else if (a === '--max-loss' && argv[i + 1]) opts.maxLoss = Math.max(0, numArg(argv[++i], 0));
-    else if (a === '--session-timeout' && argv[i + 1]) opts.sessionTimeout = numArg(argv[++i], null);
+    else if (a === '--max-loss' && argv[i + 1]) opts.maxLoss = numericOption(argv[++i], (value) => Math.max(0, value));
+    else if (a === '--session-timeout' && argv[i + 1]) opts.sessionTimeout = numericOption(argv[++i], (value) => value);
     else if (a === '--rpc' && argv[i + 1]) opts.rpc = String(argv[++i]);
     else if (a === '--reader' && argv[i + 1]) opts.reader = String(argv[++i]);
     else if (a === '--faucet' && argv[i + 1]) opts.faucet = String(argv[++i]);
@@ -99,6 +104,18 @@ function parseArgs(argv) {
     ...required.filter((key) => opts[key] === null).map((key) => `--${key}`),
     ...requiredSpend.filter((flag) => !(flag in opts.spendStrategy)),
   ];
+  const invalidSpend = requiredSpend.filter((flag) => {
+    if (!(flag in opts.spendStrategy)) return false;
+    if (flag === '--prompt-mode') {
+      return !['repeat', 'natural'].includes(opts.spendStrategy[flag]);
+    }
+    return numericOption(opts.spendStrategy[flag]) === null;
+  });
+  if (invalidSpend.length) {
+    console.error(`Invalid required strategy options: ${invalidSpend.join(', ')}. ` +
+      'Replace every placeholder with a numeric value for your own setup.');
+    process.exit(1);
+  }
   if (missing.length) {
     console.error(`Missing required strategy options: ${missing.join(', ')}. ` +
       'Choose values for your own setup; placeholders are not defaults.');

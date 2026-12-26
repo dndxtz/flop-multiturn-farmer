@@ -9,7 +9,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillClaimDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillClaimDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -1254,6 +1254,28 @@ test('strategy placeholders: direct spend has no bundled setup', () => {
   assert.equal(parseSpendArgs(['--escrow', '0.01']).escrow, 0.05);
   assert.equal(parseSpendArgs(['--min-voucher-est', '0.07']).minVoucherEstimate, 0.07);
   assert.equal(parseSpendArgs(['--min-planned-escrow', '1']).minPlannedEscrow, 1);
+});
+
+
+test('strategy placeholders and prompt mode fail closed', () => {
+  const repeat = parseSpendArgs(['--prompt-tokens', '31000',
+    '--prompt-mode', 'repeat']);
+  assert.equal(repeat.repeatPrompt, true);
+  const invalid = parseSpendArgs([
+    '--escrow', '<FLOP>', '--turns', '<N>', '--min-turns', '<N>',
+    '--max-tokens', '<N>', '--max-fee', '<N>', '--max-duration', '<SECONDS>',
+    '--min-duration', '<SECONDS>', '--safe-blocks', '<N>',
+    '--close-margin-blocks', '<N>', '--open-era-period', '<N>',
+    '--open-tip-flop', '<FLOP>', '--min-voucher-est', '<N>',
+    '--fallback-min-voucher-est', '<N>', '--min-planned-escrow', '<FLOP>',
+    '--max-parallel', '<N>', '--prompt-tokens', '<N>',
+    '--prompt-mode', 'repeat',
+  ]);
+  assert.equal(invalid.escrow, null);
+  assert.equal(invalid.turns, null);
+  assert.equal(invalid.promptTokens, null);
+  assert.ok(missingSpendOptions(invalid).includes('--escrow'));
+  assert.ok(missingSpendOptions(invalid).includes('--prompt-tokens'));
 });
 
 test('operator ack-fail penalty: cooldown, demotion, history factor', () => {

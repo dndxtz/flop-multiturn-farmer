@@ -1354,8 +1354,9 @@ def claim_rate_limit_pause_seconds(text):
     The claim worker emits a structured STOP marker containing the
     faucet reason and Retry-After value. Older segments only contain
     the generic STOP [429] text, so both forms are recognised. A
-    six-hour minimum preserves the existing IP-budget protection;
-    a longer server Retry-After always wins.
+    IP-budget and unknown-duration limits retain a six-hour
+    minimum. A transient rate limit with an explicit Retry-After
+    pauses for that server-provided duration.
     """
     text = str(text or "")
     if "ip_daily_budget" not in text and "STOP [429]" not in text:
@@ -1364,7 +1365,9 @@ def claim_rate_limit_pause_seconds(text):
     if not match:
         match = re.search(r"Retry-After\s+(\d+)s", text)
     retry_after = int(match.group(1)) if match else 0
-    return max(6 * 3600, retry_after)
+    if "ip_daily_budget" in text or "reason=" not in text or retry_after <= 0:
+        return max(6 * 3600, retry_after)
+    return retry_after
 
 
 def claim_now(reason, escrow=None):
@@ -4023,6 +4026,55 @@ def validate_strategy_config(env=None):
         raise SystemExit("Prompt and duration configuration must be positive")
     if GN_PER_TURN < 1 or QUALITY_TARGET_TURNS < 1:
         raise SystemExit("Gn reference and quality target must be positive")
+    numeric_bounds = {
+        "FLOP_MAX_PARALLEL": (1, None), "FLOP_RESERVE": (0, None),
+        "FLOP_MIN_VOUCHER_EST": (0, None),
+        "FLOP_FALLBACK_MIN_VOUCHER_EST": (0, None),
+        "FLOP_MIN_PLANNED_ESCROW": (0, None),
+        "FLOP_TURNS": (1, None), "FLOP_MIN_TURNS": (1, None),
+        "FLOP_CLOSE_MARGIN_BLOCKS": (0, None),
+        "FLOP_PROMPT_TOKENS": (1, None), "FLOP_MAX_TOKENS": (1, None),
+        "FLOP_MAX_DURATION": (1, None), "FLOP_MIN_DURATION": (1, None),
+        "FLOP_SAFE_BLOCKS": (100, None), "FLOP_MAX_FEE": (0, None),
+        "FLOP_OPEN_ERA_PERIOD": (4, None),
+        "FLOP_OPEN_TIP_FLOP": (0, None),
+        "FLOP_QUALITY_TARGET_TURNS": (1, None),
+        "FLOP_GN_PER_TURN_REFERENCE": (1, None),
+        "FLOP_UNKNOWN_MINER_MAX_ESCROW": (0, None),
+        "FLOP_CLAIM_TARGET_REFILL": (0, None),
+        "FLOP_CLAIM_BACKGROUND_BALANCE": (0, None),
+        "FLOP_CLAIM_BACKGROUND_RUNWAY_BALANCE": (0, None),
+        "FLOP_CLAIM_BACKGROUND_DURATION_SEC": (1, None),
+        "FLOP_CLAIM_BACKGROUND_TRIES": (1, None),
+    }
+    invalid = []
+    parsed = {}
+    for name, (minimum, maximum) in numeric_bounds.items():
+        try:
+            value = float(str(env.get(name)).strip())
+        except (TypeError, ValueError):
+            invalid.append(name); continue
+        parsed[name] = value
+        if value < minimum or (name == "FLOP_MAX_FEE" and value <= 0):
+            invalid.append(name)
+    if str(env.get("FLOP_PROMPT_MODE") or "").strip() not in ("repeat", "natural"):
+        invalid.append("FLOP_PROMPT_MODE")
+    tiers_raw = str(env.get("FLOP_ESCROW_TIERS") or env.get("FLOP_ESCROW") or "")
+    try:
+        tiers = [float(part) for part in tiers_raw.replace(";", ",").split(",")
+                 if part.strip()]
+    except ValueError:
+        tiers = []
+    if not tiers or any(tier <= 0 for tier in tiers):
+        invalid.append("FLOP_ESCROW_TIERS")
+    if parsed.get("FLOP_MIN_TURNS", 0) > parsed.get("FLOP_TURNS", 0):
+        invalid.append("FLOP_MIN_TURNS")
+    if parsed.get("FLOP_MIN_DURATION", 0) > parsed.get("FLOP_MAX_DURATION", 0):
+        invalid.append("FLOP_MIN_DURATION")
+    if invalid:
+        raise SystemExit(
+            "Invalid strategy configuration: " + ", ".join(sorted(set(invalid)))
+            + ". Replace placeholders with valid values for your own setup.")
 
 
 def main():
