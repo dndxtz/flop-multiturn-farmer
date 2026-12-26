@@ -2503,7 +2503,7 @@ def escrow_target_priority_operators(slot, miners, banned=(),
         return set()
     priority = set()
     for target_slot in range(MAX_PARALLEL):
-        if target_slot == slot:
+        if target_slot == slot or target_slot in SKIP_SLOTS:
             continue
         target = active_slot_escrow_target(target_slot)
         if not target:

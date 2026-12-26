@@ -24,7 +24,7 @@ import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/rec
 import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision, terminalJournalRestoreState } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
-import { PROMPTS, buildRepeatPrompt, buildNaturalPrompt } from './lib/dossier.mjs';
+import { PROMPTS, buildRepeatPrompt, buildNaturalPrompt, estimateNaturalPromptTokens } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
@@ -349,6 +349,8 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
     minVoucherEstimate: opts.minVoucherEstimate,
     minPlannedEscrow: opts.minPlannedEscrow,
     escrowTarget: opts.escrowTarget || 0,
+    escrowTargetDuration: opts.escrowTargetDuration,
+    escrowTargetMinFinishTier: opts.escrowTargetMinFinishTier,
     tipEstimate: opts.openTipFlop,
   });
 }
@@ -985,7 +987,10 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
 
     // Exact context-window safety brake: track metered tokens (receipt.gN / 30) safely below 32,768
-    const estPromptTokens = Math.ceil(messages.reduce((acc, m) => acc + String(m.content || '').length, 0) / 4.0);
+    const promptText = messages.map((m) => String(m.content || '')).join('\n');
+    const estPromptTokens = naturalPromptMode
+      ? estimateNaturalPromptTokens(promptText)
+      : Math.ceil(promptText.length / 4.0);
     const nextProjTokens = ((repeatPromptText || naturalPromptMode) ? estPromptTokens : Math.max(estPromptTokens, lastTurnTokens)) + opts.maxTokens + 300;
     if (turnsOk >= 1 && nextProjTokens >= 31_200) {
       messages.pop();
