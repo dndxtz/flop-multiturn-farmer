@@ -24,7 +24,7 @@ import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/rec
 import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision, terminalJournalRestoreState } from './lib/journal.mjs';
 import { loadSdkInternal } from './lib/sdk.mjs';
-import { PROMPTS, buildRepeatPrompt } from './lib/dossier.mjs';
+import { PROMPTS, buildRepeatPrompt, buildNaturalPrompt } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
@@ -913,8 +913,10 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   if (!resumeCheckpoint || resumeTurns) {
   const messages = [];
   let lastTurnTokens = 0;
-  const repeatPromptText = opts.repeatPrompt ? buildRepeatPrompt(opts.promptTokens || 30000) : null;
-  if (repeatPromptText) console.log(`[repeat-prompt] ${repeatPromptText.length} chars (~${Math.round(repeatPromptText.length / 3.3)} tokens) fresh context every turn, max_tokens=${opts.maxTokens}`);
+  const naturalPromptMode = opts.promptMode === 'natural';
+  const repeatPromptText = opts.repeatPrompt && !naturalPromptMode ? buildRepeatPrompt(opts.promptTokens || 30000) : null;
+  if (naturalPromptMode) console.log(`[natural-prompt] seeded varied table task, ~${opts.promptTokens || 30000} tokens, fresh context every turn, max_tokens=${opts.maxTokens}`);
+  else if (repeatPromptText) console.log(`[repeat-prompt] ${repeatPromptText.length} chars (~${Math.round(repeatPromptText.length / 3.3)} tokens) fresh context every turn, max_tokens=${opts.maxTokens}`);
 
   // Actual best head for the brake, one bounded read per turn
   // (turns take tens of seconds, so this is not hot-path RPC).
@@ -964,8 +966,10 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     console.log(`[brake] phase=${phase} turns=${turnsOk} stop=${brake.stop} reason=${brake.stopReason || 'none'} currentBlock=${brake.currentBlock} source=${brake.currentBlockSource || 'unknown'} remainingBlocks=${brake.remainingBlocks ?? 'unknown'} closeMargin=${brake.closeMarginBlocks} waitBlocks=${brake.waitBlocks ?? 'unknown'} occupancyBlocks=${brake.occupancyBlocks} requiredBlocks=${brake.requiredBlocks ?? 'unknown'} totalGn=${totalGn} nextGn~${brake.avgGnPerTurn} projectedGn=${brake.projectedGn} cap=${brake.capGnPerBlock}/blk targetGn=${brake.targetGn}`);
   };
   for (let t = turnsOk; t < effectiveMaxTurns; t++) {
-    const userPrompt = repeatPromptText || PROMPTS[t % PROMPTS.length];
-    if (repeatPromptText) messages.length = 0; // fresh ~30k context per turn, no accumulation
+    const userPrompt = naturalPromptMode
+      ? buildNaturalPrompt(opts.promptTokens || 30000, `${u8aToHex(channelId)}:${t + 1}`)
+      : (repeatPromptText || PROMPTS[t % PROMPTS.length]);
+    if (repeatPromptText || naturalPromptMode) messages.length = 0; // fresh ~30k context per turn, no accumulation
     messages.push({ role: 'user', content: userPrompt });
 
     // Pre-turn allowance/window brake: projected Gn must fit the
@@ -981,7 +985,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
     // Exact context-window safety brake: track metered tokens (receipt.gN / 30) safely below 32,768
     const estPromptTokens = Math.ceil(messages.reduce((acc, m) => acc + String(m.content || '').length, 0) / 4.0);
-    const nextProjTokens = (repeatPromptText ? estPromptTokens : Math.max(estPromptTokens, lastTurnTokens)) + opts.maxTokens + 300;
+    const nextProjTokens = ((repeatPromptText || naturalPromptMode) ? estPromptTokens : Math.max(estPromptTokens, lastTurnTokens)) + opts.maxTokens + 300;
     if (turnsOk >= 1 && nextProjTokens >= 31_200) {
       messages.pop();
       console.log(`  -> Exact context safety brake (~${Math.max(estPromptTokens, lastTurnTokens)} prompt + ${opts.maxTokens} output approaching 32.7k limit) — proceeding to settle!`);
@@ -1488,7 +1492,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 async function main() {
   const opts = parseSpendArgs(process.argv.slice(2), { defaultMaxDuration: DEFAULT_MAX_DURATION_SECONDS });
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs [--escrow 0.8] [--turns 40] [--min-turns 8] [--max-tokens 8] [--max-fee 105]  [--miner SS58] [--miner-candidates SS58,SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt] [--journal PATH] [--max-parallel N] [--escrow-target FLOP]');
+    console.log('Usage: node spend_multiturn.mjs [--escrow 0.8] [--turns 40] [--min-turns 8] [--max-tokens 8] [--max-fee 105]  [--miner SS58] [--miner-candidates SS58,SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt --prompt-mode repeat|natural] [--journal PATH] [--max-parallel N] [--escrow-target FLOP]');
     process.exit(0);
   }
   opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);

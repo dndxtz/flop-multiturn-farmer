@@ -458,6 +458,9 @@ FLOPMESH_MINERS_URL = str(
     os.environ.get("FLOP_FLOPMESH_MINERS_URL")
     or "https://flopmesh.com/api/miners?all=1")
 
+PROMPT_MODE = str(os.environ.get("FLOP_PROMPT_MODE") or "repeat").lower()
+if PROMPT_MODE not in ("repeat", "natural"):
+    raise SystemExit("FLOP_PROMPT_MODE must be repeat or natural")
 GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
 # Miner gate quality target: at least 16 turns of allowance potential.
 # Gating only on MIN_TURNS (8) traps the farm in the cheapest tier even
@@ -470,6 +473,7 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--min-turns", str(MIN_TURNS), "--max-tokens", "8",
               "--max-fee", "105", "--safe-blocks", "1500",
               "--prompt-tokens", "31000", "--repeat-prompt",
+              "--prompt-mode", PROMPT_MODE,
               "--max-duration", "3600", "--min-duration", "1800",
               "--max-parallel", str(MAX_PARALLEL),
               "--target-gn", str(GN_TARGET), "--close-margin-blocks", "1200",
@@ -2654,6 +2658,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             "--min-turns", str(min_turns), "--max-tokens", "8",
             "--max-fee", "105", "--safe-blocks", "1500",
             "--prompt-tokens", "31000", "--repeat-prompt",
+              "--prompt-mode", PROMPT_MODE,
             "--max-duration", "3600", "--min-duration",
             str(SLOT_ESCROW_TARGET_DURATION if escrow_target else 1800),
               "--max-parallel", str(MAX_PARALLEL),

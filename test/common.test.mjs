@@ -13,7 +13,7 @@ import {
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
 } from '../lib/state.mjs';
-import { INITIAL_CONTEXT, PROMPTS } from '../lib/dossier.mjs';
+import { INITIAL_CONTEXT, PROMPTS, buildNaturalPrompt } from '../lib/dossier.mjs';
 import { enrichMinerCaps, minerCapCandidate } from '../lib/miner_caps.mjs';
 
 test('parseFlopToRaw / formatFlop are exact', () => {
@@ -629,6 +629,11 @@ test('dossier size is measured and stable', () => {
   assert.equal(INITIAL_CONTEXT.length, 38889);
   assert.equal(PROMPTS.length, 28);
   assert.ok(PROMPTS[0].startsWith(INITIAL_CONTEXT));
+  const natural = buildNaturalPrompt(31000, 'channel:1');
+  assert.ok(natural.length >= 102300 && natural.length < 102700);
+  assert.equal(natural, buildNaturalPrompt(31000, 'channel:1'));
+  assert.notEqual(natural, buildNaturalPrompt(31000, 'channel:2'));
+  assert.match(natural, /Operations dataset for analysis/);
 });
 
 test('miner ranking prefers allowance cap over cap_gflops/load', () => {
@@ -1243,6 +1248,9 @@ test('safe defaults: direct spend carries supervisor recipe', () => {
   assert.equal(opts.maxParallel, 2);
   assert.equal(opts.promptTokens, 31000);
   assert.equal(opts.repeatPrompt, true);
+  assert.equal(opts.promptMode, 'repeat');
+  assert.equal(parseSpendArgs(['--prompt-mode', 'natural']).promptMode, 'natural');
+  assert.equal(parseSpendArgs(['--prompt-mode', 'bogus']).promptMode, 'repeat');
   assert.equal(opts.safeBlocks, 1500);
   assert.equal(opts.closeMarginBlocks, 1200);
   assert.equal(opts.minDuration, 1800);

@@ -467,3 +467,8 @@ python3 test/supervisor_test.py            # supervisor state/balance/platform g
 ## License
 
 Released under the [MIT License](LICENSE).
+
+
+### Prompt Mode
+
+The default prompt mode is `repeat`, the proven long dossier repeated with fresh context every turn. Set `FLOP_PROMPT_MODE=natural` in the supervisor environment (or pass `--prompt-mode natural` to spend) to test seeded, varied analytical table tasks at the same approximate input size and short output limit. Natural prompts are deterministic per channel and turn so resume regenerates the same turn prompt. Compare Gn per turn, latency, session success, and settle rate before making natural mode a default.
