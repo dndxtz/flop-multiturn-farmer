@@ -2410,6 +2410,43 @@ def select_escrow_tier(miners, tiers, banned=(), exclude_miners=(),
     skipped = [t for t in tiers if t < tier and t in empty]
     return tier, pool, skipped, floor_used
 
+def escrow_target_priority_operators(slot, miners, banned=(),
+                                     exclude_miners=(),
+                                     exclude_operators=()):
+    """Best operator reserved for each idle escrow-target slot.
+
+    The largest planned escrow should get first claim on the best
+    qualifying operator instead of normal slots repeatedly taking
+    it and leaving the target slot idle. Only the target pool's
+    top operator is reserved, and only while that slot is idle
+    (terminal journal, no persisted open intent). Normal slots may
+    still use every other operator.
+    """
+    if active_slot_escrow_target(slot):
+        return set()
+    priority = set()
+    for target_slot in range(MAX_PARALLEL):
+        if target_slot == slot:
+            continue
+        target = active_slot_escrow_target(target_slot)
+        if not target:
+            continue
+        if not _journal_is_terminal(journal_record(target_slot)):
+            continue
+        if read_open_intent(target_slot):
+            continue
+        _tier, pool, _skipped, _floor = select_escrow_tier(
+            miners, (target,), banned,
+            exclude_miners=exclude_miners,
+            exclude_operators=exclude_operators,
+            escrow_target=target)
+        if pool:
+            operator = str(pool[0].get("operator") or "").lower()
+            if operator:
+                priority.add(operator)
+    return priority
+
+
 def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None,
                              escrow_target=0.0):
     """Sequential funnel at the highest tier considered, so an idle
@@ -3604,6 +3641,14 @@ def worker(slot):
                         f"scan lagi {SCAN_INTERVAL_SECONDS}s")
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
                 escrow_target = active_slot_escrow_target(slot)
+                priority_ops = escrow_target_priority_operators(
+                    slot, data, banned,
+                    exclude_miners=reserved_miners,
+                    exclude_operators=reserved_ops)
+                if priority_ops:
+                    log(f"w{slot} escrow-target priority reserves "
+                        f"operator(s) {sorted(priority_ops)}")
+                    reserved_ops = set(reserved_ops) | priority_ops
                 scan_tiers = ((escrow_target,) if escrow_target
                               else ESCROW_TIERS[tier_offset:])
                 tier, pool, skipped, gate_floor = select_escrow_tier(
@@ -3712,6 +3757,12 @@ def worker(slot):
                     reserved_miners_operators(slot, rows=data)
                 if blockers:
                     raise RepickMiner("; ".join(blockers))
+                priority_ops = escrow_target_priority_operators(
+                    slot, data, banned,
+                    exclude_miners=reserved_miners,
+                    exclude_operators=reserved_ops)
+                if priority_ops:
+                    reserved_ops = set(reserved_ops) | priority_ops
                 if chosen_rows:
                     flap_cooldown = strict_flap_cooldown_miners()
                     chosen_rows = [

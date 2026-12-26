@@ -1810,6 +1810,36 @@ class SupervisorStateTest(unittest.TestCase):
             log_fn=logs.append, metric_fn=metrics.append)
         self.assertEqual(calls, [band[1]["miner"]])
 
+    def test_escrow_target_priority_reserves_top_operator(self):
+        sup = self.sup
+        originals = {
+            name: getattr(sup, name) for name in (
+                "MAX_PARALLEL", "active_slot_escrow_target",
+                "journal_record", "read_open_intent",
+                "select_escrow_tier")}
+        try:
+            sup.MAX_PARALLEL = 3
+            sup.active_slot_escrow_target = (
+                lambda slot: 2.0 if slot == 2 else 0.0)
+            sup.journal_record = lambda slot: {"state": "settled"}
+            sup.read_open_intent = lambda slot: None
+            sup.select_escrow_tier = lambda *a, **k: (
+                2.0, [{"operator": "Best-Op"},
+                      {"operator": "other-op"}], [], 0.55)
+            self.assertEqual(
+                sup.escrow_target_priority_operators(0, []),
+                {"best-op"})
+            # Target slot itself is never blocked by its reservation.
+            self.assertEqual(
+                sup.escrow_target_priority_operators(2, []), set())
+            # Once target slot has an intent, normal reservation ends.
+            sup.read_open_intent = lambda slot: {"slot": slot}
+            self.assertEqual(
+                sup.escrow_target_priority_operators(0, []), set())
+        finally:
+            for name, value in originals.items():
+                setattr(sup, name, value)
+
 
 if __name__ == "__main__":
     unittest.main()
