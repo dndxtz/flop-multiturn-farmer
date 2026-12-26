@@ -1176,6 +1176,11 @@ class SupervisorStateTest(unittest.TestCase):
                         canonical["voucherEstimate"])
         self.assertEqual(canonical["plannedEscrow"],
                          canonical["expected"]["plannedEscrow"])
+        # Pick logging must use the same outcomes ledger as the
+        # gate; omitting it falls back to ratio 32 and understates
+        # voucher/planned escrow versus spend pre-sign.
+        src = open(os.path.join(ROOT, "supervisor.py")).read()
+        self.assertIn("canonical_job_plan(\n                    pick, escrow, pick_outcomes)", src)
         # Quality band is the exact offer-probe set; weak miner excluded.
         best = self._miner("bandBest", 0.10, cap=648699, max_dur=3600)
         best["operator"] = "band-op-best"

@@ -2933,10 +2933,13 @@ def worker(slot):
                 chosen_miner = pick.get("miner")
                 skip_note = (f"tier {skipped} dilewati: 0 miner lolos gate; "
                              if skipped else "")
+                pick_outcomes = load_miner_outcomes()
                 planned_max = max(
-                    (_job_efficiency(m, escrow).get("plannedEscrow") or escrow)
+                    (_job_efficiency(m, escrow, pick_outcomes)
+                     .get("plannedEscrow") or escrow)
                     for m in chosen_rows) if chosen_rows else escrow
-                pick_plan = canonical_job_plan(pick, escrow) or {}
+                pick_plan = canonical_job_plan(
+                    pick, escrow, pick_outcomes) or {}
                 pick_expected = pick_plan.get("expected") or {}
                 pick_gate = pick_plan.get("gate") or {}
                 log(f"w{slot} escrow ceiling {escrow} planned<={planned_max} dipilih; {skip_note}"
