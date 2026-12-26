@@ -346,6 +346,7 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
     minDuration: opts.minDuration, closeMarginBlocks: opts.closeMarginBlocks,
     maxTurns: opts.turns, promptTokens: opts.promptTokens || 31000,
     minVoucherEstimate: opts.minVoucherEstimate,
+    minPlannedEscrow: opts.minPlannedEscrow,
     tipEstimate: opts.openTipFlop,
   });
 }
@@ -1720,9 +1721,10 @@ async function main() {
           (effectiveFloor > 0 && !gatePlan.evGateOk) ||
           (effectiveFloor > 0 &&
             gatePlan.voucherEstimate < effectiveFloor) ||
+          plan.plannedEscrow < Math.max(0, Number(opts.minPlannedEscrow) || 0) ||
           (plan.plannedEscrow >= 1.10 && effDur < 3600 &&
             !(gatePlan.turns >= 16 && gatePlan.voucherEstimate >= 0.30))) {
-        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (fresh canonical job plan below floor: gateTurns=${gatePlan?.turns ?? 0} gateVoucherEst=${gatePlan?.voucherEstimate?.toFixed(4) ?? 'n/a'} expectedVoucherEst=${plan?.voucherEstimate?.toFixed(4) ?? 'n/a'} plannedEscrow=${plan?.plannedEscrow ?? 'n/a'} floor=${effectiveFloor}); no escrow opened`);
+        console.log(`   Skip miner ${target.miner.slice(0, 14)}… (fresh canonical job plan below floor: gateTurns=${gatePlan?.turns ?? 0} gateVoucherEst=${gatePlan?.voucherEstimate?.toFixed(4) ?? 'n/a'} expectedVoucherEst=${plan?.voucherEstimate?.toFixed(4) ?? 'n/a'} plannedEscrow=${plan?.plannedEscrow ?? 'n/a'} floor=${effectiveFloor} minPlannedEscrow=${opts.minPlannedEscrow || 0}); no escrow opened`);
         return null;
       }
       // Capacity reservation is chain state, not directory queue

@@ -65,6 +65,10 @@ Configuration is via environment variables — fill in your own:
                          second-pass voucher floor (default: 0.09;
                          set 0.15 to make medium jobs the minimum
                          serving band at every balance)
+  FLOP_MIN_PLANNED_ESCROW
+                         optional planned-escrow floor (default: 0,
+                         disabled; set 1.0 to require each new
+                         channel to lock at least 1.0 FLOP escrow)
   FLOP_TURNS             maximum turns per channel (default: 40;
                          allowance/window/tariff brakes stop
                          weaker channels earlier)
@@ -283,6 +287,33 @@ def parse_fallback_min_voucher_est_env(env, first_pass=None):
 
 FALLBACK_MIN_VOUCHER_EST = parse_fallback_min_voucher_est_env(os.environ)
 
+
+def parse_min_planned_escrow_env(env):
+    """Optional planned-escrow floor, default 0 (disabled).
+
+    Escrow tiers are ceilings and job sizing can still lock a
+    small escrow under a large ceiling. Operators who need each
+    settled channel to clear the fixed open fee through the
+    2x-gross-escrow refill can set this floor; the canonical
+    planned escrow must reach it in supervisor selection and in
+    spend fresh pre-sign. Invalid values refuse to start.
+    """
+    raw = str(env.get("FLOP_MIN_PLANNED_ESCROW") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        raise SystemExit(
+            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..10, got: {raw!r}")
+    if not 0 <= value <= 10:
+        raise SystemExit(
+            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..10, got: {raw!r}")
+    return value
+
+
+MIN_PLANNED_ESCROW = parse_min_planned_escrow_env(os.environ)
+
 GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
 # Miner gate quality target: at least 16 turns of allowance potential.
 # Gating only on MIN_TURNS (8) traps the farm in the cheapest tier even
@@ -299,6 +330,7 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--max-parallel", str(MAX_PARALLEL),
               "--target-gn", str(GN_TARGET), "--close-margin-blocks", "1200",
               "--min-voucher-est", str(MIN_VOUCHER_EST),
+              "--min-planned-escrow", str(MIN_PLANNED_ESCROW),
               "--open-era-period", str(OPEN_ERA_PERIOD),
               "--open-tip-flop", OPEN_TIP_FLOP]
 CLOSE_MARGIN_BLOCKS = 1200  # allowance must land before this window; raised after a 900-margin channel expired during close/RPC/restart delays (2026-12-26)
@@ -1865,6 +1897,8 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
             return False
         if floor > 0 and job["voucher"] < FALLBACK_MIN_VOUCHER_EST:
             return False
+        if (job.get("plannedEscrow") or 0) < MIN_PLANNED_ESCROW:
+            return False
         if (job.get("plannedEscrow") or 0) >= HIGH_ESCROW_THRESHOLD and eff_dur < 3600:
             # Short high-escrow window: the 1800-block close buffer
             # already shrank the job in _job_efficiency. Only take
@@ -2286,6 +2320,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             "--min-voucher-est", str(MIN_VOUCHER_EST
                                      if min_voucher_est is None
                                      else min_voucher_est),
+            "--min-planned-escrow", str(MIN_PLANNED_ESCROW),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
 def journal_escrow(slot):
@@ -3185,7 +3220,7 @@ def main():
         st.setdefault("lastVoucherTotal", 0)
         save_state(st)
     active_slots = [i for i in range(MAX_PARALLEL) if i not in SKIP_SLOTS]
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8 voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST}")
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8 voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in active_slots]
     for t in threads: t.start()

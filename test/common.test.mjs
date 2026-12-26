@@ -1197,6 +1197,8 @@ test('safe defaults: direct spend carries supervisor recipe', () => {
   assert.equal(parseSpendArgs(['--escrow', '0.15']).escrow, 0.15);
   assert.equal(parseSpendArgs(['--escrow', '0.01']).escrow, 0.05);
   assert.equal(parseSpendArgs(['--min-voucher-est', '0.07']).minVoucherEstimate, 0.07);
+  assert.equal(opts.minPlannedEscrow, 0);
+  assert.equal(parseSpendArgs(['--min-planned-escrow', '1']).minPlannedEscrow, 1);
 });
 
 test('operator ack-fail penalty: cooldown, demotion, history factor', () => {

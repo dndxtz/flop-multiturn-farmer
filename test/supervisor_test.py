@@ -859,6 +859,19 @@ class SupervisorStateTest(unittest.TestCase):
         finally:
             sup.FALLBACK_MIN_VOUCHER_EST = old
 
+    def test_min_planned_escrow_floor_is_opt_in(self):
+        sup = self.sup
+        parse = sup.parse_min_planned_escrow_env
+        self.assertEqual(parse({}), 0.0)
+        self.assertEqual(parse({"FLOP_MIN_PLANNED_ESCROW": "1.0"}), 1.0)
+        with self.assertRaises(SystemExit):
+            parse({"FLOP_MIN_PLANNED_ESCROW": "abc"})
+        with self.assertRaises(SystemExit):
+            parse({"FLOP_MIN_PLANNED_ESCROW": "11"})
+        src = open(sup.__file__).read()
+        self.assertIn('job.get("plannedEscrow") or 0) < MIN_PLANNED_ESCROW', src)
+        self.assertIn('"--min-planned-escrow", str(MIN_PLANNED_ESCROW)', src)
+
     def test_record_channel_failure_breaker_and_dedupe(self):
         # Ack timeout on resume must count toward the breaker;
         # same channel counted once even across restarts.

@@ -317,6 +317,7 @@ FLOP_ADDRESS=5YourOwnTestnetAddress... python3 supervisor.py
 | `FLOP_PASSPHRASE_FILE` | `~/.flop/passphrase` | Local passphrase file, read on this machine only. |
 | `FLOP_ESCROW_TIERS` | `0.8,0.96,1.18` | Adaptive escrow tiers (FLOP), ascending; tier ceilings, escrow job-sized at signing; cross-tier voucher/capital/allowance-hour choice per new channel. |
 | `FLOP_MIN_VOUCHER_EST` | `0.20` | First-pass minimum expected voucher per channel (~9x14b / ~15x8b / ~22x4b turns at 31k prompt; planned escrow 0.27 at the floor). If nothing serves at this floor, the same scan retries at fallback 0.09; <=0.09 is single-pass, `0` disables. |
+| `FLOP_MIN_PLANNED_ESCROW` | `0` | Optional planned-escrow floor for new channels. Escrow tiers are ceilings, so set `1.0` to require the canonical job plan to lock at least 1.0 FLOP escrow in supervisor selection and spend fresh pre-sign; `0` disables. |
 | `FLOP_ESCROW` | — | Legacy single escrow tier (FLOP), honored when set explicitly and `FLOP_ESCROW_TIERS` is unset. |
 | `FLOP_MAX_PARALLEL` | `2` | Parallel workers, each with its own journal, **one channel per operator**. Parallel 3 is unproven and failed 0/3 when concentrated on one operator; opt in explicitly only with different operators. |
 | `FLOP_SKIP_SLOTS` | — | Comma-separated slots a manual watcher owns (e.g. `0`); supervisor leaves those journals untouched. Total concurrency is manual slot + active supervisor slots, still one channel per operator. |
