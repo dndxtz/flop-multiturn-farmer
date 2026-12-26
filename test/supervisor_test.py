@@ -20,6 +20,37 @@ def load_supervisor(tmp):
         "FLOP_SUPERVISOR_STATE": os.path.join(tmp, "state.json"),
         "FLOP_SUPERVISOR_LOG": os.path.join(tmp, "supervisor.log"),
     })
+    os.environ.update({
+        "FLOP_ESCROW_TIERS": "0.8,0.96,1.18",
+        "FLOP_MAX_PARALLEL": "2",
+        "FLOP_RESERVE": "5.0",
+        "FLOP_MIN_VOUCHER_EST": "0.20",
+        "FLOP_FALLBACK_MIN_VOUCHER_EST": "0.09",
+        "FLOP_MIN_PLANNED_ESCROW": "0",
+        "FLOP_TURNS": "40",
+        "FLOP_MIN_TURNS": "8",
+        "FLOP_CLOSE_MARGIN_BLOCKS": "1200",
+        "FLOP_PROMPT_MODE": "repeat",
+        "FLOP_PROMPT_TOKENS": "31000",
+        "FLOP_MAX_TOKENS": "8",
+        "FLOP_MAX_DURATION": "3600",
+        "FLOP_MIN_DURATION": "1800",
+        "FLOP_SAFE_BLOCKS": "1500",
+        "FLOP_MAX_FEE": "105",
+        "FLOP_OPEN_ERA_PERIOD": "256",
+        "FLOP_OPEN_TIP_FLOP": "0.065",
+        "FLOP_QUALITY_TARGET_TURNS": "16",
+        "FLOP_GN_PER_TURN_REFERENCE": "1145044",
+        "FLOP_UNKNOWN_MINER_MAX_ESCROW": "0.8",
+        "FLOP_CLAIM_TARGET_REFILL": "20",
+        "FLOP_CLAIM_BACKGROUND_BALANCE": "35",
+        "FLOP_CLAIM_BACKGROUND_RUNWAY_BALANCE": "20",
+        "FLOP_CLAIM_BACKGROUND_DURATION_SEC": "10800",
+        "FLOP_CLAIM_BACKGROUND_TRIES": "1000",
+        "FLOP_SLOT_ESCROW_TARGETS": "",
+        "FLOP_SLOT_ESCROW_TARGET_DURATION": "2400",
+        "FLOP_SLOT_ESCROW_TARGET_MIN_FINISH_TIER": "3",
+    })
     spec = importlib.util.spec_from_file_location(
         "supervisor_under_test", os.path.join(ROOT, "supervisor.py"))
     mod = importlib.util.module_from_spec(spec)
@@ -116,14 +147,14 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn("chmod 600", str(ctx.exception))
 
     def test_turns_env_defaults_and_adaptive(self):
-        self.assertEqual(self.sup.parse_turns_env({}), (40, 8))
+        self.assertEqual(self.sup.parse_turns_env({}), (0, 0))
         self.assertEqual(
-            self.sup.parse_turns_env({"FLOP_TURNS": "16"}), (16, 8))
+            self.sup.parse_turns_env({"FLOP_TURNS": "16", "FLOP_MIN_TURNS": "8"}), (16, 8))
         self.assertEqual(
             self.sup.parse_turns_env(
                 {"FLOP_TURNS": "16", "FLOP_MIN_TURNS": "8"}), (16, 8))
         self.assertEqual(
-            self.sup.parse_turns_env({"FLOP_TURNS": "40"}), (40, 8))
+            self.sup.parse_turns_env({"FLOP_TURNS": "40", "FLOP_MIN_TURNS": "8"}), (40, 8))
 
     def test_turns_env_rejects_invalid(self):
         for env in ({"FLOP_TURNS": "0"}, {"FLOP_TURNS": "41"},
@@ -147,7 +178,7 @@ class SupervisorStateTest(unittest.TestCase):
 
     def test_escrow_tiers_env_defaults_and_legacy_single(self):
         p = self.sup.parse_escrow_tiers_env
-        self.assertEqual(p({}), (0.8, 0.96, 1.18))
+        self.assertEqual(p({}), ())
         self.assertEqual(p({"FLOP_ESCROW_TIERS": "0.69,0.96,1.18"}),
                          (0.69, 0.96, 1.18))
         self.assertEqual(p({"FLOP_ESCROW_TIERS": "0.5, 1.0"}), (0.5, 1.0))
@@ -401,15 +432,15 @@ class SupervisorStateTest(unittest.TestCase):
             self.assertEqual(args[args.index("--open-era-period") + 1], "256")
             self.assertEqual(args[args.index("--open-tip-flop") + 1], "0.065")
             self.assertEqual(args[args.index("--min-voucher-est") + 1], "0.2")
-        self.assertEqual(self.sup.parse_open_transport_env({}), (256, "0.065"))
+        self.assertEqual(self.sup.parse_open_transport_env({}), (0, ""))
         self.assertEqual(self.sup.parse_open_transport_env(
-            {"FLOP_OPEN_ERA_PERIOD": "", "FLOP_OPEN_TIP_FLOP": "  "}), (256, "0.065"))
+            {"FLOP_OPEN_ERA_PERIOD": "", "FLOP_OPEN_TIP_FLOP": "  "}), (0, ""))
         self.assertEqual(
             self.sup.parse_open_transport_env(
                 {"FLOP_OPEN_ERA_PERIOD": "64", "FLOP_OPEN_TIP_FLOP": "0"}),
             (64, "0"))
         # Voucher floor default 0.20, env override allowed.
-        self.assertEqual(self.sup.parse_min_voucher_est_env({}), 0.20)
+        self.assertEqual(self.sup.parse_min_voucher_est_env({}), -1.0)
         self.assertEqual(self.sup.parse_min_voucher_est_env(
             {"FLOP_MIN_VOUCHER_EST": "0.09"}), 0.09)
         with self.assertRaises(SystemExit):
@@ -418,7 +449,7 @@ class SupervisorStateTest(unittest.TestCase):
             self.sup.parse_open_transport_env({"FLOP_OPEN_ERA_PERIOD": "100"})
         with self.assertRaises(SystemExit):
             self.sup.parse_open_transport_env({"FLOP_OPEN_TIP_FLOP": "3"})
-        self.assertEqual(self.sup.parse_close_margin_env({}), 1200)
+        self.assertEqual(self.sup.parse_close_margin_env({}), 0)
         self.assertEqual(self.sup.parse_close_margin_env(
             {"FLOP_CLOSE_MARGIN_BLOCKS": "650"}), 650)
         with self.assertRaises(SystemExit):
@@ -838,7 +869,7 @@ class SupervisorStateTest(unittest.TestCase):
     def test_fallback_voucher_floor_can_be_medium_minimum(self):
         sup = self.sup
         parse = sup.parse_fallback_min_voucher_est_env
-        self.assertEqual(parse({}, first_pass=0.20), 0.09)
+        self.assertEqual(parse({}, first_pass=0.20), -1.0)
         self.assertEqual(
             parse({"FLOP_FALLBACK_MIN_VOUCHER_EST": "0.15"},
                   first_pass=0.20), 0.15)
@@ -874,7 +905,7 @@ class SupervisorStateTest(unittest.TestCase):
     def test_min_planned_escrow_floor_is_opt_in(self):
         sup = self.sup
         parse = sup.parse_min_planned_escrow_env
-        self.assertEqual(parse({}), 0.0)
+        self.assertEqual(parse({}), -1.0)
         self.assertEqual(parse({"FLOP_MIN_PLANNED_ESCROW": "1.0"}), 1.0)
         with self.assertRaises(SystemExit):
             parse({"FLOP_MIN_PLANNED_ESCROW": "abc"})

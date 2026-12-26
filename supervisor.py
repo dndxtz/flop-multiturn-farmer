@@ -1,116 +1,26 @@
-#!/usr/bin/env python3
 """FLOP testnet farm supervisor (24/7 orchestration).
 
-Drives this repo's spend_multiturn.mjs / claim_async.mjs workers with
-the recipe defaults: ~31k-token repeat prompt, adaptive 8-40 turns
-(FLOP_MIN_TURNS-FLOP_TURNS), max_tokens 8
-(+ /no_think in the prompt), adaptive escrow tiers
-0.8 -> 0.96 -> 1.18 FLOP (lowest tier with a gate-passing miner
-are ceilings, escrow job-sized at signing; jobs expecting
-two-pass voucher floor 0.20 then 0.09 fallback same scan;
-FLOP_MIN_VOUCHER_EST sets the first-pass floor, 0 disables),
-up to 2 parallel
-workers, a 5 FLOP balance reserve that is never spent, and a
-claim cycle: spend -> cooperative settle (mintDelta>0) ->
-accumulate reader settled spend >=8.5 (gross escrow >=10)
--> claim refill 20-30 at a
-favorable faucet window -> spend again (0.425/min-10 is only
-the eligibility floor, not the target). Miners are picked per
-worker (minEscrow <= escrow and allowance cap sufficient for the
-~8.67M Gn target with close margin) so workers do not pile onto one
-miner. Each worker has its own write-ahead journal
-(~/.flop/journal-wN.json); opens are staggered until the journal is
-confirmed so account nonces never race. Claims run one at a time,
-and reserve/retry claims re-check the balance inside the claim lock
-so a stale queued claim never fires after another worker's claim
-already restored the reserve.
+Strategy configuration is intentionally not bundled with a ready-made
+setup. Every operator must choose and explicitly configure the values
+below for their own balance, risk tolerance, miner pool, and current
+network conditions. Missing strategy values fail closed before any
+worker or claim starts; placeholders in the README are not defaults.
 
-Configuration is via environment variables — fill in your own:
-  FLOP_ADDRESS           (required) your testnet SS58 address
-  FLOP_REPO_DIR          repo checkout dir (default: this file's dir)
-  FLOP_SUPERVISOR_DIR    state/log/segment/lock dir
-                         (default: ~/.flop-supervisor). An
-                         OPEN_PAUSED file in this dir pauses NEW
-                         opens only; journal-proven channels keep
-                         resuming/closing. Remove it to resume opens.
-  FLOP_HOME              journals/passphrase dir (default: ~/.flop)
-  FLOP_PASSPHRASE_FILE   passphrase file read locally, passed to
-                         children via stdin only
-                         (default: $FLOP_HOME/passphrase)
-  FLOP_ESCROW_TIERS      comma-separated adaptive escrow tiers,
-                         ascending (default: 0.8,0.96,1.18). Each
-                         new channel uses the lowest tier that has a
-                         miner passing the full pre-sign serving
-                         gate: third-party, calibration active
-                         on-chain, waiting=0, queue <= 12, free
-                         slots >= 3, utilisation <= 75%, and at
-                         least 4 substantive turns of the serving
-                         model fitting its allowance window).
-                         Escrow is fully distributed at settle
-                         (voucher to agent, remainder to miner/fees),
-                         so a lower tier is better margin for the
-                         same voucher.
-  FLOP_ESCROW            legacy single escrow tier; honored as a
-                         one-tier list when set explicitly and
-                         FLOP_ESCROW_TIERS is unset
-  FLOP_MAX_PARALLEL      parallel workers (default: 2; parallel 3
-                         is unproven and three ack failures can
-                         lock three escrows at once)
-  FLOP_SKIP_SLOTS        comma slots to leave untouched, e.g. 0
-                         while a manual watcher owns journal-w0;
-                         other slots still farm (total concurrency
-                         = manual slot + active supervisor slots)
-  FLOP_RESERVE           untouchable balance reserve (default: 5.0)
-  FLOP_FALLBACK_MIN_VOUCHER_EST
-                         second-pass voucher floor (default: 0.09;
-                         set 0.15 to make medium jobs the minimum
-                         serving band at every balance)
-  FLOP_MIN_PLANNED_ESCROW
-                         optional planned-escrow floor (default: 0,
-                         disabled; set 1.0 to require each new
-                         channel to lock at least 1.0 FLOP escrow)
-  FLOP_SLOT_ESCROW_TARGETS
-                         optional per-slot exact planned-escrow
-                         targets, comma-separated by slot (default:
-                         disabled; ",,2.0" makes only slot 2 lock
-                         exactly 2.0 FLOP while other slots keep
-                         the normal tiers). Target slots require a
-                         2400 duration, 1200-block close margin,
-                         and finishTier >= 3, never
-                         fall back to a lower tier, and stop after
-                         two consecutive terminal failures.
-  FLOP_RPC_URLS          comma-separated RPC providers in failover
-                         order (default: official, PublicNode,
-                         RubyNodes over WSS then HTTPS; genesis
-                         and finalized lag verified before use)
-  FLOP_FLOPSCAN_SHADOW   log-only Flopscan similar-escrow and
-                         typical-Gn/pace evidence for shortlisted
-                         miners (default: 1; set 0 to disable).
-                         It never affects gate, ranking, or picks.
-  FLOP_FLOPSCAN_URL      Flopscan base URL for shadow mode
-                         (default: https://testnet.flopscan.io)
-  FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS
-                         per-miner shadow cache TTL (default: 600)
-  FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS
-                         per-miner shadow fetch timeout (default: 4)
-  FLOP_TURNS             maximum turns per channel (default: 40;
-                         allowance/window/tariff brakes stop
-                         weaker channels earlier)
-  FLOP_MIN_TURNS         minimum turns the miner gate/offer filter
-                         require (default: 8). A fast miner runs
-                         toward 40 turns while a slow miner brakes
-                         near the floor and settles safely.
-  FLOP_CLOSE_MARGIN_BLOCKS
-                         base close-margin window in blocks
-                         (default: 1200; lower values open the
-                         allowance gate but leave less close time)
-  FLOP_SLOT_ESCROW_TARGET_MIN_FINISH_TIER
-                         target-slot history floor (default: 3)
-  FLOP_SLOT_ESCROW_TARGET_DURATION
-                         target-slot duration floor (default: 2400)
-Individual paths can also be overridden: FLOP_FARM_LOG,
-FLOP_SUPERVISOR_LOG, FLOP_SEGMENT_DIR, FLOP_SUPERVISOR_STATE,
-FLOP_SUPERVISOR_METRICS, FLOP_SUPERVISOR_LOCK.
+Required strategy environment variables:
+  FLOP_ADDRESS, FLOP_ESCROW_TIERS (or FLOP_ESCROW),
+  FLOP_MAX_PARALLEL, FLOP_RESERVE, FLOP_MIN_VOUCHER_EST,
+  FLOP_FALLBACK_MIN_VOUCHER_EST, FLOP_MIN_PLANNED_ESCROW,
+  FLOP_TURNS, FLOP_MIN_TURNS, FLOP_CLOSE_MARGIN_BLOCKS,
+  FLOP_PROMPT_MODE, FLOP_PROMPT_TOKENS, FLOP_MAX_TOKENS,
+  FLOP_MAX_DURATION, FLOP_MIN_DURATION, FLOP_SAFE_BLOCKS,
+  FLOP_MAX_FEE, FLOP_OPEN_ERA_PERIOD, FLOP_OPEN_TIP_FLOP,
+  FLOP_QUALITY_TARGET_TURNS, FLOP_GN_PER_TURN_REFERENCE,
+  FLOP_UNKNOWN_MINER_MAX_ESCROW, FLOP_CLAIM_TARGET_REFILL,
+  FLOP_CLAIM_BACKGROUND_BALANCE,
+  FLOP_CLAIM_BACKGROUND_RUNWAY_BALANCE,
+  FLOP_CLAIM_BACKGROUND_DURATION_SEC, FLOP_CLAIM_BACKGROUND_TRIES.
+Optional per-slot targets also require their duration/finish-tier
+settings when used. Paths and safety mechanisms retain local defaults.
 
 Testnet only. The passphrase never leaves this machine: it is read
 from your local file and fed to child processes over stdin.
@@ -144,8 +54,8 @@ def open_paused(path=None):
     pause new opens, never resume/close of proven channels."""
     return os.path.exists(path or OPEN_PAUSED_FILE)
 ADDR = os.environ.get("FLOP_ADDRESS", "").strip()  # required, your own
-RESERVE = float(os.environ.get("FLOP_RESERVE", "5.0"))
-MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL", "2"))
+RESERVE = float(os.environ.get("FLOP_RESERVE") or 0)
+MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL") or 0)
 def parse_skip_slots_env(env, max_parallel):
     """Slots a manual watcher owns; supervisor must not resume/open
     them. Invalid or skip-everything values refuse to start."""
@@ -164,7 +74,7 @@ def parse_skip_slots_env(env, max_parallel):
     if len(slots) >= max_parallel:
         raise SystemExit("FLOP_SKIP_SLOTS tidak boleh melewati semua slot")
     return frozenset(slots)
-SKIP_SLOTS = parse_skip_slots_env(os.environ, MAX_PARALLEL)
+SKIP_SLOTS = parse_skip_slots_env(os.environ, MAX_PARALLEL) if MAX_PARALLEL > 0 else frozenset()
 def parse_escrow_tiers_env(env):
     """Adaptive escrow tiers: each new channel uses the lowest tier
     with a miner passing the full gate, so cheap miners are used at
@@ -195,10 +105,10 @@ def parse_escrow_tiers_env(env):
     raw_single = env.get("FLOP_ESCROW")
     if raw_single is not None and str(raw_single).strip() != "":
         return (_one(raw_single, "FLOP_ESCROW"),)
-    return (0.8, 0.96, 1.18)
+    return ()
 
 ESCROW_TIERS = parse_escrow_tiers_env(os.environ)
-ESCROW = ESCROW_TIERS[0]  # lowest tier: defaults + claim gate cost
+ESCROW = ESCROW_TIERS[0] if ESCROW_TIERS else 0
 
 # Open-path fee estimates at fee multiplier ~100x / spec 1014058
 # (verified partialFee via payment_queryInfo, 2026-12-25). Ranking
@@ -234,8 +144,8 @@ def parse_turns_env(env):
         if str(value) != str(raw).strip() or not 1 <= value <= 40:
             raise SystemExit(f"{name} harus integer 1..40, dapat: {raw!r}")
         return value
-    max_turns = _parse("FLOP_TURNS", 40)
-    min_turns = _parse("FLOP_MIN_TURNS", 8)
+    max_turns = _parse("FLOP_TURNS", 0)
+    min_turns = _parse("FLOP_MIN_TURNS", 0)
     if min_turns > max_turns:
         raise SystemExit(
             f"FLOP_MIN_TURNS ({min_turns}) tidak boleh > FLOP_TURNS ({max_turns})")
@@ -249,7 +159,7 @@ def parse_close_margin_env(env):
     refuse to start."""
     raw = env.get("FLOP_CLOSE_MARGIN_BLOCKS")
     if raw is None or str(raw).strip() == "":
-        return 1200
+        return 0
     try:
         value = int(str(raw).strip())
     except ValueError:
@@ -269,21 +179,21 @@ def parse_open_transport_env(env):
     (signed/profiled offer), so 0.065 already saturates priority;
     0.25 only overpaid. Tip is paid only on inclusion. Invalid values
     refuse to start rather than silently signing a bad era/tip."""
-    raw_era = str(env.get("FLOP_OPEN_ERA_PERIOD") or "256").strip() or "256"
+    raw_era = str(env.get("FLOP_OPEN_ERA_PERIOD") or "0").strip() or "0"
     try:
         era = int(raw_era)
     except ValueError:
         raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
-    if era < 4 or era > 1024 or (era & (era - 1)) != 0:
+    if era != 0 and (era < 4 or era > 1024 or (era & (era - 1)) != 0):
         raise SystemExit(f"FLOP_OPEN_ERA_PERIOD harus power-of-two 4..1024, dapat: {raw_era!r}")
-    raw_tip = str(env.get("FLOP_OPEN_TIP_FLOP") or "0.065").strip() or "0.065"
+    raw_tip = str(env.get("FLOP_OPEN_TIP_FLOP") or "").strip()
     try:
-        tip = float(raw_tip)
+        tip = float(raw_tip) if raw_tip else 0
     except ValueError:
         raise SystemExit(f"FLOP_OPEN_TIP_FLOP harus angka 0..2, dapat: {raw_tip!r}")
-    if not 0 <= tip <= 2:
+    if raw_tip and not 0 <= tip <= 2:
         raise SystemExit(f"FLOP_OPEN_TIP_FLOP harus angka 0..2, dapat: {raw_tip!r}")
-    return era, ("%g" % tip)
+    return era, (("%g" % tip) if raw_tip else "")
 OPEN_ERA_PERIOD, OPEN_TIP_FLOP = parse_open_transport_env(os.environ)
 def parse_min_voucher_est_env(env):
     """First-pass voucher floor, default 0.20. Only when no
@@ -295,7 +205,7 @@ def parse_min_voucher_est_env(env):
     Mirror MIN_VOUCHER_ESTIMATE/FALLBACK in lib/common.mjs."""
     raw = str(env.get("FLOP_MIN_VOUCHER_EST") or "").strip()
     if not raw:
-        return 0.20
+        return -1.0
     try:
         value = float(raw)
     except ValueError:
@@ -320,7 +230,7 @@ def parse_fallback_min_voucher_est_env(env, first_pass=None):
     first = MIN_VOUCHER_EST if first_pass is None else float(first_pass)
     raw = str(env.get("FLOP_FALLBACK_MIN_VOUCHER_EST") or "").strip()
     if not raw:
-        return 0.09
+        return -1.0
     try:
         value = float(raw)
     except ValueError:
@@ -351,7 +261,7 @@ def parse_min_planned_escrow_env(env):
     """
     raw = str(env.get("FLOP_MIN_PLANNED_ESCROW") or "").strip()
     if not raw:
-        return 0.0
+        return -1.0
     try:
         value = float(raw)
     except ValueError:
@@ -484,26 +394,33 @@ FLOPMESH_MINERS_URL = str(
     os.environ.get("FLOP_FLOPMESH_MINERS_URL")
     or "https://flopmesh.com/api/miners?all=1")
 
-PROMPT_MODE = str(os.environ.get("FLOP_PROMPT_MODE") or "repeat").lower()
-if PROMPT_MODE not in ("repeat", "natural"):
+PROMPT_MODE = str(os.environ.get("FLOP_PROMPT_MODE") or "").lower()
+if PROMPT_MODE and PROMPT_MODE not in ("repeat", "natural"):
     raise SystemExit("FLOP_PROMPT_MODE must be repeat or natural")
-GN_PER_TURN = 1_145_044  # observed Gn per 31k repeat-prompt turn (2026-12-23)
+PROMPT_TOKENS = int(os.environ.get("FLOP_PROMPT_TOKENS") or 0)
+MAX_TOKENS = int(os.environ.get("FLOP_MAX_TOKENS") or 0)
+MAX_DURATION = int(os.environ.get("FLOP_MAX_DURATION") or 0)
+MIN_DURATION = int(os.environ.get("FLOP_MIN_DURATION") or 0)
+SAFE_BLOCKS = int(os.environ.get("FLOP_SAFE_BLOCKS") or 0)
+MAX_FEE = float(os.environ.get("FLOP_MAX_FEE") or 0)
+GN_PER_TURN = int(os.environ.get("FLOP_GN_PER_TURN_REFERENCE") or 0)
 # Miner gate quality target: at least 16 turns of allowance potential.
 # Gating only on MIN_TURNS (8) traps the farm in the cheapest tier even
 # when that pool is 3 weak miners (amb maxTurns=8, 8b low-cap) while a
 # higher tier has 50+ cap-650k duration-2400 miners (2026-12-23).
 # MIN_TURNS still floors the offer filter and the settle brake.
-QUALITY_TARGET_TURNS = 16
+QUALITY_TARGET_TURNS = int(os.environ.get("FLOP_QUALITY_TARGET_TURNS") or 0)
 GN_TARGET = QUALITY_TARGET_TURNS * GN_PER_TURN
 SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
-              "--min-turns", str(MIN_TURNS), "--max-tokens", "8",
-              "--max-fee", "105", "--safe-blocks", "1500",
-              "--prompt-tokens", "31000", "--repeat-prompt",
+              "--min-turns", str(MIN_TURNS), "--max-tokens", str(MAX_TOKENS),
+              "--max-fee", str(MAX_FEE), "--safe-blocks", str(SAFE_BLOCKS),
+              "--prompt-tokens", str(PROMPT_TOKENS), "--repeat-prompt",
               "--prompt-mode", PROMPT_MODE,
-              "--max-duration", "3600", "--min-duration", "1800",
+              "--max-duration", str(MAX_DURATION), "--min-duration", str(MIN_DURATION),
               "--max-parallel", str(MAX_PARALLEL),
               "--target-gn", str(GN_TARGET), "--close-margin-blocks", str(CLOSE_MARGIN_BLOCKS),
               "--min-voucher-est", str(MIN_VOUCHER_EST),
+              "--fallback-min-voucher-est", str(FALLBACK_MIN_VOUCHER_EST),
               "--min-planned-escrow", str(MIN_PLANNED_ESCROW),
               "--open-era-period", str(OPEN_ERA_PERIOD),
               "--open-tip-flop", OPEN_TIP_FLOP]
@@ -566,7 +483,7 @@ def close_margin_for_tier(tier):
                 else CLOSE_MARGIN_BLOCKS)
     except Exception:
         return CLOSE_MARGIN_BLOCKS
-MIN_CHANNEL_DURATION = 1800  # short windows expire before cooperative close (2026-12-23/24); allowance gate must also fit
+MIN_CHANNEL_DURATION = MIN_DURATION
 # Candidate quality floors (soak 2026-12-24: three force-open ack
 # timeouts, escrow 3.16 locked, voucher 0). A gate-passing miner is
 # not automatically worth escrow: the job must fit at least
@@ -579,7 +496,7 @@ MIN_CHANNEL_DURATION = 1800  # short windows expire before cooperative close (20
 # FALLBACK_MIN_VOUCHER_EST 0.09 same scan only when nothing
 # serves at 0.20. Idle beats burning escrow on an unproven ack,
 # but a small job-sized escrow beats idling at voucher 0.
-UNKNOWN_MINER_MAX_ESCROW = 0.8
+UNKNOWN_MINER_MAX_ESCROW = float(os.environ.get("FLOP_UNKNOWN_MINER_MAX_ESCROW") or 0)
 ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
     "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
 def _parse_bounded_int_env(env, name, default, low, high):
@@ -594,9 +511,9 @@ def _parse_bounded_int_env(env, name, default, low, high):
         raise SystemExit(f"{name} must be an integer {low}..{high}, got: {raw!r}")
     return value
 SLOT_ESCROW_TARGET_MIN_FINISH_TIER = _parse_bounded_int_env(
-    os.environ, "FLOP_SLOT_ESCROW_TARGET_MIN_FINISH_TIER", 3, 0, 4)
+    os.environ, "FLOP_SLOT_ESCROW_TARGET_MIN_FINISH_TIER", -1, 0, 4)
 SLOT_ESCROW_TARGET_DURATION = _parse_bounded_int_env(
-    os.environ, "FLOP_SLOT_ESCROW_TARGET_DURATION", 2400, 1800, 3600)
+    os.environ, "FLOP_SLOT_ESCROW_TARGET_DURATION", 0, 180, 7200)
 SLOT_ESCROW_TARGET_STOP_LOSS_FAILURES = 2
 TERMINAL_FAIL_STATES = ("expired-open", "close-unknown",
                         "closed-unverified", "retired-cap0",
@@ -1339,7 +1256,7 @@ def refill_state(st=None, now=None):
     est["lastClaimAt"] = st.get("lastClaimAt")
     return est
 
-CLAIM_CYCLE_TARGET_REFILL = 20
+CLAIM_CYCLE_TARGET_REFILL = float(os.environ.get("FLOP_CLAIM_TARGET_REFILL") or 0)
 CLAIM_CYCLE_MIN_SETTLED_SPEND = 8.5  # reader 85% of gross escrow 10; refill 20 at 2x gross
 CLAIM_CYCLE_ELIGIBILITY_SPEND = 0.425
 CLAIM_CYCLE_MIN_REFILL = 10
@@ -1350,13 +1267,13 @@ CLAIM_CYCLE_MIN_REFILL = 10
 # waiting for reserve pressure. Defaults are safe for other users;
 # env only tunes this machine.
 CLAIM_BACKGROUND_BALANCE = float(os.environ.get(
-    "FLOP_CLAIM_BACKGROUND_BALANCE", "35"))
+    "FLOP_CLAIM_BACKGROUND_BALANCE", "0"))
 CLAIM_BACKGROUND_RUNWAY_BALANCE = float(os.environ.get(
-    "FLOP_CLAIM_BACKGROUND_RUNWAY_BALANCE", "20"))
+    "FLOP_CLAIM_BACKGROUND_RUNWAY_BALANCE", "0"))
 CLAIM_BACKGROUND_DURATION_SEC = int(float(os.environ.get(
-    "FLOP_CLAIM_BACKGROUND_DURATION_SEC", "10800")))
+    "FLOP_CLAIM_BACKGROUND_DURATION_SEC", "0")))
 CLAIM_BACKGROUND_TRIES = int(float(os.environ.get(
-    "FLOP_CLAIM_BACKGROUND_TRIES", "1000")))
+    "FLOP_CLAIM_BACKGROUND_TRIES", "0")))
 
 def refill_claim_decision(est=None, settled_since_last_claim=0,
                           claimed_rolling_24h=0, balance=None,
@@ -1651,8 +1568,12 @@ OBSERVED_GN_PER_TURN_31K = {
 }
 BLOCK_SECONDS_EST = 1.5  # common yardstick, mirror of JS
 
-def _gn_per_turn(model, prompt_tokens=31000):
-    tokens = prompt_tokens if prompt_tokens and prompt_tokens > 0 else 31000
+def _gn_per_turn(model, prompt_tokens=None):
+    if prompt_tokens is None:
+        prompt_tokens = PROMPT_TOKENS
+    tokens = prompt_tokens if prompt_tokens and prompt_tokens > 0 else 0
+    if not tokens:
+        return 0
     name = str(model or "").lower()
     for key, observed in OBSERVED_GN_PER_TURN_31K.items():
         if key in name:
@@ -2731,12 +2652,12 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
     max_turns = TURNS if max_turns is None else max_turns
     min_turns = MIN_TURNS if min_turns is None else min_turns
     return ["--escrow", str(escrow), "--turns", str(max_turns),
-            "--min-turns", str(min_turns), "--max-tokens", "8",
-            "--max-fee", "105", "--safe-blocks", "1500",
-            "--prompt-tokens", "31000", "--repeat-prompt",
+            "--min-turns", str(min_turns), "--max-tokens", str(MAX_TOKENS),
+            "--max-fee", str(MAX_FEE), "--safe-blocks", str(SAFE_BLOCKS),
+            "--prompt-tokens", str(PROMPT_TOKENS), "--repeat-prompt",
               "--prompt-mode", PROMPT_MODE,
-            "--max-duration", "3600", "--min-duration",
-            str(SLOT_ESCROW_TARGET_DURATION if escrow_target else 1800),
+            "--max-duration", str(MAX_DURATION), "--min-duration",
+            str(SLOT_ESCROW_TARGET_DURATION if escrow_target else MIN_DURATION),
               "--max-parallel", str(MAX_PARALLEL),
             "--target-gn", str(QUALITY_TARGET_TURNS * GN_PER_TURN),
             # Base margin: --escrow is a ceiling, spend sizes
@@ -2749,6 +2670,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             "--min-voucher-est", str(MIN_VOUCHER_EST
                                      if min_voucher_est is None
                                      else min_voucher_est),
+            "--fallback-min-voucher-est", str(FALLBACK_MIN_VOUCHER_EST),
             "--min-planned-escrow", str(max(
                 MIN_PLANNED_ESCROW, float(escrow_target or 0))),
             "--escrow-target", str(float(escrow_target or 0)),
@@ -4034,7 +3956,56 @@ def worker(slot):
                 clear_open_intent(slot)
             log(f"w{slot} error: {e!r}"); time.sleep(120)
 
+REQUIRED_STRATEGY_ENV = (
+    "FLOP_ADDRESS", "FLOP_MAX_PARALLEL", "FLOP_RESERVE",
+    "FLOP_MIN_VOUCHER_EST", "FLOP_FALLBACK_MIN_VOUCHER_EST",
+    "FLOP_MIN_PLANNED_ESCROW", "FLOP_TURNS", "FLOP_MIN_TURNS",
+    "FLOP_CLOSE_MARGIN_BLOCKS", "FLOP_PROMPT_MODE",
+    "FLOP_PROMPT_TOKENS", "FLOP_MAX_TOKENS", "FLOP_MAX_DURATION",
+    "FLOP_MIN_DURATION", "FLOP_SAFE_BLOCKS", "FLOP_MAX_FEE",
+    "FLOP_OPEN_ERA_PERIOD", "FLOP_OPEN_TIP_FLOP",
+    "FLOP_QUALITY_TARGET_TURNS", "FLOP_GN_PER_TURN_REFERENCE",
+    "FLOP_UNKNOWN_MINER_MAX_ESCROW", "FLOP_CLAIM_TARGET_REFILL",
+    "FLOP_CLAIM_BACKGROUND_BALANCE",
+    "FLOP_CLAIM_BACKGROUND_RUNWAY_BALANCE",
+    "FLOP_CLAIM_BACKGROUND_DURATION_SEC",
+    "FLOP_CLAIM_BACKGROUND_TRIES",
+)
+
+def validate_strategy_config(env=None):
+    """Fail closed until the operator supplies their own setup.
+
+    The public repository intentionally ships placeholders, not a
+    tuned recipe. Safety code remains active, but no worker, claim,
+    or channel starts from inherited strategy defaults.
+    """
+    env = os.environ if env is None else env
+    missing = [name for name in REQUIRED_STRATEGY_ENV
+               if not str(env.get(name) or "").strip()]
+    if not (str(env.get("FLOP_ESCROW_TIERS") or "").strip()
+            or str(env.get("FLOP_ESCROW") or "").strip()):
+        missing.append("FLOP_ESCROW_TIERS")
+    if any(SLOT_ESCROW_TARGETS):
+        for name in ("FLOP_SLOT_ESCROW_TARGET_DURATION",
+                     "FLOP_SLOT_ESCROW_TARGET_MIN_FINISH_TIER"):
+            if not str(env.get(name) or "").strip():
+                missing.append(name)
+    if missing:
+        raise SystemExit(
+            "Missing required strategy configuration: "
+            + ", ".join(missing)
+            + ". Copy the placeholders from README.md and choose "
+              "values for your own setup; no defaults are supplied.")
+    if MAX_PARALLEL < 1 or TURNS < 1 or MIN_TURNS < 1:
+        raise SystemExit("Parallel and turn configuration must be positive")
+    if PROMPT_TOKENS < 1 or MAX_TOKENS < 1 or MAX_DURATION < 1 or MIN_DURATION < 1:
+        raise SystemExit("Prompt and duration configuration must be positive")
+    if GN_PER_TURN < 1 or QUALITY_TARGET_TURNS < 1:
+        raise SystemExit("Gn reference and quality target must be positive")
+
+
 def main():
+    validate_strategy_config()
     if not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,64}", ADDR):
         raise SystemExit("FLOP_ADDRESS wajib diisi alamat SS58 testnet kamu "
                          "sendiri, mis. FLOP_ADDRESS=5... python3 supervisor.py")
@@ -4062,7 +4033,7 @@ def main():
         save_state(st)
     active_slots = [i for i in range(MAX_PARALLEL) if i not in SKIP_SLOTS]
     rotate_supervisor_logs()
-    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} slotEscrowTargets={list(SLOT_ESCROW_TARGETS)} reserve={RESERVE} recipe=30k/{MIN_TURNS}-{TURNS}turn/max8 voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
+    log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} slotEscrowTargets={list(SLOT_ESCROW_TARGETS)} reserve={RESERVE} recipe={PROMPT_TOKENS}tok/{MIN_TURNS}-{TURNS}turn/max{MAX_TOKENS} voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in active_slots]
     for t in threads: t.start()

@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
-  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
@@ -345,8 +345,9 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
     selfMiner, requireCalibration: true, outcomes: loadMinerOutcomes(),
     targetGn: opts.targetGn, maxDuration: opts.maxDuration,
     minDuration: opts.minDuration, closeMarginBlocks: opts.closeMarginBlocks,
-    maxTurns: opts.turns, promptTokens: opts.promptTokens || 31000,
+    maxTurns: opts.turns, promptTokens: opts.promptTokens,
     minVoucherEstimate: opts.minVoucherEstimate,
+      fallbackMinVoucherEstimate: opts.fallbackMinVoucherEstimate,
     minPlannedEscrow: opts.minPlannedEscrow,
     escrowTarget: opts.escrowTarget || 0,
     escrowTargetDuration: opts.escrowTargetDuration,
@@ -1496,10 +1497,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 }
 
 async function main() {
-  const opts = parseSpendArgs(process.argv.slice(2), { defaultMaxDuration: DEFAULT_MAX_DURATION_SECONDS });
+  const opts = parseSpendArgs(process.argv.slice(2));
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs [--escrow 0.8] [--turns 40] [--min-turns 8] [--max-tokens 8] [--max-fee 105]  [--miner SS58] [--miner-candidates SS58,SS58] [--strict-miner] [--dry-run] [--skip-preflight] [--clear-pending] [--session-timeout MS] [--safe-blocks N] [--target-gn N --close-margin-blocks N] [--prompt-tokens N --repeat-prompt --prompt-mode repeat|natural] [--journal PATH] [--max-parallel N] [--escrow-target FLOP]');
+    console.log('Usage: node spend_multiturn.mjs --escrow <FLOP> --turns <N> --min-turns <N> --max-tokens <N> --max-fee <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural> [--miner SS58] [--dry-run]');
     process.exit(0);
+  }
+  const missingOptions = missingSpendOptions(opts);
+  if (missingOptions.length) {
+    console.error(`Missing required strategy options: ${missingOptions.join(', ')}. ` +
+      'Choose values for your own setup; placeholders are not defaults.');
+    process.exit(1);
   }
   opts.sessionTimeoutMs = resolveSessionTimeoutMs(process.env, opts.sessionTimeout);
   if (opts.journal) {
@@ -1751,7 +1758,7 @@ async function main() {
       // floor (or the high-escrow short-window rule at its PLANNED
       // escrow) is skipped pre-sign, never signed at the ceiling.
       const outcomes = loadMinerOutcomes();
-      const canonical = canonicalJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens || 31000, escrowTarget: opts.escrow, plannedEscrowTarget: opts.escrowTarget || 0, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes, maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
+      const canonical = canonicalJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens, escrowTarget: opts.escrow, plannedEscrowTarget: opts.escrowTarget || 0, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes, maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
       const plan = canonical?.expected;
       const gatePlan = canonical?.gate;
       if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} gateVoucherEst~${gatePlan.voucherEstimate.toFixed(4)} gateTurns=${gatePlan.turns} pServe=${plan.pServe.toFixed(3)} pClose=${plan.pClose.toFixed(3)} pSuccess=${plan.pSuccess.toFixed(3)} expectedVoucher~${plan.expectedVoucher.toFixed(4)} evPerCapital=${plan.expectedVoucherPerCapital.toFixed(4)} evPerHour=${plan.expectedVoucherPerHour.toFixed(4)} cycleNet~${plan.cycleNetEstimate.toFixed(4)} sustain=${plan.sustainabilityFactor.toFixed(3)} evGateOk=${gatePlan.evGateOk} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} gateRatio=${gatePlan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)} escrowTarget=${plan.escrowTarget || 0} sizedEscrow=${plan.sizedEscrow.toFixed(2)} targetForced=${plan.targetForced}`);

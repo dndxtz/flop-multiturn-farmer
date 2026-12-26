@@ -1,3 +1,4 @@
+import './strategy-fixture.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -986,8 +987,8 @@ test('spend CLI: --min-turns is parsed, offer filter floor is min not max', () =
     }).effectiveMaxTurns, offerMaxTurns);
   }
   assert.equal(offerSupportsTurns({ maxTurns: 7 }, opts.minTurns), false);
-  // No --min-turns: floor defaults to ceiling (old fixed behaviour).
-  assert.equal(parseSpendArgs(['--turns', '8']).minTurns, 8);
+  // No --min-turns: placeholder remains missing and validation fails closed.
+  assert.equal(parseSpendArgs(['--turns', '8']).minTurns, null);
   // Floor above ceiling clamps to ceiling.
   assert.equal(parseSpendArgs(['--turns', '8', '--min-turns', '16']).minTurns, 8);
 });
@@ -1238,34 +1239,20 @@ test('history factor: ack-truncated settle ranks below full settle in same tier'
 });
 
 
-test('safe defaults: direct spend carries supervisor recipe', () => {
+test('strategy placeholders: direct spend has no bundled setup', () => {
   const opts = parseSpendArgs([]);
-  assert.equal(opts.escrow, 0.8);
-  assert.equal(opts.turns, 40);
-  assert.equal(opts.minTurns, 8);
-  assert.equal(opts.maxTokens, 8);
-  assert.equal(opts.maxFee, 105);
-  assert.equal(opts.maxDuration, 3600);
-  assert.equal(opts.maxParallel, 2);
-  assert.equal(opts.promptTokens, 31000);
-  assert.equal(opts.repeatPrompt, true);
-  assert.equal(opts.promptMode, 'repeat');
+  for (const key of [
+    'escrow', 'turns', 'minTurns', 'maxTokens', 'maxFee', 'maxDuration',
+    'maxParallel', 'promptTokens', 'promptMode', 'safeBlocks',
+    'closeMarginBlocks', 'minDuration', 'openEraPeriod', 'openTipFlop',
+    'minVoucherEstimate', 'fallbackMinVoucherEstimate', 'minPlannedEscrow',
+  ]) assert.equal(opts[key], null, key);
+  assert.equal(opts.repeatPrompt, false);
   assert.equal(parseSpendArgs(['--prompt-mode', 'natural']).promptMode, 'natural');
-  assert.equal(parseSpendArgs(['--prompt-mode', 'bogus']).promptMode, 'repeat');
-  assert.equal(opts.safeBlocks, 1500);
-  assert.equal(opts.closeMarginBlocks, 1200);
-  assert.equal(opts.minDuration, 1800);
-  assert.equal(opts.openEraPeriod, 256);
-  // Tip 0.065 saturates verified priority ceilings (forceOpen
-  // 0.041924, signed offer 0.057466 at spec 1014058); era 256.
-  assert.equal(opts.openTipFlop, 0.065);
-  assert.equal(opts.minVoucherEstimate, 0.20);
-  assert.equal(MIN_VOUCHER_ESTIMATE, 0.20);
-  // --escrow is a ceiling now; small explicit ceilings parse.
+  assert.equal(parseSpendArgs(['--prompt-mode', 'bogus']).promptMode, null);
   assert.equal(parseSpendArgs(['--escrow', '0.15']).escrow, 0.15);
   assert.equal(parseSpendArgs(['--escrow', '0.01']).escrow, 0.05);
   assert.equal(parseSpendArgs(['--min-voucher-est', '0.07']).minVoucherEstimate, 0.07);
-  assert.equal(opts.minPlannedEscrow, 0);
   assert.equal(parseSpendArgs(['--min-planned-escrow', '1']).minPlannedEscrow, 1);
 });
 

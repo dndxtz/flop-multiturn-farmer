@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// farm_multiturn.mjs — Automated FLOP Testnet multi-turn farming loop:
-//   Multi-Turn Spend (1 channel, 0.55 FLOP escrow, up to 25 chained turns -> settle)
-//   <-> Auto Refill Claim (async same-nonce + Retry-After, +10 FLOP up to 100/24h cap)
+// farm_multiturn.mjs — legacy automated FLOP Testnet loop.
+// Strategy values are explicit placeholders chosen by the operator;
+// this file intentionally supplies no ready-made setup.
 //
 // Passphrase is entered ONCE (hidden prompt, or one stdin line when
 // FLOP_PASSPHRASE_STDIN=1) and kept in memory only. Child scripts receive it
@@ -10,11 +10,7 @@
 // claim; rerunning with the same parameters resumes an incomplete run
 // (--fresh starts over, a completed run always starts fresh).
 //
-// Usage:
-//   node farm_multiturn.mjs                  # run automatically (default max 15 channels)
-//   node farm_multiturn.mjs --channels 5     # run 5 multi-turn channels then stop
-//   node farm_multiturn.mjs --escrow 0.55 --turns 25 --max-fee 45
-//   node farm_multiturn.mjs --dry-run        # validate only; no claim/channel/tx
+// Usage: supply every required strategy flag shown by --help.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -40,19 +36,20 @@ function parseArgs(argv) {
   const opts = {
     keystore: path.join(os.homedir(), '.flop', 'keystore.json'),
     key: null,
-    channels: 15,
-    escrow: 0.55,
-    turns: 25,
-    maxTokens: 16,
-    maxFee: 45,
-    claimTries: 120,
-    claimEvery: 2,
+    channels: null,
+    escrow: null,
+    turns: null,
+    maxTokens: null,
+    maxFee: null,
+    claimTries: null,
+    claimEvery: null,
     state: path.join(os.homedir(), '.flop', 'farm-state.json'),
     fresh: false,
     dryRun: false,
     skipPreflight: false,
     maxLoss: null,
     sessionTimeout: null,
+    spendStrategy: {},
     rpc: null, reader: null, faucet: null,
     flopmeshMiners: null, indexer: null, blacklist: null,
   };
@@ -65,6 +62,13 @@ function parseArgs(argv) {
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = Math.max(1, numArg(argv[++i], opts.maxFee));
     else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = Math.max(10, Math.floor(numArg(argv[++i], opts.claimTries)));
     else if (a === '--claim-every' && argv[i + 1]) opts.claimEvery = Math.max(0, Math.floor(numArg(argv[++i], opts.claimEvery)));
+    else if ([
+      '--min-turns', '--max-duration', '--min-duration', '--safe-blocks',
+      '--close-margin-blocks', '--open-era-period', '--open-tip-flop',
+      '--min-voucher-est', '--fallback-min-voucher-est',
+      '--min-planned-escrow', '--max-parallel', '--prompt-tokens',
+      '--prompt-mode',
+    ].includes(a) && argv[i + 1]) opts.spendStrategy[a] = argv[++i];
     else if (a === '--keystore' && argv[i + 1]) opts.keystore = expandHome(argv[++i]);
     else if (a === '--key' && argv[i + 1]) opts.key = expandHome(argv[++i]);
     else if (a === '--state' && argv[i + 1]) opts.state = expandHome(argv[++i]);
@@ -80,9 +84,25 @@ function parseArgs(argv) {
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node farm_multiturn.mjs [--channels 15] [--escrow 0.55] [--turns 25] [--max-fee 45] [--claim-every 2] [--state PATH] [--fresh] [--dry-run] [--skip-preflight] [--max-loss FLOP] [--session-timeout MS]');
+      console.log('Usage: node farm_multiturn.mjs --channels <N> --escrow <FLOP> --turns <N> --max-tokens <N> --max-fee <N> --claim-tries <N> --claim-every <N> --min-turns <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural>');
       process.exit(0);
     }
+  }
+  const required = ['channels', 'escrow', 'turns', 'maxTokens', 'maxFee',
+    'claimTries', 'claimEvery'];
+  const requiredSpend = ['--min-turns', '--max-duration', '--min-duration',
+    '--safe-blocks', '--close-margin-blocks', '--open-era-period',
+    '--open-tip-flop', '--min-voucher-est', '--fallback-min-voucher-est',
+    '--min-planned-escrow', '--max-parallel', '--prompt-tokens',
+    '--prompt-mode'];
+  const missing = [
+    ...required.filter((key) => opts[key] === null).map((key) => `--${key}`),
+    ...requiredSpend.filter((flag) => !(flag in opts.spendStrategy)),
+  ];
+  if (missing.length) {
+    console.error(`Missing required strategy options: ${missing.join(', ')}. ` +
+      'Choose values for your own setup; placeholders are not defaults.');
+    process.exit(1);
   }
   return opts;
 }
@@ -187,6 +207,7 @@ async function main() {
     '--turns', String(opts.turns),
     '--max-tokens', String(opts.maxTokens),
     '--max-fee', String(opts.maxFee),
+    ...Object.entries(opts.spendStrategy).flatMap(([flag, value]) => [flag, value]),
     ...(opts.rpc ? ['--rpc', opts.rpc] : []),
     ...(opts.reader ? ['--reader', opts.reader] : []),
     ...(opts.skipPreflight ? ['--skip-preflight'] : []),
