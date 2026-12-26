@@ -1758,7 +1758,7 @@ async function main() {
       // floor (or the high-escrow short-window rule at its PLANNED
       // escrow) is skipped pre-sign, never signed at the ceiling.
       const outcomes = loadMinerOutcomes();
-      const canonical = canonicalJobPlan({ ...fr, miner: target.miner }, { promptTokens: opts.promptTokens, escrowTarget: opts.escrow, plannedEscrowTarget: opts.escrowTarget || 0, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes, maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
+      const canonical = canonicalJobPlan({ ...fr, miner: target.miner, cap_gflops: fr.cap_gflops || target.cap_gflops, calibrationCapGnPerBlock: fr.calibrationCapGnPerBlock || target.calibrationCapGnPerBlock }, { promptTokens: opts.promptTokens, escrowTarget: opts.escrow, plannedEscrowTarget: opts.escrowTarget || 0, escrowCap: opts.escrow, tipEstimate: opts.openTipFlop, outcomes, maxTurns: opts.turns, durationSeconds: effectiveChannelDuration(fr, opts.maxDuration), closeMarginBlocks: opts.closeMarginBlocks });
       const plan = canonical?.expected;
       const gatePlan = canonical?.gate;
       if (plan) console.log(`[job-plan] model=${plan.model} plannedEscrow=${plan.plannedEscrow} ceiling=${opts.escrow} turns=${plan.turns}/${plan.turnsFit} gnPerTurn~${plan.gnPerTurn} voucherEst~${plan.voucherEstimate.toFixed(4)} gateVoucherEst~${gatePlan.voucherEstimate.toFixed(4)} gateTurns=${gatePlan.turns} pServe=${plan.pServe.toFixed(3)} pClose=${plan.pClose.toFixed(3)} pSuccess=${plan.pSuccess.toFixed(3)} expectedVoucher~${plan.expectedVoucher.toFixed(4)} evPerCapital=${plan.expectedVoucherPerCapital.toFixed(4)} evPerHour=${plan.expectedVoucherPerHour.toFixed(4)} cycleNet~${plan.cycleNetEstimate.toFixed(4)} sustain=${plan.sustainabilityFactor.toFixed(3)} evGateOk=${gatePlan.evGateOk} capitalEst=${plan.capitalEstimate.toFixed(4)} (fee~${plan.feeEstimate.toFixed(4)}+tip${plan.tipEstimate}) allowanceBlocks~${plan.allowanceBlocks} rawEff=${plan.rawEfficiencyScore.toFixed(4)} rankingScore=${plan.rankingScore.toFixed(4)} allowanceCapEst=${plan.allowanceCapEstimate} ratio=${plan.allowanceRatio.toFixed(1)} gateRatio=${gatePlan.allowanceRatio.toFixed(1)} refillUnlock=${plan.refillUnlock.toFixed(2)} escrowTarget=${plan.escrowTarget || 0} sizedEscrow=${plan.sizedEscrow.toFixed(2)} targetForced=${plan.targetForced}`);
@@ -1771,7 +1771,7 @@ async function main() {
       const effectiveFloor = Number.isFinite(Number(target.gateVoucherFloor))
         ? Number(target.gateVoucherFloor) : opts.minVoucherEstimate;
       if (!canonical || gatePlan.turns < 4 ||
-          (effectiveFloor > 0 && !gatePlan.evGateOk) ||
+          (effectiveFloor > 0 && gatePlan.disproportionateMinEscrow && !gatePlan.evGateOk) ||
           (effectiveFloor > 0 &&
             gatePlan.voucherEstimate < effectiveFloor) ||
           plan.plannedEscrow < Math.max(0, Number(opts.minPlannedEscrow) || 0) ||
