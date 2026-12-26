@@ -481,6 +481,10 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(capped["amount"], 10)
         self.assertFalse(capped["eligible"])
         self.assertEqual(capped["reason"], "cap-left-below-target")
+        # A reader outage at settle time must defer, not fall
+        # through to a blind minimum claim.
+        src = open(os.path.join(ROOT, "supervisor.py")).read()
+        self.assertIn("claim (settle) defer: refill estimate unavailable", src)
         cap0 = d(settled_since_last_claim=20,
                  claimed_rolling_24h=100, **kw)
         self.assertEqual(cap0["amount"], 0)

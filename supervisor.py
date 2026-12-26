@@ -1150,6 +1150,13 @@ def _claim_now_locked(reason, escrow=None):
         # a pending receipt resumes above regardless.
         est = refill_state(st)
         bal = balance()
+        if est is None:
+            # Reader outage must not turn a settle into a blind
+            # minimum claim. The background path already fails
+            # closed here; keep the 20-30 accumulation target.
+            log("claim (settle) defer: refill estimate unavailable; "
+                "no blind claim")
+            return True
         if est is not None:
             decision = refill_claim_decision(
                 est, balance=bal,
