@@ -342,6 +342,13 @@ class SupervisorStateTest(unittest.TestCase):
         tier, pool, _, floor = self.sup.select_escrow_tier([cheap, dear], tiers[2:])
         self.assertEqual(tier, 1.18)
         self.assertEqual(len(pool), 2)
+        # An empty escalated scan wraps to all tiers instead of
+        # idling forever on [0.96, 1.18] / [1.18] (live 2026-12-26).
+        self.assertEqual(self.sup.tier_offset_after_empty_scan(1), 0)
+        self.assertEqual(self.sup.tier_offset_after_empty_scan(2), 0)
+        with open(os.path.join(ROOT, "supervisor.py")) as f:
+            source = f.read()
+        self.assertIn("tier_offset = tier_offset_after_empty_scan(tier_offset)", source)
 
     def test_gate_rejects_low_max_turns_and_prefers_bigger_model(self):
         gate = self.sup.miner_passes_gate

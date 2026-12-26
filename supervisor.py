@@ -2153,6 +2153,18 @@ def next_tier_offset(offset, tiers):
         return 0
     return offset + 1 if offset + 1 < len(tiers) else 0
 
+def tier_offset_after_empty_scan(offset):
+    """An empty escalated-tier scan must wrap to every tier.
+
+    Offer failures move the offset up, but the empty-scan path used
+    to keep that offset forever: live 2026-12-26 two slots scanned
+    only [0.96, 1.18] / [1.18] after a flapped pick, so a recovered
+    cheap-tier miner could never be seen. Resetting on an empty
+    escalated scan keeps the escalation for the next pre-open
+    failure without idling the slot on a subset of the market.
+    """
+    return 0
+
 def _enrich_miner_caps(rows):
     """Verify calibration ACTIVE on-chain for every serving-gate
     candidate via lib/miner_caps.mjs (read-only, no passphrase),
@@ -2916,11 +2928,16 @@ def worker(slot):
                 ready = [m for m in data if m.get("ready") and not m.get("gasPaused")]
                 lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
                 if tier is None:
+                    scanned_tiers = ESCROW_TIERS[tier_offset:]
                     breakdown = gate_rejection_breakdown(
-                        data, ESCROW_TIERS[tier_offset:], banned)
-                    log(f"w{slot} tidak ada miner lolos gate di tier {list(ESCROW_TIERS[tier_offset:])} "
+                        data, scanned_tiers, banned)
+                    reset_note = ""
+                    if tier_offset:
+                        tier_offset = tier_offset_after_empty_scan(tier_offset)
+                        reset_note = "; reset tier, scan berikut semua tier"
+                    log(f"w{slot} tidak ada miner lolos gate di tier {list(scanned_tiers)} "
                         f"(minEscrow terendah={lowest}, reject={breakdown}); "
-                        f"scan lagi {SCAN_INTERVAL_SECONDS}s")
+                        f"scan lagi {SCAN_INTERVAL_SECONDS}s{reset_note}")
                     metric({"kind": "miner-gate", "escrowTiers": list(ESCROW_TIERS),
                             "lowestMinEscrow": lowest, "ready": len(ready),
                             "reject": breakdown})
