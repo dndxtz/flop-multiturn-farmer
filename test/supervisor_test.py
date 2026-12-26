@@ -1840,6 +1840,25 @@ class SupervisorStateTest(unittest.TestCase):
             for name, value in originals.items():
                 setattr(sup, name, value)
 
+    def test_flopscan_shadow_fetch_prefers_curl(self):
+        sup = self.sup
+        original_run = sup.subprocess.run
+        calls = []
+        class Result:
+            returncode = 0
+            stdout = '{"work": {"recentSessions": []}}'
+        try:
+            sup.subprocess.run = (
+                lambda cmd, **kwargs: calls.append(cmd) or Result())
+            record = sup.fetch_flopscan_shadow_record(
+                "miner-a", "https://example.invalid", 4)
+        finally:
+            sup.subprocess.run = original_run
+        self.assertEqual(record, {"work": {"recentSessions": []}})
+        self.assertEqual(calls[0][0], "curl")
+        self.assertIn(
+            "https://example.invalid/api/miners/miner-a", calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()

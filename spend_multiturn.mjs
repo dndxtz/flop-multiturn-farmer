@@ -256,7 +256,7 @@ function makeStage(budgetMs) {
         const d = retry ? stageRetryDecision({ error: e, elapsedMs: elapsed, budgetMs }) : { retry: false };
         console.log(`[stage ${new Date().toISOString()}] ${name} FAILED after ${elapsed}ms (attempt ${attempt}): ${String(e?.message || e).slice(0, 160)}${d.retry ? ' — retrying within session budget' : ''}`);
         if (!d.retry) throw e;
-        await sleep(Math.min(10_000, 3_000 * attempt));
+        await sleep(d.delayMs ?? Math.min(10_000, 3_000 * attempt));
       }
     }
   };

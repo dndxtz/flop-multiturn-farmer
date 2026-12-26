@@ -136,6 +136,16 @@ test('stage retry only for transient timeout/network within budget', () => {
   assert.equal(stageRetryDecision({ error: timeout, elapsedMs: 300_000, budgetMs: 300_000 }).retry, false);
   assert.equal(stageRetryDecision({ error: new Error('invalid signature'), elapsedMs: 1_000, budgetMs: 300_000 }).retry, false);
   assert.equal(stageRetryDecision({ error: new Error('fetch failed ECONNRESET'), elapsedMs: 1_000, budgetMs: 300_000 }).retry, true);
+  const warmup = stageRetryDecision({
+    error: new Error('503 miner takes no new session now: its worker started 149 s ago (warm-up 600 s)'),
+    elapsedMs: 300_000, budgetMs: 300_000,
+  });
+  assert.equal(warmup.retry, true);
+  assert.equal(warmup.delayMs, 453_000);
+  assert.equal(stageRetryDecision({
+    error: new Error('worker started 0 s ago (warm-up 1200 s)'),
+    elapsedMs: 0, budgetMs: 300_000,
+  }).retry, false);
 });
 
 test('extractTxHash finds hash in timeout error', () => {

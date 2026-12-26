@@ -2893,8 +2893,28 @@ def _flopscan_shadow_operator_summary(sessions, planned_escrow,
 
 
 def fetch_flopscan_shadow_record(miner, base_url, timeout_seconds):
+    """Fetch one Flopscan miner record.
+
+    urllib repeatedly gets IncompleteRead from Flopscan through
+    this host's proxy even though curl reads the same JSON whole
+    (same failure class as flopmesh directory fetches). Prefer
+    curl when present; urllib remains the portable fallback.
+    """
+    url = f"{base_url}/api/miners/{miner}"
+    try:
+        result = subprocess.run(
+            ["curl", "-fsS", "-m", str(max(1, int(timeout_seconds))),
+             "-H", "accept: application/json",
+             "-H", "user-agent: flop-multiturn-farmer-shadow/1.0",
+             url],
+            capture_output=True, text=True,
+            timeout=max(2, int(timeout_seconds) + 2))
+        if result.returncode == 0 and result.stdout.strip():
+            return json.loads(result.stdout)
+    except Exception:
+        pass
     req = urllib.request.Request(
-        f"{base_url}/api/miners/{miner}",
+        url,
         headers={"accept": "application/json",
                  "user-agent": "flop-multiturn-farmer-shadow/1.0"})
     with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
