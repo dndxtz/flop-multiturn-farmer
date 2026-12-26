@@ -2034,7 +2034,7 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None,
             (plan["voucherPotential"] / 0.75) * 100 - 1e-9) / 100
         min_escrow_binds = min_escrow > sized_escrow + 1e-9
         capital_multiple = capital / voucher if voucher > 0 else float("inf")
-        disproportionate = bool(min_escrow_binds and (
+        disproportionate = bool(not escrow_target and min_escrow_binds and (
             (planned >= ADAPTIVE_DISPROPORTIONATE_MIN_ESCROW
              and voucher / planned
              < ADAPTIVE_DISPROPORTIONATE_VOUCHER_RATIO)
@@ -2192,10 +2192,12 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
             else float(min_voucher_est)
         job = _job_efficiency(m, tier, outcomes, ratio_mode="conservative",
                               escrow_target=escrow_target)
-        if floor > 0 and not job.get("evGateOk"):
+        if floor > 0 and job.get("disproportionateMinEscrow") and not job.get("evGateOk"):
             # Disproportionate minEscrow-forced capital without
-            # proven adaptive success: the 0.09 fallback admits
-            # small job-sized escrow, never a lopsided lock.
+            # proven adaptive success: the fallback admits small
+            # job-sized escrow, never a lopsided lock. A deliberate
+            # escrow target is priced by refill economics and must
+            # not be rejected merely for voucher/escrow ratio.
             return False
         if floor > 0 and job["voucher"] < FALLBACK_MIN_VOUCHER_EST:
             return False
@@ -2491,9 +2493,6 @@ def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None,
                     str(m.get("miner", "")).lower() in banned or \
                     endpoint_host_blocked(m.get("endpoint")):
                 bump("blocked"); continue
-            if m.get("calibrationActive") is not True or \
-                    m.get("calibrationBlocked") or m.get("calibration_blocked"):
-                bump("calibration"); continue
             waiting = m.get("waiting"); in_progress = m.get("in_progress")
             free = m.get("capacity_free_slots")
             if waiting is None or in_progress is None or free is None or \
@@ -2502,6 +2501,9 @@ def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None,
             if int(free) < SERVING_MIN_FREE_SLOTS or \
                     int(in_progress) / max(1, int(in_progress) + int(free)) > SERVING_MAX_UTILISATION:
                 bump("headroom"); continue
+            if m.get("calibrationActive") is not True or \
+                    m.get("calibrationBlocked") or m.get("calibration_blocked"):
+                bump("calibration"); continue
             if float(m.get("minEscrowFlop", 9)) > tier:
                 bump("escrow"); continue
             if int(m.get("maxDurationSeconds", 0)) < MIN_CHANNEL_DURATION or \
