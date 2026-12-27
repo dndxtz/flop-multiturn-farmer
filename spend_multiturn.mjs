@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
-  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  adaptiveTurnPlan, dedupeSignedOffers, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
@@ -29,7 +29,7 @@ import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
-import { closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
+import { closePollDecision, closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
@@ -48,12 +48,15 @@ const { assertFeeMultiplierWithin } = cc.feeGuard;
 const { offerOpenCall, forceOpenCall } = cc.chain;
 const { assertFinalizedHeadFresh, SPEND_ERA_PERIOD } = cc.flopSubmitter;
 const { readMinerCapacity } = cc.capacityReservation;
+const { offerFromRow } = cc.offerRow;
+const { requestSessionInfoProof } = cc.peerInfo;
 
 // Endpoint config: env defaults, CLI flags override in parseArgs/main.
 const config = getConfig();
 let RPCS = config.rpcs;
 let FLOPMESH_MINERS = config.flopmeshMiners;
 let INDEXER_URL = config.indexer;
+let OFFER_INDEXER_URLS = config.offerIndexerUrls;
 let READER = config.reader;
 let READERS = config.readers;
 let FAUCET = config.faucet;
@@ -374,7 +377,15 @@ async function getFreeBalanceRaw(api, address) {
 
 async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const stage = makeStage(opts.sessionTimeoutMs);
-  const maxFlop = parseFlopToRaw(String(opts.escrow));
+  // On resume the locked escrow is the journal's, not the CLI
+  // ceiling: a checkpoint payable above the locked escrow is
+  // rejected at close. Fresh opens keep the planned/CLI value.
+  const maxFlop = resume?.channelId
+    ? resolveChannelEscrowRaw({ journalEscrow: resume.escrow, cliEscrow: opts.escrow })
+    : parseFlopToRaw(String(opts.escrow));
+  if (!(maxFlop > 0n)) {
+    throw new Error(`no usable channel escrow (journal=${resume?.escrow ?? 'n/a'}, cli=${opts.escrow}); refusing to sign`);
+  }
   const maxFeeRaw = parseFlopToRaw(String(opts.maxFee));
 
   let liveApi = api;
@@ -408,22 +419,98 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     console.log(`Resuming journaled channel ${resume.channelId} with persisted session seed...`);
     return continueChannel(api, pair, target, opts, rt, identity, key, hexToU8a(resume.channelId), makeRt, liveApi, wireVersion, rendered, resume.checkpoint || null);
   }
-  const mailboxOffers = await rt.offers(identity);
-  const offers = mailboxOffers.filter(({ offer }) =>
-    !offer.forward &&
-    sameSessionAccount(offer.miner, target.miner) &&
-    u8aEq(offer.modelHash, identity.modelHash) &&
-    offer.precision === identity.precision &&
-    offer.minEscrow <= maxFlop &&
-    offer.maxDuration >= rt.maxDuration &&
-    offerSupportsTurns(offer, opts.minTurns)
-  );
+  // Fresh-open session-info proof: never run on resume (the
+  // resume branch returned above), never after a journal write or
+  // open signature. A missing/unready/mismatched proof skips this
+  // candidate with zero escrow moved; transient endpoint failures
+  // use the same clear skip policy instead of crashing the loop.
+  if (!isSafeEndpoint(target.endpoint)) {
+    const err = new Error('session-info proof skipped: unsafe miner endpoint; no escrow opened');
+    err.code = 'SESSION_INFO_PROOF_REJECTED'; err.channelOpened = false; throw err;
+  }
+  try {
+    const proof = await requestSessionInfoProof(
+      target.endpoint, fetch, AbortSignal.timeout(8000));
+    const verdict = validateSessionInfoProof(proof, identity.modelHash);
+    if (!verdict.ok) throw new Error(verdict.reason);
+    console.log(`[session-info-proof] ready miner=${target.miner} modelHash matched`);
+  } catch (e) {
+    console.log(`[session-info-proof] skip miner=${target.miner}: ${String(e?.message || e).slice(0, 200)}; no escrow opened`);
+    const err = new Error(`session-info proof rejected: ${String(e?.message || e).slice(0, 200)}`);
+    err.code = 'SESSION_INFO_PROOF_REJECTED'; err.channelOpened = false; throw err;
+  }
+  // Multi-indexer discovery plus a direct miner quote. Every
+  // source is fail-soft and every returned row still passes the
+  // same signed-term filter and used-nonce check below.
+  const modelHashHex = u8aToHex(identity.modelHash);
+  const fetchIndexerOffers = async (host) => {
+    try {
+      const url = `${host}/api/session-offers?model=${encodeURIComponent(modelHashHex)}&limit=100`;
+      const response = await fetch(url, {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(8000), redirect: 'error', credentials: 'omit',
+      });
+      if (!response.ok) return [];
+      const payload = await response.json();
+      const rows = Array.isArray(payload) ? payload : payload?.data;
+      if (!Array.isArray(rows)) return [];
+      return rows.slice(0, 100).flatMap((row) => {
+        try { return [offerFromRow(row)]; } catch { return []; }
+      });
+    } catch { return []; }
+  };
+  const fetchDirectOffer = async () => {
+    if (!isSafeEndpoint(target.endpoint)) return [];
+    try {
+      const response = await fetch(`${String(target.endpoint).replace(/\/$/, '')}/session/offer`, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: '{}', signal: AbortSignal.timeout(6000),
+        redirect: 'error', credentials: 'omit',
+      });
+      if (!response.ok) return [];
+      const payload = await response.json();
+      const rows = Array.isArray(payload) ? payload
+        : Array.isArray(payload?.data) ? payload.data : [payload];
+      return rows.slice(0, 100).flatMap((row) => {
+        try { return [offerFromRow(row)]; } catch { return []; }
+      });
+    } catch { return []; }
+  };
+  const [mailboxOffers, indexerGroups, directOffers] = await Promise.all([
+    // Fail-soft per source: a mailbox 503/timeout must not cancel
+    // the indexer and direct-quote results gathered in parallel.
+    rt.offers(identity).catch((e) => {
+      debugLog('spend-mailbox-offers', e); return [];
+    }),
+    Promise.all((OFFER_INDEXER_URLS || []).map(fetchIndexerOffers)),
+    fetchDirectOffer(),
+  ]);
+  const indexerOffers = indexerGroups.flat();
+  const discoveredOffers = dedupeSignedOffers([
+    ...mailboxOffers, ...indexerOffers, ...directOffers,
+  ]);
+  console.log(`[offers] sources mailbox=${mailboxOffers.length} indexers=${indexerOffers.length} direct=${directOffers.length} deduped=${discoveredOffers.length}`);
+  let headBlock = null;
+  try {
+    const header = await api.rpc.chain.getHeader();
+    headBlock = BigInt(header.number.toString());
+  } catch (e) { debugLog('spend-offer-head', e); }
+  const offers = discoveredOffers.filter(({ offer }) => signedOfferMatches(offer, {
+    sameMiner: sameSessionAccount(offer.miner, target.miner),
+    sameModel: u8aEq(offer.modelHash, identity.modelHash),
+    precision: identity.precision,
+    maxEscrowRaw: maxFlop,
+    minDurationSeconds: rt.maxDuration,
+    minTurns: opts.minTurns,
+    headBlock,
+    expiryBufferBlocks: 32n,
+  }));
   // Directory signed_offer is an announcement (boarders12
   // advertised one, no live matching offer, force-opened
   // 2026-12-24). Log why mailbox offers did not match so the
   // next audit sees the exact filter instead of guessing.
   if (!offers.length) {
-    const mine = mailboxOffers.filter(({ offer }) =>
+    const mine = discoveredOffers.filter(({ offer }) =>
       sameSessionAccount(offer.miner, target.miner));
     const why = { forward: 0, model: 0, precision: 0, minEscrow: 0, duration: 0, turns: 0 };
     for (const { offer } of mine) {
@@ -434,7 +521,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       else if (!(offer.maxDuration >= rt.maxDuration)) why.duration++;
       else if (!offerSupportsTurns(offer, opts.minTurns)) why.turns++;
     }
-    console.log(`[offers] mailbox=${mailboxOffers.length} thisMiner=${mine.length} matching=0 rejected=${JSON.stringify(why)} wantDuration>=${rt.maxDuration} escrow=${opts.escrow} minTurns=${opts.minTurns} directorySignedOffer=${target.signed_offer === true}`);
+    console.log(`[offers] discovered=${discoveredOffers.length} thisMiner=${mine.length} matching=0 rejected=${JSON.stringify(why)} wantDuration>=${rt.maxDuration} escrow=${opts.escrow} minTurns=${opts.minTurns} directorySignedOffer=${target.signed_offer === true}`);
   }
   // Prefer newest offers (highest expiry) and check usedOfferNonces on-chain (free, 0 gas)
   offers.sort((a, b) => (b.offer.expiry > a.offer.expiry ? 1 : b.offer.expiry < a.offer.expiry ? -1 : 0));
@@ -452,6 +539,13 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   // No signed offer: cheap directory miners (offerOnly=false) publish
   // none; they are opened permissionlessly via forceOpen + miner
   // forceAck. offerOnly miners keep requiring a signed offer.
+  if (!signed && opts.offerOnly) {
+    console.log(`[offers] offer-only: skip miner=${target.miner} endpoint=${target.endpoint}; no matching live signed offer, no force-open, no escrow opened`);
+    const err = new Error('offer-only: no matching live signed offer; no escrow opened');
+    err.code = 'NO_SIGNED_OFFER';
+    err.channelOpened = false;
+    throw err;
+  }
   const forcePlan = signed ? null : forceOpenPlan(target, opts);
   if (!signed && !forcePlan) {
     throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.minTurns} min turns`);
@@ -467,6 +561,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     probesUsed: opts.offerProbesUsed || 0,
     candidatesRemaining: opts.offerCandidatesRemaining || 0,
     maxProbes: 5,
+    offerOnly: Boolean(opts.offerOnly), openMode: opts.openMode,
   });
   if (offerDecision === 'defer-force') {
     console.log(`[offers] defer force-open miner=${target.miner} endpoint=${target.endpoint}; probing next gated candidate for a live signed offer first (no escrow opened)`);
@@ -659,7 +754,11 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
 
 async function continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi = api, wireVersion = 'flop.chat-turn.v1', rendered = false, resumeCheckpoint = null) {
   const stage = makeStage(opts.sessionTimeoutMs);
-  const maxFlop = parseFlopToRaw(String(opts.escrow));
+  // Journal escrow first, CLI ceiling last; the on-chain snapshot
+  // below overrides both before any checkpoint/session signing.
+  let maxFlop = resolveChannelEscrowRaw({
+    journalEscrow: readJsonSafe(JOURNAL_PATH)?.escrow, cliEscrow: opts.escrow,
+  });
   try {
 
   let opened;
@@ -740,6 +839,25 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     if (!j.snapshotCap) atomicWriteJson(JOURNAL_PATH, { ...j, snapshotCap: String(opened.snapshotCap) });
   }
   const journalAtOpen = readJsonSafe(JOURNAL_PATH) || {};
+  // The on-chain escrow is the absolute truth for what this channel
+  // locked; the journaled escrow is next. The CLI --escrow is only
+  // a fresh-open ceiling and must never become a resumed checkpoint
+  // payable above the locked escrow.
+  const channelEscrowRaw = resolveChannelEscrowRaw({
+    onChainEscrowRaw: opened.escrow,
+    journalEscrow: journalAtOpen.escrow,
+    cliEscrow: opts.escrow,
+  });
+  if (!(channelEscrowRaw > 0n)) {
+    const err = new Error('channel escrow unproven from chain, journal, and CLI; refusing to sign a checkpoint payable');
+    err.channelOpened = true;
+    throw err;
+  }
+  if (channelEscrowRaw !== maxFlop) {
+    console.log(`[escrow] channel escrow ${formatFlop(channelEscrowRaw)} FLOP overrides CLI --escrow ${opts.escrow} for checkpoint/session payable`);
+  }
+  maxFlop = channelEscrowRaw;
+  const escrowLabel = formatFlop(maxFlop, 18).replace(/0+$/, '').replace(/\.$/, '');
   const outcomeTarget = {
     ...target, operator: target.operator || journalAtOpen.operator || null,
   };
@@ -860,7 +978,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     const d = retiredCap0Decision({
       snapshotCap: opened.snapshotCap, journalSnapshotCap: journalAtOpen.snapshotCap, sessionOpenError: String(e?.message || e),
       turnsOk: 0, hasCheckpoint: false, channelId: u8aToHex(channelId),
-      escrow: String(opts.escrow), openedAt: opened.openedAt, maxDuration: opened.maxDuration,
+      escrow: escrowLabel, openedAt: opened.openedAt, maxDuration: opened.maxDuration,
     });
     if (d.retire) {
       const j = readJsonSafe(JOURNAL_PATH) || {};
@@ -879,7 +997,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     const sd = retiredSessionDecision({
       sessionOpenError: String(e?.message || e), turnsOk: 0, hasCheckpoint: false,
       priorAttempts: journalAtOpen.retirement409Attempts || 0,
-      channelId: u8aToHex(channelId), escrow: String(opts.escrow),
+      channelId: u8aToHex(channelId), escrow: escrowLabel,
       openedAt: opened.openedAt, maxDuration: opened.maxDuration,
     });
     if (sd.attempts > (journalAtOpen.retirement409Attempts || 0)) {
@@ -1016,7 +1134,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         receipt = await session.chatTurn(req, (turn) => {
           const nextPayable = forceSettlePayable(rt.basePerTurn, turnsOk + 1, totalGn + turn.gN, opened.pricePerGn);
           if (nextPayable > maxFlop) {
-            throw new Error(`TARIFF_LIMIT: payable ${formatFlop(nextPayable)} > escrow ${opts.escrow}`);
+            throw new Error(`TARIFF_LIMIT: payable ${formatFlop(nextPayable)} > escrow ${escrowLabel}`);
           }
           if (rendered) renderDirectChat(turn, req);
         }, (receipt, checkpoint) => {
@@ -1132,7 +1250,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     lastTurnTokens = Math.ceil(Number(receipt.gN || 0) / 30);
     const payable = forceSettlePayable(rt.basePerTurn, turnsOk, totalGn, opened.pricePerGn);
     const pct = Number((payable * 100n) / maxFlop);
-    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${effectiveMaxTurns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${formatFlop(payable)}/${opts.escrow} FLOP (${pct}%)`);
+    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${effectiveMaxTurns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${formatFlop(payable)}/${escrowLabel} FLOP (${pct}%)`);
 
     if (pct >= 75) {
       console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
@@ -1302,16 +1420,26 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   };
   // Poll finalized chain state without resubmitting close delivery.
   // Returns closed / expired (past expiry + 90-block grace) / timeout.
-  const pollCloseState = async ({ maxPollMs, label }) => {
+  const pollCloseState = async ({ maxPollMs, label, stopAtRemainingBlocks = null }) => {
     const started = Date.now();
     let lastSnap = null;
     for (;;) {
       const snap = await freshCloseSnapshot();
       if (snap) {
         lastSnap = snap;
-        if (snap.channel && snap.channel.state !== 'Open') return { closed: true, snap };
-        if (snap.block !== undefined && BigInt(snap.block) > expiryBlock + 90n) {
-          return { expired: true, snap };
+        // Block-based stop (audit H5): polling to the critical
+        // window ends at the target remaining lifetime even when
+        // blocks arrive faster than the wall-clock budget assumed.
+        const decision = closePollDecision({
+          block: snap.block,
+          expiryBlock,
+          channelState: snap.channel?.state,
+          stopAtRemainingBlocks,
+        });
+        if (decision.action === 'closed') return { closed: true, snap };
+        if (decision.action === 'expired') return { expired: true, snap };
+        if (decision.action === 'critical') {
+          return { critical: true, snap, remainingBlocks: decision.remainingBlocks };
         }
       }
       if (Date.now() - started >= maxPollMs) return { timeout: true, snap: lastSnap };
@@ -1378,6 +1506,15 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       const snap = await freshCloseSnapshot();
       return !!(snap?.channel && snap.channel.state !== 'Open');
     },
+    // Terminal bound for a hung delivery (audit H6): past expiry
+    // plus the 90-block grace the delivery stops as CLOSE_EXPIRED
+    // instead of polling an expired Open channel forever.
+    isExpired: async () => {
+      const snap = await freshCloseSnapshot();
+      return !!(snap?.block !== undefined &&
+        BigInt(snap.block) > expiryBlock + 90n &&
+        snap.channel?.state === 'Open');
+    },
     pollMs: 30_000,
     watchdogMs: 180_000,
     maxWatchdogEscalations: 2,
@@ -1418,6 +1555,13 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         });
         banMiner(target.miner, 24 * 60);
         throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
+      }
+      if (coopErr.code === 'CLOSE_EXPIRED') {
+        recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+          channelId: u8aToHex(channelId), turns: turnsOk,
+        });
+        markCloseUnknown(`close delivery expired; ${decision.text.slice(0, 240)}`, snap);
+        throw new Error('Cooperative close delivery past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
       const remainingBlocks = snap?.block !== undefined ? expiryBlock - BigInt(snap.block) : null;
       const deliveryBudget = closeDeliveryBudget(remainingBlocks);
@@ -1463,6 +1607,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         : 30_000;
       const polled = await pollCloseState({
         maxPollMs: escalationPollMs,
+        stopAtRemainingBlocks: escalation.action === 'poll-to-critical'
+          ? (escalation.targetRemainingBlocks ?? 600n) : null,
         label: escalation.action === 'poll-to-critical'
           ? 'miner close in progress, polling to critical window before bounded resubmit'
           : 'close escalation, brief poll before resubmit',
@@ -1477,6 +1623,30 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           channelId: u8aToHex(channelId),
         });
         markCloseUnknown(`close escalation past expiry+grace; ${decision.text.slice(0, 240)}`, polled.snap);
+        throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
+      }
+      // Recheck lifetime after polling (audit H5): the snapshot
+      // may have crossed from the critical window into the
+      // no-resubmit zone while polling. Resubmitting there only
+      // spams a miner whose settle cannot land before expiry.
+      const remainingAfterPoll = polled.snap?.block !== undefined
+        ? expiryBlock - BigInt(polled.snap.block) : null;
+      if (remainingAfterPoll !== null && remainingAfterPoll <= 120n) {
+        const label = 'close outcome unknown near expiry / delivery budget exhausted';
+        const pollBudgetMs = remainingAfterPoll > 0n
+          ? Math.min(2 * 60 * 60 * 1000, Number(remainingAfterPoll) * 2500 + 5 * 60 * 1000)
+          : 30 * 60 * 1000;
+        console.log(`   [close] remaining ${remainingAfterPoll} blocks after poll; polling expiry+grace, no resubmit...`);
+        const expiryPolled = await pollCloseState({ maxPollMs: pollBudgetMs, label });
+        if (expiryPolled.closed) {
+          console.log(`   Channel is already ${expiryPolled.snap.channel.state} on-chain!`);
+          settlement = { txHash: '(settled-by-miner)' };
+          break;
+        }
+        recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+          channelId: u8aToHex(channelId), turns: turnsOk,
+        });
+        markCloseUnknown(`${label}; category=${decision.category}; remainingAfterPoll=${remainingAfterPoll}; ${decision.text.slice(0, 240)}`, expiryPolled.snap || polled.snap);
         throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
       if (escalation.countEscalation) submitClose.noteEscalation();
@@ -1499,8 +1669,10 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
 async function main() {
   const opts = parseSpendArgs(process.argv.slice(2));
+  opts.openMode = resolveSpendOpenMode(opts, process.env);
+  opts.offerOnly = opts.openMode === 'offer';
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs --escrow <FLOP> --turns <N> --min-turns <N> --max-tokens <N> --max-fee <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural> [--miner SS58] [--dry-run]');
+    console.log('Usage: node spend_multiturn.mjs --escrow <FLOP> --turns <N> --min-turns <N> --max-tokens <N> --max-fee <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural> [--miner SS58] [--open-mode <offer|force>] [--dry-run]');
     process.exit(0);
   }
   const missingOptions = missingSpendOptions(opts);
@@ -1518,6 +1690,7 @@ async function main() {
   if (opts.reader) { READERS = splitList(opts.reader); READER = READERS[0].replace(/\/$/, ''); }
   if (opts.flopmeshMiners) FLOPMESH_MINERS = opts.flopmeshMiners;
   if (opts.indexer) INDEXER_URL = opts.indexer.replace(/\/$/, '');
+  if (opts.offerIndexerUrls) OFFER_INDEXER_URLS = opts.offerIndexerUrls;
   if (opts.blacklist) {
     BLACKLIST = new Set([...BLACKLIST, ...splitList(opts.blacklist).map((x) => x.toLowerCase())]);
   }
@@ -1583,7 +1756,7 @@ async function main() {
         channelId: jd.channelId,
         ...(jd.ackDeadline || ev.ackDeadline
           ? { ackDeadline: String(jd.ackDeadline || ev.ackDeadline) } : {}) });
-      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, operator: journal.operator || null, model: journal.model, endpoint: journal.endpoint, checkpoint: cp.mode === 'allowance_close' ? cp : null };
+      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, operator: journal.operator || null, model: journal.model, endpoint: journal.endpoint, escrow: journal.escrow ?? null, checkpoint: cp.mode === 'allowance_close' ? cp : null };
       console.log(`Channel ${jd.channelId} proven open — will resume ${resume.checkpoint ? (resume.checkpoint.turnRecords ? 'turns from checkpoint records, prefix claim fallback (no session-open)' : 'allowance/close from checkpoint (no session-open)') : 'turns from journal seed'}.`);
     } else {
       console.error(`STOP [unknown]: previous open outcome unproven. Journal preserved at ${JOURNAL_PATH}; no new channel.`);
@@ -1695,13 +1868,17 @@ async function main() {
     let result = null;
     if (resume) {
       const target = { miner: resume.miner, operator: resume.operator || null, model: resume.model, endpoint: resume.endpoint };
-      // Resume --escrow is the journal's locked escrow (supervisor
-      // passes journal_escrow): a >=1.10 channel keeps its 1800
-      // close buffer even though fresh opens now start at 1200 and
-      // upgrade only when the planned escrow reaches 1.10.
-      const resumeOpts = opts.escrow >= 1.10 && !opts.escrowTarget
-        ? { ...opts, closeMarginBlocks: Math.max(opts.closeMarginBlocks, 1800) }
-        : opts;
+      // Resume escrow is the journal's locked escrow, never the
+      // CLI ceiling (the supervisor may pass a fresh-open tier):
+      // a >=1.10 channel keeps its 1800 close buffer even though
+      // fresh opens now start at 1200 and upgrade only when the
+      // planned escrow reaches 1.10.
+      const resumeEscrow = Number(resume.escrow) > 0
+        ? Number(resume.escrow) : opts.escrow;
+      const resumeOpts = resumeEscrow >= 1.10 && !opts.escrowTarget
+        ? { ...opts, escrow: resumeEscrow,
+            closeMarginBlocks: Math.max(opts.closeMarginBlocks, 1800) }
+        : { ...opts, escrow: resumeEscrow };
       result = await runMultiTurnChannel(api, pair, target, resumeOpts, resume);
     }
     const miners = result ? [] : await discoverMiners(opts, api, address);
@@ -1830,6 +2007,18 @@ async function main() {
         return { result: opened };
       } catch (e) {
         if (e?.code === 'FORCE_OPEN_DEFERRED') return { deferred: true };
+        if (e?.code === 'NO_SIGNED_OFFER') return { noOffer: true };
+        if (e?.code === 'SESSION_INFO_PROOF_REJECTED') {
+          // Pre-open proof skip: zero escrow moved, so this must
+          // never reach the channel-opened STOP below (its reason
+          // can contain "not ready"). Refund the offer probe so a
+          // proof-rejected candidate does not burn the budget
+          // meant for live-offer discovery.
+          if (!allowForce) {
+            offerProbesUsed = Math.max(0, offerProbesUsed - 1);
+          }
+          return null;
+        }
         const msg = String(e?.message || e);
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
         if (e?.channelOpened && isMinerSessionFailure(msg)) {
@@ -1839,7 +2028,7 @@ async function main() {
           recordMinerOutcome(target, 'session-fail');
           banMiner(target.miner, 6 * 60);
         }
-        if (e?.channelOpened || /Channel dibuka|not ready|tidak kunjung/i.test(msg)) {
+        if (e?.channelOpened || (e?.channelOpened !== false && /Channel dibuka|not ready|tidak kunjung/i.test(msg))) {
           console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
           process.exit(e?.unreconciledOpen ? EXIT_UNKNOWN : 1);
         }
@@ -1848,7 +2037,8 @@ async function main() {
     };
     const candidateQueue = [...candidates];
     let signedPhaseAttempts = 0;
-    while (!result && candidateQueue.length && offerProbesUsed < 5 &&
+    const offerProbeBudget = opts.openMode === 'offer' ? 8 : 5;
+    while (!result && candidateQueue.length && offerProbesUsed < offerProbeBudget &&
            signedPhaseAttempts < 8) {
       const target = candidateQueue.shift();
       signedPhaseAttempts++;
@@ -1858,11 +2048,12 @@ async function main() {
       });
       if (outcome?.dryRun) return;
       if (outcome?.deferred) { deferredForce.push(target); continue; }
+      if (outcome?.noOffer) continue;
       if (outcome?.result) result = outcome.result;
     }
     // No live signed offer in the probe budget: force-open deferred
     // candidates in original gated order, then any unprobed remainder.
-    for (const target of [...deferredForce, ...candidateQueue]) {
+    for (const target of (opts.openMode === 'offer' ? [] : [...deferredForce, ...candidateQueue])) {
       if (result) break;
       const outcome = await tryCandidate(target, {
         allowForce: true, candidatesRemaining: 0,

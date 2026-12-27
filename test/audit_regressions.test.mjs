@@ -68,6 +68,20 @@ test('audit: resume persists channelId+ackDeadline before continueChannel', () =
   assert.match(resumeBlock, /ackDeadline: String\(jd\.ackDeadline \|\| ev\.ackDeadline\)/);
 });
 
+test('audit H4: resume signs against journal/on-chain escrow, not CLI ceiling', () => {
+  // The resume object must carry the journaled locked escrow, the
+  // resume options must use it, and continueChannel must let the
+  // on-chain snapshot escrow override before checkpoint signing.
+  assert.match(spend, /escrow: journal\.escrow \?\? null, checkpoint:/);
+  assert.match(spend, /const resumeEscrow = Number\(resume\.escrow\) > 0/);
+  assert.match(spend, /resolveChannelEscrowRaw\(\{ journalEscrow: resume\.escrow, cliEscrow: opts\.escrow \}\)/);
+  assert.match(spend, /onChainEscrowRaw: opened\.escrow,[\s\S]{0,120}journalEscrow: journalAtOpen\.escrow,/);
+  // Checkpoint payable is the resolved channel escrow.
+  assert.match(spend, /payable: maxFlop,/);
+  assert.doesNotMatch(spend,
+    /async function continueChannel[\s\S]{0,300}const maxFlop = parseFlopToRaw\(String\(opts\.escrow\)\);/);
+});
+
 test('audit: ack timeout records session-fail, bans miner, flags channelOpened', () => {
   // Fresh + resume ack timeouts recorded nothing on 2026-12-24:
   // three miners stayed unranked/unbanned and the candidate loop

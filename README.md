@@ -112,7 +112,27 @@ export FLOP_SKIP_SLOTS="<COMMA_SEPARATED_SLOTS_TO_SKIP>"
 export FLOP_ENDPOINT_BLACKLIST="<COMMA_SEPARATED_ENDPOINT_SUBSTRINGS>"
 export FLOP_ALLOW_UNKNOWN_HIGH_ESCROW="<0-or-1>"
 export FLOP_CLAIM_DISABLED="<0-or-1>"
+export FLOP_FLOPSCAN_SHADOW="<0-or-1>"
+export FLOP_FLOPSCAN_GATE="<0-or-1>"
+export FLOP_FLOPSCAN_GATE_FAIL_CLOSED="<0-or-1>"
+export FLOP_FLOPSCAN_SHADOW_MIN_SAMPLE_6H="<MINIMUM_6H_SESSION_SAMPLE>"
+export FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H="<MINIMUM_6H_PAID_SESSIONS>"
+export FLOP_FLOPSCAN_SHADOW_MIN_LONG_PAID_6H="<MINIMUM_6H_LONG_PAID_SESSIONS>"
+export FLOP_FLOPSCAN_SHADOW_MAX_STALE_LOCKED_RATIO="<MAXIMUM_6H_STALE_LOCKED_RATIO_0_TO_1>"
+export FLOP_FLOPSCAN_SHADOW_STALE_LOCKED_AGE_MINUTES="<STALE_LOCKED_AGE_MINUTES>"
+export FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES="<MAX_LAST_LONG_PAID_AGE_MINUTES_0_DISABLES>"
+export FLOP_FLOPSCAN_SHADOW_MAX_BAD_END_RATIO="<MAXIMUM_6H_DROPPED_PLUS_REFUNDED_RATIO_0_TO_1>"
+export FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER="<MINIMUM_6H_MEDIAN_PAID_VOUCHER>"
+export FLOP_OFFER_INDEXER_URLS="<COMMA_SEPARATED_HTTPS_OFFER_INDEXERS>"
+export FLOP_AUTO_RECOVER="<0-or-1>"
+export FLOP_AUTO_RECOVER_INTERVAL_SECONDS="<AUTO_RECOVER_INTERVAL_60_TO_3600>"
 ```
+
+Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and overall 6-hour on-chain paid/long-paid/dropped/refunded/fresh-locked/stale-locked/open counts, last long-paid age, and median paid voucher and duration are recorded for shortlisted miners, including would-skip reasons when a threshold above is crossed. The stale-locked ratio excludes fresh in-flight locked channels from its denominator, so opening many new channels cannot dilute a stale majority among settled-age sessions. Shadow results never change gate, ranking, or picks unless `FLOP_FLOPSCAN_GATE=1` is explicitly set: then shortlisted miners whose 6-hour summary crosses a threshold are filtered out before any spend spawns and cooled down, and if every candidate is rejected nothing spawns. Miners whose Flopscan record is unavailable are kept by default (fail-soft) and are rejected only with `FLOP_FLOPSCAN_GATE_FAIL_CLOSED=1`; unavailable miners are never cooled down.
+
+Fresh opens merge signed offers from the runtime mailbox, `FLOP_OFFER_INDEXER_URLS` (default `https://mailbox.testnet.flop.network,https://flopmesh.com,https://hayesfloptribe.com`; `--offer-indexer-urls` overrides), and a direct `POST <endpoint>/session/offer` quote when the endpoint passes the public-HTTPS safety check. Discovery is fail-soft per source, deduplicated by miner and nonce, and every offer still passes the signed-term, expiry, and used-nonce filters. Before any journal write or open signature, a fresh open also requires `requestSessionInfoProof` to report ready with a matching model hash; resume is never blocked by this proof check.
+
+`FLOP_AUTO_RECOVER=1` opt-in enables periodic fee-checked `node recover.mjs` sweeps every `FLOP_AUTO_RECOVER_INTERVAL_SECONDS` (default 300, bounded 60..3600). It is off by default, never passes `--force`, feeds the passphrase through stdin, and skips a tick while the open lock is busy or another open outcome is unproven so recovery cannot race open/close nonces.
 
 When a positive slot escrow target is configured, its duration and finish-tier settings are also required.
 

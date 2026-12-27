@@ -499,6 +499,48 @@ class SupervisorStateTest(unittest.TestCase):
             {"FLOP_SLOT_ESCROW_TARGET_DURATION": "1800"},
             "FLOP_SLOT_ESCROW_TARGET_DURATION", 2400, 1800, 3600), 1800)
 
+    def test_offer_only_flag_and_repick_parse(self):
+        old_mode, old_only = self.sup.OPEN_MODE, self.sup.OFFER_ONLY
+        try:
+            self.sup.OPEN_MODE, self.sup.OFFER_ONLY = "offer", True
+            args = self.sup.spend_args(8.0)
+            self.assertEqual(args[args.index("--open-mode") + 1], "offer")
+            self.sup.OPEN_MODE, self.sup.OFFER_ONLY = "force", False
+            args = self.sup.spend_args(8.0)
+            self.assertEqual(args[args.index("--open-mode") + 1], "force")
+        finally:
+            self.sup.OPEN_MODE, self.sup.OFFER_ONLY = old_mode, old_only
+        self.assertEqual(self.sup.parse_open_mode_env({}), "force")
+        self.assertEqual(self.sup.parse_open_mode_env(
+            {"FLOP_OFFER_ONLY": "1"}), "offer")
+        self.assertEqual(self.sup.parse_open_mode_env(
+            {"FLOP_OPEN_MODE": "force", "FLOP_OFFER_ONLY": "1"}), "force")
+        with self.assertRaises(SystemExit):
+            self.sup.parse_open_mode_env({"FLOP_OPEN_MODE": "bogus"})
+        # Audit ac5a9da HIGH-2: parse the stdout line spend actually
+        # prints for a skipped candidate. The matching exception
+        # message is swallowed by spend's no-offer handler and never
+        # reaches stdout, so it must not be the only trigger.
+        parsed = self.sup.parse_spend(
+            "[offers] offer-only: skip miner=5Example "
+            "endpoint=https://miner.example; no matching live "
+            "signed offer, no force-open, no escrow opened\n"
+            "All candidate miners failed before opening a channel")
+        self.assertTrue(parsed["offerOnlyNoOffer"])
+        self.assertTrue(parsed["allMinersFailed"])
+        # Audit 926e792 HIGH: the proof-skip line spend prints must
+        # parse so the worker cools the candidate down instead of
+        # hot-looping on it every scan.
+        parsed = self.sup.parse_spend(
+            "[session-info-proof] skip miner=5Example: miner not "
+            "ready; no escrow opened\n"
+            "All candidate miners failed before opening a channel")
+        self.assertTrue(parsed["sessionInfoProofRejected"])
+        self.assertTrue(parsed["allMinersFailed"])
+        src = open(os.path.join(os.path.dirname(__file__), "..",
+                                "supervisor.py")).read()
+        self.assertIn('or r.get("sessionInfoProofRejected")', src)
+
     def test_spend_args_carry_adaptive_turns_min_gate(self):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
         self.assertEqual(args[args.index("--turns") + 1], "16")
@@ -1784,15 +1826,44 @@ class SupervisorStateTest(unittest.TestCase):
         parse = self.sup.parse_flopscan_shadow_env
         self.assertEqual(parse({}), {
             "enabled": True,
+            "gateEnabled": False,
+            "gateFailClosed": False,
             "baseUrl": "https://testnet.flopscan.io",
             "cacheSeconds": 600,
             "timeoutSeconds": 4,
+            "minSample6h": 5,
+            "minPaid6h": 5,
+            "minLongPaid6h": 3,
+            "maxStaleLockedRatio": 0.34,
+            "staleLockedAgeMinutes": 90,
+            "maxLastLongPaidAgeMinutes": 120,
+            "maxBadEndRatio": 0.34,
+            "minMedianVoucher": 0.10,
         })
+        custom = parse({
+            "FLOP_FLOPSCAN_GATE": "1",
+            "FLOP_FLOPSCAN_GATE_FAIL_CLOSED": "1",
+            "FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H": "10",
+            "FLOP_FLOPSCAN_SHADOW_MAX_STALE_LOCKED_RATIO": "0.25",
+            "FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES": "0",
+        })
+        self.assertTrue(custom["gateEnabled"])
+        self.assertTrue(custom["gateFailClosed"])
+        self.assertEqual(custom["minPaid6h"], 10)
+        self.assertEqual(custom["maxStaleLockedRatio"], 0.25)
+        self.assertEqual(custom["maxLastLongPaidAgeMinutes"], 0)
         self.assertFalse(parse({"FLOP_FLOPSCAN_SHADOW": "0"})["enabled"])
         for env in ({"FLOP_FLOPSCAN_SHADOW": "yes"},
+                    {"FLOP_FLOPSCAN_GATE": "yes"},
+                    {"FLOP_FLOPSCAN_GATE_FAIL_CLOSED": "2"},
                     {"FLOP_FLOPSCAN_URL": "ftp://example"},
                     {"FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS": "10"},
-                    {"FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS": "99"}):
+                    {"FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS": "99"},
+                    {"FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H": "-1"},
+                    {"FLOP_FLOPSCAN_SHADOW_MAX_STALE_LOCKED_RATIO": "2"},
+                    {"FLOP_FLOPSCAN_SHADOW_STALE_LOCKED_AGE_MINUTES": "999"},
+                    {"FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES": "-1"},
+                    {"FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER": "x"}):
             with self.assertRaises(SystemExit, msg=str(env)):
                 parse(env)
 
@@ -1802,7 +1873,8 @@ class SupervisorStateTest(unittest.TestCase):
              "escrow": str(int(escrow * 10**18)),
              "aggregateGn": gn, "openedAt": now - age_min * 60_000,
              "updatedAt": now - age_min * 60_000 + minutes * 60_000,
-             "paymentStatus": payment, "status": "closed",
+             "paymentStatus": payment,
+             "status": "open" if payment == "LOCKED" else "closed",
              "capGflopsPerSec": cap}
             for i, (agent, escrow, gn, age_min, minutes, payment, cap)
             in enumerate(rows)]}}
@@ -1841,6 +1913,270 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(summary["paceGnPerMin"], 600_000)
         self.assertEqual(summary["paceSample"], 3)
 
+    def test_flopscan_shadow_onchain_stats_weak_vs_strong(self):
+        # Regression 2026-12-27: dtmvycmcsd had no similar-escrow
+        # sample at escrow 5, so the old shadow logged wouldSkip
+        # false while 6h on-chain was 3 paid / 31 locked. Overall
+        # 6h stats must flag that shape and clear a tora-fleet
+        # shape (many paid, minority locked).
+        sup = self.sup
+        now = 10_000_000_000
+        weak = self._shadow_record(now, [
+            ("a", 1.3, 24_000_000, 300, 70, "PAID", 14000),
+            ("b", 1.2, 100_000, 290, 70, "PAID", 14000),
+            ("c", 0.8, 12_000_000, 280, 55, "PAID", 14000),
+            ("d", 1.1, 0, 270, 30, "REFUNDED", 14000),
+        ] + [("e", 1.2, 0, 10 + i, 0, "LOCKED", 14000)
+             for i in range(31)])
+        weak_stats = sup.flopscan_shadow_onchain_stats(
+            sup.flopscan_shadow_sessions(weak, now_ms=now),
+            now_ms=now)
+        self.assertEqual(
+            (weak_stats["paid6h"], weak_stats["longPaid6h"],
+             weak_stats["dropped6h"], weak_stats["refunded6h"],
+             weak_stats["locked6h"], weak_stats["open6h"],
+             weak_stats["total6h"]), (3, 2, 0, 1, 31, 31, 35))
+        self.assertTrue(weak_stats["wouldSkipOnchain"])
+        self.assertEqual(
+            (weak_stats["freshLocked6h"],
+             weak_stats["staleLocked6h"]), (31, 0))
+        self.assertEqual(weak_stats["wouldSkipReasons"], [
+            "low_paid_6h", "low_long_paid_6h",
+            "stale_last_long_paid"])
+        self.assertAlmostEqual(weak_stats["medianVoucher"], 0.24)
+        self.assertEqual(weak_stats["medianMinutes"], 70.0)
+
+        strong = self._shadow_record(now, [
+            (f"agent-{i}", 5.0, 15_000_000, 300 - i * 5, 30,
+             "PAID", 21000) for i in range(35)
+        ] + [("x", 5.0, 0, 200, 30, "REFUNDED", 21000),
+             ("y", 5.0, 0, 190, 30, "REFUNDED", 21000),
+        ] + [("z", 5.0, 0, 10 + i, 0, "LOCKED", 21000)
+             for i in range(13)])
+        strong_stats = sup.flopscan_shadow_onchain_stats(
+            sup.flopscan_shadow_sessions(strong, now_ms=now),
+            now_ms=now)
+        self.assertEqual(
+            (strong_stats["paid6h"], strong_stats["longPaid6h"],
+             strong_stats["refunded6h"], strong_stats["locked6h"]),
+            (35, 35, 2, 13))
+        self.assertFalse(strong_stats["wouldSkipOnchain"])
+        self.assertEqual(strong_stats["wouldSkipReasons"], [])
+        self.assertAlmostEqual(strong_stats["medianVoucher"], 0.30)
+
+        # Thresholds are configurable and shadow-only: relaxing
+        # them clears the weak miner without touching any pick.
+        relaxed = sup.flopscan_shadow_onchain_stats(
+            sup.flopscan_shadow_sessions(weak, now_ms=now),
+            thresholds={"minPaid6h": 0, "minLongPaid6h": 0,
+                        "maxStaleLockedRatio": 1.0,
+                        "maxLastLongPaidAgeMinutes": 0},
+            now_ms=now)
+        self.assertFalse(relaxed["wouldSkipOnchain"])
+        # Empty history is insufficient evidence, not a clean pass.
+        empty = sup.flopscan_shadow_onchain_stats([], now_ms=now)
+        self.assertTrue(empty["wouldSkipOnchain"])
+        self.assertIn("insufficient_sample_6h",
+                      empty["wouldSkipReasons"])
+        self.assertIsNone(empty["medianVoucher"])
+
+    def test_flopscan_shadow_onchain_stats_audit_regressions(self):
+        # Audit 2026-12-27 (b5881bd): recency, fresh-vs-stale
+        # locked, dropped double counting, threshold 0 disable.
+        sup = self.sup
+        now = 10_000_000_000
+
+        def stats(rows, thresholds=None):
+            return sup.flopscan_shadow_onchain_stats(
+                sup.flopscan_shadow_sessions(
+                    self._shadow_record(now, rows), now_ms=now),
+                thresholds=thresholds, now_ms=now)
+
+        # HIGH: paid all morning, dead for the last 2 hours. The
+        # 6h ratios still pass; only recency catches it.
+        recent_death = stats(
+            [(f"a{i}", 5.0, 15_000_000, 210 + i * 5, 30,
+              "PAID", 21000) for i in range(20)]
+            + [("z", 5.0, 0, 5 + i * 8, 0, "LOCKED", 21000)
+               for i in range(15)])
+        self.assertEqual(recent_death["lastLongPaidAgeMinutes"], 180.0)
+        self.assertTrue(recent_death["wouldSkipOnchain"])
+        self.assertEqual(recent_death["wouldSkipReasons"],
+                         ["stale_last_long_paid"])
+        # Recency threshold 0 disables the check.
+        self.assertFalse(stats(
+            [(f"a{i}", 5.0, 15_000_000, 210 + i * 5, 30,
+              "PAID", 21000) for i in range(20)]
+            + [("z", 5.0, 0, 5 + i * 8, 0, "LOCKED", 21000)
+               for i in range(15)],
+            thresholds={"maxLastLongPaidAgeMinutes": 0})
+            ["wouldSkipOnchain"])
+
+        # MEDIUM: busy healthy rig (surfai shape) with many fresh
+        # in-flight locked channels must not false-skip.
+        surfai = stats(
+            [(f"a{i}", 5.0, 15_000_000, 40 + i * 5, 30,
+              "PAID", 21000) for i in range(18)]
+            + [("d", 5.0, 0, 60, 0, "LOCKED", 0)]
+            + [("z", 5.0, 0, 5 + i, 0, "LOCKED", 21000)
+               for i in range(25)])
+        self.assertEqual(
+            (surfai["dropped6h"], surfai["locked6h"],
+             surfai["freshLocked6h"], surfai["staleLocked6h"],
+             surfai["total6h"]), (1, 25, 25, 0, 44))
+        self.assertFalse(surfai["wouldSkipOnchain"])
+
+        # MEDIUM: outcrop.vc shape; dropped rows are LOCKED on
+        # Flopscan and must not inflate locked, and only the 4
+        # stale locked count toward the zombie ratio.
+        outcrop = stats(
+            [(f"a{i}", 5.0, 15_000_000, 40 + i * 4, 30,
+              "PAID", 21000) for i in range(24)]
+            + [("d", 5.0, 0, 60 + i, 0, "LOCKED", 0)
+               for i in range(5)]
+            + [("s", 5.0, 0, 100 + i * 10, 0, "LOCKED", 21000)
+               for i in range(4)]
+            + [("z", 5.0, 0, 5 + i, 0, "LOCKED", 21000)
+               for i in range(16)])
+        self.assertEqual(
+            (outcrop["dropped6h"], outcrop["locked6h"],
+             outcrop["freshLocked6h"], outcrop["staleLocked6h"],
+             outcrop["total6h"]), (5, 20, 16, 4, 49))
+        self.assertAlmostEqual(outcrop["staleLockedRatio"], 0.1212)
+        self.assertFalse(outcrop["wouldSkipOnchain"])
+
+        # Fresh locked channels must not dilute the stale
+        # ratio: 10 paid (finished 90m ago) + 14 stale locked
+        # + 26 fresh locked is 14/24 = 0.583 among settled-age
+        # sessions, not 14/50 = 0.28 over the raw total.
+        diluted = stats(
+            [(f"a{i}", 5.0, 15_000_000, 120, 30,
+              "PAID", 21000) for i in range(10)]
+            + [("s", 5.0, 0, 100 + i, 0, "LOCKED", 21000)
+               for i in range(14)]
+            + [("z", 5.0, 0, 5 + i, 0, "LOCKED", 21000)
+               for i in range(26)])
+        self.assertEqual(
+            (diluted["paid6h"], diluted["freshLocked6h"],
+             diluted["staleLocked6h"], diluted["total6h"]),
+            (10, 26, 14, 50))
+        self.assertAlmostEqual(diluted["staleLockedRatio"], 0.5833)
+        self.assertTrue(diluted["wouldSkipOnchain"])
+        self.assertEqual(diluted["wouldSkipReasons"],
+                         ["high_stale_locked_ratio"])
+        # Denominator guard: fresh-only history has ratio 0,
+        # not a division by zero.
+        fresh_only = stats(
+            [("z", 5.0, 0, 5 + i, 0, "LOCKED", 21000)
+             for i in range(26)])
+        self.assertEqual(fresh_only["staleLockedRatio"], 0.0)
+
+        # MEDIUM PoC: 5 paid + 4 dropped(cap=0, LOCKED) counts
+        # each session once.
+        double = stats(
+            [(f"a{i}", 5.0, 15_000_000, 40 + i * 5, 30,
+              "PAID", 21000) for i in range(5)]
+            + [("d", 5.0, 0, 30 + i, 0, "LOCKED", 0)
+               for i in range(4)])
+        self.assertEqual(
+            (double["paid6h"], double["dropped6h"],
+             double["locked6h"], double["total6h"]), (5, 4, 0, 9))
+
+        # Zombie shape (dtmvycmcsd): stale locked majority.
+        zombie = stats(
+            [("a", 1.3, 24_000_000, 300, 70, "PAID", 14000),
+             ("b", 1.2, 100_000, 290, 70, "PAID", 14000),
+             ("c", 0.8, 12_000_000, 280, 55, "PAID", 14000),
+             ("d", 1.1, 0, 270, 30, "REFUNDED", 14000)]
+            + [("s", 1.2, 0, 95 + i * 5, 0, "LOCKED", 14000)
+               for i in range(20)]
+            + [("z", 1.2, 0, 5 + i * 5, 0, "LOCKED", 14000)
+               for i in range(12)])
+        self.assertEqual(
+            (zombie["locked6h"], zombie["freshLocked6h"],
+             zombie["staleLocked6h"]), (32, 12, 20))
+        self.assertIn("high_stale_locked_ratio",
+                      zombie["wouldSkipReasons"])
+        self.assertIn("stale_last_long_paid",
+                      zombie["wouldSkipReasons"])
+
+        # LOW: every threshold disabled (0 / 1.0) on empty
+        # history is a clean pass, including median voucher 0.
+        disabled = sup.flopscan_shadow_onchain_stats(
+            [], thresholds={
+                "minSample6h": 0, "minPaid6h": 0,
+                "minLongPaid6h": 0, "maxStaleLockedRatio": 1.0,
+                "maxBadEndRatio": 1.0, "minMedianVoucher": 0,
+                "maxLastLongPaidAgeMinutes": 0}, now_ms=now)
+        self.assertFalse(disabled["wouldSkipOnchain"])
+        self.assertEqual(disabled["wouldSkipReasons"], [])
+
+    def test_flopscan_gate_filter_band(self):
+        # Optional hard gate: default off (log-only), fail-soft
+        # for unavailable evidence unless fail-closed opted in.
+        sup = self.sup
+        band = [{"miner": "clean-miner", "operator": "op-a"},
+                {"miner": "zombie-miner", "operator": "op-b"},
+                {"miner": "unknown-miner", "operator": "op-c"}]
+        summaries = [
+            {"miner": "clean-miner", "wouldSkipOnchain": False,
+             "wouldSkipReasons": []},
+            {"miner": "zombie-miner", "wouldSkipOnchain": True,
+             "wouldSkipReasons": ["high_stale_locked_ratio",
+                                  "stale_last_long_paid"]},
+            # unknown-miner: no summary = unavailable evidence.
+        ]
+        # Gate off: band untouched even with a would-skip miner.
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band, summaries, gate_enabled=False)
+        self.assertEqual(kept, band)
+        self.assertEqual(rejected, [])
+        # Gate on, fail-soft: zombie removed, unavailable kept.
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band, summaries, gate_enabled=True, fail_closed=False)
+        self.assertEqual([m["miner"] for m in kept],
+                         ["clean-miner", "unknown-miner"])
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["miner"], "zombie-miner")
+        self.assertFalse(rejected[0]["unavailable"])
+        self.assertIn("stale_last_long_paid", rejected[0]["reasons"])
+        # Gate on, fail-closed: unavailable also removed, flagged
+        # unavailable so the caller never cools it down.
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band, summaries, gate_enabled=True, fail_closed=True)
+        self.assertEqual([m["miner"] for m in kept], ["clean-miner"])
+        self.assertEqual(
+            [(r["miner"], r["unavailable"]) for r in rejected],
+            [("zombie-miner", False), ("unknown-miner", True)])
+        # All rejected: caller spawns nothing.
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band[:2], summaries[:1] + [
+                {"miner": "clean-miner", "wouldSkipOnchain": True,
+                 "wouldSkipReasons": ["low_paid_6h"]}],
+            gate_enabled=True, fail_closed=True)
+        self.assertEqual(kept, [])
+        self.assertEqual(len(rejected), 2)
+        # Defaults come from config: gate off unless opted in.
+        self.assertFalse(sup.FLOPSCAN_SHADOW["gateEnabled"])
+        self.assertFalse(sup.FLOPSCAN_SHADOW["gateFailClosed"])
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band, summaries)
+        self.assertEqual(kept, band)
+        self.assertEqual(rejected, [])
+
+    def test_flopscan_gate_worker_wiring_before_spawn(self):
+        # Filter runs before pick/spawn; all-rejected spawns
+        # nothing; cooldown excludes unavailable miners.
+        import inspect
+        src = inspect.getsource(self.sup.worker)
+        self.assertLess(src.index("filter_band_by_flopscan_gate"),
+                        src.index("def run_spend"))
+        self.assertLess(src.index("filter_band_by_flopscan_gate"),
+                        src.index("pick = band[0]"))
+        self.assertIn("all candidates", src)
+        self.assertIn('if not r["unavailable"]', src)
+        self.assertIn('FLOPSCAN_SHADOW["gateEnabled"]', src)
+
     def test_flopscan_shadow_observe_is_log_only_cached_and_fail_soft(self):
         sup = self.sup
         sup._flopscan_shadow_cache.clear()
@@ -1877,6 +2213,12 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertTrue(summaries[0]["wouldSkipMiner"])
         self.assertTrue(summaries[0]["wouldSkipOperator"])
         self.assertEqual(summaries[0]["operatorMiners"], 2)
+        self.assertIn("paid6h", summaries[0])
+        self.assertIn("wouldSkipReasons", summaries[0])
+        self.assertTrue(any("onchain6h paid=" in line
+                            and "staleLocked=" in line
+                            and "lastLongPaidAgeMin=" in line
+                            and "reasons=" in line for line in logs))
         self.assertTrue(any("unavailable" in line for line in logs))
         self.assertTrue(all("pick unchanged" in line for line in logs))
         self.assertEqual(len(metrics), 1)
@@ -1965,6 +2307,198 @@ class SupervisorStateTest(unittest.TestCase):
                 self.assertTrue(os.path.exists(sup.METRICS + ".1"))
             finally:
                 sup.SEG, sup.METRICS, sup.LOG = old_seg, old_metrics, old_log
+
+    def test_intent_narrows_once_journal_confirmed(self):
+        # Audit H3: five candidate operators stayed reserved for
+        # the whole channel after one channel was proven open.
+        import json as _json
+        rows = []
+        for i in range(5):
+            row = self._miner(f"band{i}", 1.0)
+            row["operator"] = f"op{i}"
+            rows.append(row)
+        self.sup.write_open_intent(0, rows, escrow=3.0)
+        # Pre-journal: every candidate may still open, all reserved.
+        miners, ops, _ = self.sup.reserved_miners_operators(
+            1, rows=rows, external=[])
+        self.assertEqual(ops, {f"op{i}" for i in range(5)})
+        # Confirmed journal: only the proven operator stays taken,
+        # including for an orphan spend seen after a restart.
+        with open(self.sup.journal_path(0), "w") as f:
+            _json.dump({"state": "confirmed",
+                        "channelId": "0x" + "aa" * 32,
+                        "miner": rows[0]["miner"],
+                        "operator": "op0",
+                        "endpoint": rows[0]["endpoint"]}, f)
+        miners, ops, blockers = self.sup.reserved_miners_operators(
+            1, rows=rows,
+            external=[{"pid": 4246, "ppid": 1, "slot": 0,
+                       "journal": self.sup.journal_path(0),
+                       "miners": [r["miner"] for r in rows]}])
+        self.assertEqual(ops, {"op0"})
+        self.assertEqual(miners, {rows[0]["miner"].lower()})
+        self.assertEqual(blockers, [])
+        # Persisted intent was narrowed to the proven candidate.
+        intent = self.sup.read_open_intent(0)
+        self.assertEqual(len(intent["candidates"]), 1)
+        self.assertEqual(intent["candidates"][0]["operator"], "op0")
+
+    def test_reconcile_finalized_claim_orphan_dedup_and_address(self):
+        # Audit H1: finalized claim-state was never reconciled, so
+        # an orphan claim paying during a restart was claimed again.
+        import json as _json, time as _time
+        sup = self.sup
+        sup.settled_spend_total = lambda: 20.0
+        now = _time.time()
+        claim = {"address": sup.ADDR, "nonce": "7", "finalized": True,
+                 "amount": 22, "settledSpend": 20.0,
+                 "updatedAt": _time.strftime(
+                     "%Y-%m-%dT%H:%M:%SZ", _time.gmtime(now))}
+        with open(os.path.join(self.tmp, "claim-state.json"), "w") as f:
+            _json.dump(claim, f)
+        st = {"settledTotalAtLastClaim": 10.0, "claimHistory": [],
+              "claimsOk": 0}
+        out = sup.reconcile_finalized_claim(dict(st))
+        self.assertEqual(out["settledTotalAtLastClaim"], 20.0)
+        self.assertEqual(out["claimHistory"][0]["amount"], 22)
+        self.assertEqual(out["claimHistory"][0]["nonce"], "7")
+        self.assertEqual(out["lastClaimNonce"], "7")
+        # Same nonce again: no double record.
+        out2 = sup.reconcile_finalized_claim(dict(out))
+        self.assertEqual(out2["claimsOk"], out["claimsOk"])
+        self.assertEqual(len(out2["claimHistory"]), 1)
+        # Another address: never recorded.
+        claim["address"] = "5" + "B" * 47
+        claim["nonce"] = "8"
+        with open(os.path.join(self.tmp, "claim-state.json"), "w") as f:
+            _json.dump(claim, f)
+        out3 = sup.reconcile_finalized_claim(dict(st))
+        self.assertEqual(out3["settledTotalAtLastClaim"], 10.0)
+        self.assertEqual(out3["claimHistory"], [])
+
+    def test_claim_baseline_max_and_rejected_pause(self):
+        # Audit H2/M4: stale startup baseline, REJECTED spam retry.
+        baseline = self.sup.claim_baseline_after_success
+        self.assertEqual(baseline(10.0, 20.0, 5.0), 20.0)
+        self.assertEqual(baseline(20.0, 10.0, 5.0), 20.0)
+        self.assertEqual(baseline(None, None, 5.0), 5.0)
+        self.assertIsNone(baseline(None, None, None))
+        pause = self.sup.claim_rejected_pause_seconds
+        self.assertEqual(pause("REJECTED (HTTP 403): cooldown"), 24 * 3600)
+        self.assertEqual(pause("REJECTED (HTTP 400): bad request"), 3600)
+        self.assertEqual(pause("503 faucet_busy"), 0)
+
+    def test_max_duration_caps_job_plan_and_gate(self):
+        # Audit H11: supervisor planned with 3600 while spend was
+        # configured for a shorter maximum duration.
+        row = self._miner("dur", 0.5, cap=650000, max_dur=3600)
+        self.sup.MAX_DURATION = 3600
+        long_job = self.sup._job_efficiency(row, 1.18)
+        self.sup.MAX_DURATION = 2400
+        short_job = self.sup._job_efficiency(row, 1.18)
+        self.assertLess(short_job["turns"], long_job["turns"])
+        self.assertLess(short_job["voucher"], long_job["voucher"])
+
+    def test_pre_open_exit_never_trips_breaker(self):
+        # Audit H12: preflight/fee/balance exits counted as channel
+        # failures and two of them paused all opens for an hour.
+        for text in ("STOP [preflight]: reader down",
+                     "Fee multiplier 200.00x exceeds ceiling 105x",
+                     "Balance 1.0000 FLOP is insufficient for "
+                     "3 FLOP escrow + fee buffer."):
+            parsed = self.sup.parse_spend(text)
+            self.assertTrue(self.sup.pre_open_exit_decision(
+                parsed, (None, None), (None, None)), text)
+            # A changed journal means value may have moved: the
+            # pre-open shortcut must not apply.
+            self.assertFalse(self.sup.pre_open_exit_decision(
+                parsed, (None, None), ("confirmed", "0xabc")), text)
+        parsed = self.sup.parse_spend("Cooperative close failed")
+        self.assertFalse(self.sup.pre_open_exit_decision(
+            parsed, (None, None), (None, None)))
+
+
+    def test_auto_recover_env_and_safety(self):
+        sup = self.sup
+        self.assertEqual(sup.parse_auto_recover_env({}),
+                         {"enabled": False, "intervalSeconds": 300})
+        self.assertEqual(sup.parse_auto_recover_env({
+            "FLOP_AUTO_RECOVER": "1",
+            "FLOP_AUTO_RECOVER_INTERVAL_SECONDS": "60"}),
+            {"enabled": True, "intervalSeconds": 60})
+        for env in ({"FLOP_AUTO_RECOVER": "yes"},
+                    {"FLOP_AUTO_RECOVER_INTERVAL_SECONDS": "59"},
+                    {"FLOP_AUTO_RECOVER_INTERVAL_SECONDS": "3601"},
+                    {"FLOP_AUTO_RECOVER_INTERVAL_SECONDS": "soon"}):
+            with self.assertRaises(SystemExit):
+                sup.parse_auto_recover_env(env)
+        self.assertEqual(sup.auto_recover_command(),
+                         ["node", "recover.mjs"])
+        self.assertNotIn("--force", sup.auto_recover_command())
+
+        old = sup.AUTO_RECOVER
+        try:
+            sup.AUTO_RECOVER = {"enabled": True, "intervalSeconds": 300}
+            calls = []
+            # Open pending: skip without invoking recovery.
+            self.assertEqual(sup.auto_recover_once(
+                runner=lambda cmd: calls.append(cmd),
+                pending_check=lambda: 1), "open-pending")
+            self.assertEqual(calls, [])
+            # Busy open lock: skip without invoking recovery.
+            self.assertTrue(sup.open_lock.acquire(blocking=False))
+            try:
+                self.assertEqual(sup.auto_recover_once(
+                    runner=lambda cmd: calls.append(cmd),
+                    pending_check=lambda: None), "open-lock-busy")
+            finally:
+                sup.open_lock.release()
+            self.assertEqual(calls, [])
+            # Audit 926e792 MEDIUM: an active open intent on any
+            # slot skips the tick even with no open pending.
+            old_intent = sup.read_open_intent
+            try:
+                sup.read_open_intent = (
+                    lambda s: {"miner": "5Example"} if s == 3 else None)
+                self.assertEqual(sup.auto_recover_once(
+                    runner=lambda cmd: calls.append(cmd),
+                    pending_check=lambda: None), "open-intent")
+            finally:
+                sup.read_open_intent = old_intent
+            self.assertEqual(calls, [])
+            # Safe tick: exact command, still no --force. The real
+            # runner feeds the passphrase through stdin and strips
+            # passphrase environment variables.
+            self.assertEqual(sup.auto_recover_once(
+                runner=lambda cmd: calls.append(cmd) or (0, "ok"),
+                pending_check=lambda: None), "ran")
+            self.assertEqual(calls, [["node", "recover.mjs"]])
+            # Summary-only sweep log: exit code plus one line, never
+            # the full result tuple transcript.
+            logged = []
+            old_log = sup.log
+            try:
+                sup.log = logged.append
+                self.assertEqual(sup.auto_recover_once(
+                    runner=lambda cmd: (0, "line one\n"
+                                        "recovered 1 channel"),
+                    pending_check=lambda: None), "ran")
+            finally:
+                sup.log = old_log
+            done = [m for m in logged if "sweep done" in m]
+            self.assertEqual(len(done), 1)
+            self.assertIn("exit=0", done[0])
+            self.assertIn("summary=recovered 1 channel", done[0])
+            self.assertNotIn("line one", done[0])
+            src = open(os.path.join(os.path.dirname(__file__), "..",
+                                    "supervisor.py")).read()
+            self.assertIn('"FLOP_PASSPHRASE_STDIN": "1"', src)
+            self.assertIn('env.pop("FLOP_KPASS", None)', src)
+            self.assertIn('env.pop("TECHNOCORE_PASS", None)', src)
+        finally:
+            sup.AUTO_RECOVER = old
+
+
 
 
 if __name__ == "__main__":

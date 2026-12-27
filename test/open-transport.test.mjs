@@ -440,3 +440,40 @@ test('withTimeout timer keeps event loop alive: hung evidence in bare process st
   assert.equal(code, 0);
   assert.match(stdout, /OUTCOME=unknown/);
 });
+
+test('makeOpenEvidence: unfinalized ExtrinsicFailed is not dead (M2)', async () => {
+  // A reorg can remove the unfinalized block and the same signed
+  // open can still land; only a finalized failure proves it dead.
+  let finalized = 100;
+  const api = {
+    rpc: { chain: {
+      getFinalizedHead: async () => '0xfin',
+      getHeader: async (hash) => ({
+        number: { toNumber: () => (hash ? finalized : 102) },
+      }),
+      getBlockHash: async (n) => `0xhash${n}`,
+      getBlock: async (hash) => ({ block: {
+        header: { number: { toNumber: () => 102 } },
+        extrinsics: hash === '0xhash102'
+          ? [{ hash: { toHex: () => prepared.txHash } }]
+          : [{ hash: { toHex: () => '0x' + '00'.repeat(32) } }],
+      } }),
+    } },
+    query: { system: {
+      account: async () => ({ nonce: { toNumber: () => 71 } }),
+      events: { at: async () => [{
+        phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } },
+        event: { section: 'system', method: 'ExtrinsicFailed', data: [] },
+      }] },
+    } },
+  };
+  const evidence = makeOpenEvidence({
+    api, address: '5Agent', prepared: { ...prepared, eraBirth: 100n },
+  });
+  let out = await evidence();
+  assert.equal(out.txStatus, 'in_block_unfinalized');
+  assert.equal(out.txBlockHeight, 102);
+  finalized = 102;
+  out = await evidence();
+  assert.equal(out.txStatus, 'failed');
+});

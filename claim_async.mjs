@@ -28,7 +28,9 @@
 //   * Long-running background mode (--max-duration-sec) keeps one
 //     claim session alive through exact Retry-After busy waits and
 //     receipt-poll cycles until success, a definitive stop, or the
-//     duration budget expires. It never parallelizes claim POSTs.
+//     duration budget expires. The budget covers the whole session,
+//     including any low_balance wait before the first POST. It never
+//     parallelizes claim POSTs.
 //   * Stops immediately on Cloudflare 429 / ip_cooldown / agent_spend_missing to avoid throttling.
 //   * Displays before/after balance and retry summary.
 
@@ -37,7 +39,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  claimChainRetryPlan, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
+  claimChainRetryPlan, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimRetryAfterSec, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
   splitList, staleReceiptDecision, toRawBigInt,
 } from './lib/common.mjs';
@@ -99,7 +101,10 @@ async function rpcBalanceRaw(address, readers) {
     const r = await readerGet(`/api/accounts/${address}`, readers);
     if (r && r.balance !== undefined) return toRawBigInt(r.balance);
   } catch (e) { debugLog('claim', e); }
-  return 0n;
+  // Unknown, not zero: a reader outage must never read as an empty
+  // balance (it fed the stale-receipt escape as "balance did not
+  // increase" and could rotate a live receipt).
+  return null;
 }
 
 async function readerGet(apiPath, readers) {
@@ -151,6 +156,12 @@ function parseArgs(argv) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  // The duration budget covers the whole session, including any
+  // low_balance wait before the first POST (audit M7): computing
+  // the deadline after that wait let a non-open faucet hold this
+  // process past --max-duration-sec indefinitely.
+  const claimDeadline = opts.maxDurationSec > 0
+    ? Date.now() + opts.maxDurationSec * 1000 : null;
   const config = getConfig();
   const FAUCET = opts.faucet || config.faucet;
   const READERS = opts.readers || config.readers;
@@ -217,7 +228,7 @@ async function main() {
   const genesis = chainRes.json.genesisHash;
   const f = limRes.json?.faucet || {};
   console.log(`SS58 Address   : ${address}`);
-  console.log(`Balance before : ${formatFlop(balBefore)} FLOP`);
+  console.log(`Balance before : ${balBefore === null ? 'unknown (reader unreachable)' : `${formatFlop(balBefore)} FLOP`}`);
   console.log(`Faucet         : status=${f.status ?? '?'} · pending=${f.pendingGrants ?? '?'}`);
   if (spend) {
     console.log(`Spend settled  : ${formatFlop(toRawBigInt(spend.totalSpentRaw || 0))} FLOP (${spend.settledChannels}/${spend.channelCount} channel)`);
@@ -232,14 +243,30 @@ async function main() {
     return;
   }
 
-  // If faucet is low_balance / not open, poll GET /limits every 60s (safe, no POST spam)
+  // If the faucet is low_balance / not open, poll GET /limits
+  // every 60s (safe, no POST spam), but never past the session
+  // duration budget: cap each wait at the remaining budget and
+  // stop at the deadline with no POST sent and saved state intact.
   let waitLow = 0;
   let curStatus = f.status;
+  const exitAtLowBalanceDeadline = () => {
+    console.error(`Reached max claim duration ${opts.maxDurationSec}s while faucet status is ${curStatus}; no claim POST was sent in this session and any saved claim state in ${opts.state} was left untouched. Rerunning resumes it automatically.`);
+    process.exit(1);
+  };
   while (curStatus && curStatus !== 'open') {
+    if (claimDeadline && Date.now() >= claimDeadline) {
+      exitAtLowBalanceDeadline();
+    }
     waitLow++;
+    const waitMs = claimDeadline
+      ? Math.min(60_000, Math.max(0, claimDeadline - Date.now()))
+      : 60_000;
     const nowStr = new Date().toLocaleTimeString('id-ID', { hour12: false });
-    console.log(`[${nowStr}] Faucet is ${curStatus} (waiting for refill, check #${waitLow}) — re-checking /limits in 60s...`);
-    await sleep(60_000);
+    console.log(`[${nowStr}] Faucet is ${curStatus} (waiting for refill, check #${waitLow}) — re-checking /limits in ${Math.ceil(waitMs / 1000)}s...`);
+    await sleep(waitMs);
+    if (claimDeadline && Date.now() >= claimDeadline) {
+      exitAtLowBalanceDeadline();
+    }
     const l2 = await httpJson(`${FAUCET}/limits`);
     curStatus = l2.json?.faucet?.status || curStatus;
   }
@@ -266,7 +293,8 @@ async function main() {
     ? (saved.receiptCreatedAt || saved.updatedAt || new Date().toISOString())
     : null;
   let balanceBeforeRaw = receipt
-    ? (saved.balanceBeforeRaw || String(balBefore)) : null;
+    ? (saved.balanceBeforeRaw ||
+       (balBefore === null ? null : String(balBefore))) : null;
   let nonJson502Count = receipt ? (saved.nonJson502Count || 0) : 0;
   let lastNonJson502At = receipt ? saved.lastNonJson502At : null;
   let lastClaimOutcome = saved?.lastClaimOutcome || null;
@@ -295,7 +323,8 @@ async function main() {
     const balanceNowRaw = await rpcBalanceRaw(address, READERS);
     const decision = staleReceiptDecision({
       receiptCreatedAt, balanceBeforeRaw,
-      balanceNowRaw: String(balanceNowRaw), nonJson502Count,
+      balanceNowRaw: balanceNowRaw === null ? null : String(balanceNowRaw),
+      nonJson502Count,
     });
     if (!decision.rotate) return false;
     const archivePath = `${opts.state}.stale-${Date.now()}.json`;
@@ -322,8 +351,10 @@ async function main() {
   };
   // Persist before the first POST so a killed process resumes the same nonce.
   persist();
-  const claimDeadline = opts.maxDurationSec > 0
-    ? Date.now() + opts.maxDurationSec * 1000 : null;
+  if (claimDeadline && Date.now() >= claimDeadline) {
+    console.error(`Reached max claim duration ${opts.maxDurationSec}s before the first claim attempt. Claim state saved in ${opts.state}; rerunning resumes it automatically.`);
+    process.exit(1);
+  }
 
   const useAsync = chainRes.json.asyncClaims === true;
   const buildPayload = (forceAsync = false) => {
@@ -352,7 +383,7 @@ async function main() {
         return { r: { status: 0, json: { error: 'claim status receipt mismatch' }, headers: r.headers }, hadReceipt: true };
       }
       if (claimPollDecision(r.status, r.json) === 'continue') {
-        const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+        const ra = claimRetryAfterSec(r.headers, r.json);
         waitMs = claimPollWaitMs({ retryAfterSec: ra, defaultWaitSec: 3 });
         const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
         console.log(`   [claim-poll ${polls}] HTTP ${r.status} ${reason} — receipt preserved, ` +
@@ -379,13 +410,13 @@ async function main() {
     noteClaimOutcome(r);
     const decision = claimReconcileDecision(r.status, r.json);
     const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
-    const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+    const ra = claimRetryAfterSec(r.headers, r.json);
     console.log(`   [claim-reconcile] identical re-POST (same nonce, idempotent) -> HTTP ${r.status} ${reason} (${decision})` +
       (ra > 0 ? ` Retry-After ${ra}s` : ''));
     if (decision === 'pending') {
       if (r.json.receipt !== receipt) {
         receiptCreatedAt = new Date().toISOString();
-        balanceBeforeRaw = String(balBefore);
+        balanceBeforeRaw = balBefore === null ? null : String(balBefore);
         nonJson502Count = 0;
         lastNonJson502At = null;
       }
@@ -430,7 +461,7 @@ async function main() {
     }
     receipt = r.json.receipt;
     receiptCreatedAt = new Date().toISOString();
-    balanceBeforeRaw = String(balBefore);
+    balanceBeforeRaw = balBefore === null ? null : String(balBefore);
     nonJson502Count = 0;
     lastNonJson502At = null;
     persist(); // receipt durable before polling starts
@@ -455,14 +486,28 @@ async function main() {
       // Mark finalized instead of deleting: a later run must take a fresh
       // nonce, never reuse one the faucet already paid (SDK nonce is
       // per-claim; same-nonce retry is only for unknown outcomes).
-      saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, finalized: true });
+      // Refetch settled spend at payment time (audit H2): the
+      // startup figure can be hours stale while workers kept
+      // settling during a long background claim, and persisting it
+      // as the baseline re-counts already-claimed escrow. Keep the
+      // maximum proven figure; a failed refetch falls back to the
+      // startup figure rather than guessing.
+      let settledSpend = spend ? Number(toRawBigInt(spend.totalSpentRaw || 0)) / 1e18 : null;
+      try {
+        const freshSpend = await readerGet(`/api/accounts/${address}/inference-spend`, READERS);
+        if (freshSpend) {
+          const fresh = Number(toRawBigInt(freshSpend.totalSpentRaw || 0)) / 1e18;
+          settledSpend = settledSpend === null ? fresh : Math.max(settledSpend, fresh);
+        }
+      } catch { /* startup figure remains the proven fallback */ }
+      saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, finalized: true, amount: Number(r.json.amount) || 0, settledSpend });
       const elapsedMin = ((Date.now() - startedAt) / 60000).toFixed(1);
       console.log(`\nCLAIM SUCCEEDED! +${r.json.amount} FLOP  tx=${r.json.txHash}`);
       await sleep(8000);
       const balAfter = await rpcBalanceRaw(address, READERS).catch((e) => { debugLog('claim', e); return balBefore; });
       console.log('------------------------------------------------');
-      console.log(`Balance before : ${formatFlop(balBefore)} FLOP`);
-      console.log(`Balance now    : ${formatFlop(balAfter)} FLOP (est. +${r.json.amount} FLOP)`);
+      console.log(`Balance before : ${balBefore === null ? 'unknown' : `${formatFlop(balBefore)} FLOP`}`);
+      console.log(`Balance now    : ${balAfter === null ? 'unknown' : `${formatFlop(balAfter)} FLOP`} (est. +${r.json.amount} FLOP)`);
       console.log(`Attempts       : ${busyCount}x busy in ~${elapsedMin} min (total ${attempt} reqs)`);
       console.log('Nonce          : (persisted in claim state, not logged)');
       console.log('------------------------------------------------');
@@ -500,7 +545,7 @@ async function main() {
 
     if (decision === 'rate_limited') {
       persist();
-      const ra = Number(r.headers.get('retry-after') || r.json?.retryAfterSeconds || 0);
+      const ra = claimRetryAfterSec(r.headers, r.json);
       console.error(`STOP [429] reason=${reason || 'rate_limited'} retry_after_seconds=${ra || 0}: do not retry until cooldown expires.`);
       process.exit(1);
     }
@@ -520,7 +565,7 @@ async function main() {
       console.log(`   ${reason}: nonce rotated (${decision}; values in claim state, not logged)`);
     }
     persist();
-    const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+    const ra = claimRetryAfterSec(r.headers, r.json);
     // Exactly Retry-After, no added jitter/backoff (see claimWaitMs).
     const waitMs = claimWaitMs({ retryAfterSec: ra, defaultWaitSec: opts.defaultWaitSec, minWaitSec: opts.minWait });
     console.log(`[${attempt}/${opts.maxTries}] ${r.status} ${reason} (${decision}) — waiting ${(waitMs / 1000).toFixed(1)}s` +

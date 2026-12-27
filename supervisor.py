@@ -332,6 +332,17 @@ def parse_flopscan_shadow_env(env):
     if raw_enabled not in ("0", "1"):
         raise SystemExit(
             f"FLOP_FLOPSCAN_SHADOW must be 0 or 1, got: {raw_enabled!r}")
+    def _flag(name):
+        raw = str(env.get(name) or "0").strip()
+        if raw not in ("0", "1"):
+            raise SystemExit(f"{name} must be 0 or 1, got: {raw!r}")
+        return raw == "1"
+    # Optional hard gate on the shadow evidence. Default off:
+    # log-only, picks unchanged. Fail-closed (reject miners whose
+    # Flopscan record is unavailable) is a separate opt-in;
+    # default fail-soft keeps them.
+    gate_enabled = _flag("FLOP_FLOPSCAN_GATE")
+    gate_fail_closed = _flag("FLOP_FLOPSCAN_GATE_FAIL_CLOSED")
     base_url = str(env.get("FLOP_FLOPSCAN_URL")
                    or "https://testnet.flopscan.io").strip().rstrip("/")
     if not base_url.startswith(("https://", "http://")):
@@ -350,15 +361,67 @@ def parse_flopscan_shadow_env(env):
         return value
     return {
         "enabled": raw_enabled == "1",
+        "gateEnabled": gate_enabled,
+        "gateFailClosed": gate_fail_closed,
         "baseUrl": base_url,
         "cacheSeconds": _bounded(
             "FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS", 600, 60, 1800),
         "timeoutSeconds": _bounded(
             "FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS", 4, 1, 10),
+        # On-chain 6h stats thresholds. Crossing one logs a
+        # would-skip reason; it changes the pick only when the
+        # optional hard gate above is explicitly enabled.
+        "minSample6h": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MIN_SAMPLE_6H", 5, 0, 500),
+        "minPaid6h": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H", 5, 0, 500),
+        "minLongPaid6h": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MIN_LONG_PAID_6H", 3, 0, 500),
+        "maxStaleLockedRatio": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MAX_STALE_LOCKED_RATIO", 0.34, 0, 1),
+        "staleLockedAgeMinutes": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_STALE_LOCKED_AGE_MINUTES", 90, 0, 360),
+        # 0 disables the recency check.
+        "maxLastLongPaidAgeMinutes": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES",
+            120, 0, 360),
+        "maxBadEndRatio": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MAX_BAD_END_RATIO", 0.34, 0, 1),
+        "minMedianVoucher": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER", 0.10, 0, 10),
     }
 
 
 FLOPSCAN_SHADOW = parse_flopscan_shadow_env(os.environ)
+
+
+def parse_auto_recover_env(env):
+    """Optional fee-checked auto-recover configuration.
+
+    Default off preserves manual recovery. Invalid values refuse
+    to start rather than silently enabling value-moving sweeps.
+    """
+    raw_enabled = str(env.get("FLOP_AUTO_RECOVER") or "0").strip()
+    if raw_enabled not in ("0", "1"):
+        raise SystemExit(
+            f"FLOP_AUTO_RECOVER must be 0 or 1, got: {raw_enabled!r}")
+    raw_interval = str(
+        env.get("FLOP_AUTO_RECOVER_INTERVAL_SECONDS") or "300").strip()
+    try:
+        interval = int(raw_interval)
+    except ValueError:
+        raise SystemExit(
+            "FLOP_AUTO_RECOVER_INTERVAL_SECONDS must be an integer "
+            f"60..3600, got: {raw_interval!r}")
+    if not 60 <= interval <= 3600:
+        raise SystemExit(
+            "FLOP_AUTO_RECOVER_INTERVAL_SECONDS must be an integer "
+            f"60..3600, got: {raw_interval!r}")
+    return {"enabled": raw_enabled == "1", "intervalSeconds": interval}
+
+
+AUTO_RECOVER = parse_auto_recover_env(os.environ)
+_auto_recover_lock = threading.Lock()
 
 TESTNET_GENESIS = (
     "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800")
@@ -499,6 +562,22 @@ MIN_CHANNEL_DURATION = MIN_DURATION
 UNKNOWN_MINER_MAX_ESCROW = float(os.environ.get("FLOP_UNKNOWN_MINER_MAX_ESCROW") or 0)
 ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
     "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
+def parse_open_mode_env(env):
+    """Native open mode: offer (signed offer only) or force
+    (offer-first with force-open fallback, the default). Legacy
+    FLOP_OFFER_ONLY=1 maps to offer when FLOP_OPEN_MODE is unset."""
+    raw = str(env.get("FLOP_OPEN_MODE") or "").strip().lower()
+    if raw:
+        aliases = {"offer": "offer", "offer-only": "offer",
+                   "signed": "offer", "force": "force",
+                   "force-open": "force", "fallback": "force"}
+        if raw not in aliases:
+            raise SystemExit(
+                f"FLOP_OPEN_MODE must be offer or force, got: {raw!r}")
+        return aliases[raw]
+    return "offer" if str(env.get("FLOP_OFFER_ONLY") or "").strip() == "1" else "force"
+OPEN_MODE = parse_open_mode_env(os.environ)
+OFFER_ONLY = OPEN_MODE == "offer"
 def _parse_bounded_int_env(env, name, default, low, high):
     raw = env.get(name)
     if raw is None or str(raw).strip() == "":
@@ -959,6 +1038,8 @@ def run_segment(kind, cmd, timeout):
     log(f"run {kind}: {' '.join(cmd)}")
     with open(PASSPHRASE_FILE, "rb") as pw, open(seg, "wb") as out:
         env = {**os.environ, "FLOP_PASSPHRASE_STDIN": "1"}
+        env.pop("FLOP_KPASS", None)
+        env.pop("TECHNOCORE_PASS", None)
         try:
             p = subprocess.run(cmd, cwd=REPO, stdin=pw, stdout=out,
                                stderr=subprocess.STDOUT, env=env, timeout=timeout)
@@ -1030,9 +1111,28 @@ def parse_spend(text):
         "aggregateGnFromMint": int(verify.group(3)) if verify and verify.group(3) != "unknown" else None,
         "channelId": chan.group(1) if chan else None,
         "pendingStop": "open channels exceeds maxParallel" in text,
+        # Pre-open exits: no channel was opened and no escrow moved,
+        # so these must never count toward the channel circuit
+        # breaker (audit H12). The worker additionally requires the
+        # journal to be unchanged before treating them as pre-open.
+        "preflightStop": "STOP [preflight]" in text,
+        "feeCeilingStop": bool(re.search(
+            r"Fee multiplier [\d.]+x exceeds ceiling", text)),
+        "lowBalanceStop": bool(re.search(
+            r"Balance [\d.]+ FLOP is insufficient for", text)),
         "closeFailed": "Cooperative close" in text and "failed" in text.lower(),
         "allowanceImpossible": "cannot cover total_Gn" in text,
         "allMinersFailed": "All candidate miners failed" in text,
+        # Match the skip line spend actually prints; the matching
+        # exception message is swallowed by its no-offer handler and
+        # never reaches stdout, so it cannot drive the cooldown.
+        "offerOnlyNoOffer": ("[offers] offer-only: skip miner=" in text
+                             or "offer-only: no matching live signed offer" in text),
+        # Pre-open proof skip line spend actually prints; drives the
+        # same 10-minute candidate cooldown as offer-only no-offer
+        # so a proof-rejecting miner cannot hot-loop every scan.
+        "sessionInfoProofRejected":
+            "[session-info-proof] skip miner=" in text,
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
         "endpointUnreachable": "endpoint unreachable" in text.lower(),
@@ -1243,10 +1343,137 @@ def settled_spend_total():
     return None
 
 
+def _claim_state_record():
+    """Persisted claim worker state, or None when unreadable."""
+    try:
+        with open(f"{FLOP_DIR}/claim-state.json") as f:
+            claim = json.load(f)
+        return claim if isinstance(claim, dict) else None
+    except Exception:
+        return None
+
+def _finite_nonnegative(value):
+    try:
+        number = float(value)
+    except Exception:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+def claim_baseline_after_success(startup_settled, live_settled,
+                                 previous_baseline=None):
+    """Settled-spend baseline after a paid claim (audit H2).
+
+    The claim segment log prints the settled total read at claim
+    startup, which can be hours stale by the time a background
+    claim pays while workers keep settling. Taking that stale
+    figure as the new baseline re-counts already-claimed settled
+    escrow and triggers a duplicate refill claim. The baseline is
+    therefore the maximum of every proven figure available; when
+    neither the log nor the live reader proves a total, the
+    previous baseline is kept rather than guessed.
+    """
+    candidates = [value for value in (
+        _finite_nonnegative(startup_settled),
+        _finite_nonnegative(live_settled)) if value is not None]
+    if not candidates:
+        return _finite_nonnegative(previous_baseline)
+    return max(candidates)
+
+def claim_rejected_pause_seconds(text):
+    """Supervisor pause for a definitive faucet REJECTED (audit M4).
+
+    A non-429 rejection is not transient: retrying every five
+    minutes only spams the faucet and risks a 429 budget pause.
+    Cooldown rejections pause for a day; other definitive
+    rejections pause for an hour before the next claim session.
+    """
+    text = str(text or "")
+    if "REJECTED" not in text:
+        return 0
+    if re.search(r"cooldown", text, re.I):
+        return 24 * 3600
+    return 3600
+
+def reconcile_finalized_claim(st):
+    """Record a claim that paid outside this supervisor (audit H1).
+
+    The claim worker persists finalized amount/settledSpend/nonce
+    metadata. An orphan or manual claim can pay while the
+    supervisor is restarting; without reconciliation the restarted
+    supervisor keeps the old baseline and claim history and starts
+    a duplicate claim for the same settled escrow. Deduplication
+    is by claim nonce (persisted in the history and as
+    lastClaimNonce); a finalized record at or before the last
+    recorded claim is the legacy already-recorded case and only
+    stamps its nonce. A record for another address, or with
+    unproven amount/settled figures, is never recorded.
+    """
+    claim = _claim_state_record()
+    if not claim or not claim.get("finalized"):
+        return st
+    if claim.get("address") and ADDR and claim["address"] != ADDR:
+        return st
+    nonce = claim.get("nonce")
+    nonce = None if nonce is None else str(nonce)
+    history = [c for c in st.get("claimHistory") or []
+               if isinstance(c, dict)]
+    if nonce is not None and (
+            str(st.get("lastClaimNonce")) == nonce
+            or any(str(c.get("nonce")) == nonce for c in history)):
+        return st
+    try:
+        updated = datetime.fromisoformat(
+            str(claim.get("updatedAt")).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        try:
+            updated = os.path.getmtime(f"{FLOP_DIR}/claim-state.json")
+        except Exception:
+            return st
+    if updated <= float(st.get("lastClaimAt") or 0) + 60:
+        # Already recorded by the normal completion path before
+        # nonce stamping existed; stamp the nonce so a later
+        # restart cannot record the same claim twice.
+        if nonce is not None and st.get("lastClaimNonce") is None:
+            st["lastClaimNonce"] = nonce
+            save_state(st)
+        return st
+    amount = _finite_nonnegative(claim.get("amount"))
+    settled = _finite_nonnegative(claim.get("settledSpend"))
+    live = settled_spend_total()
+    baseline = claim_baseline_after_success(
+        settled, live, st.get("settledTotalAtLastClaim"))
+    if amount is None or baseline is None:
+        return st
+    # The baseline never moves backwards: a stale settledSpend
+    # from claim startup must not re-open already-claimed escrow.
+    previous = _finite_nonnegative(st.get("settledTotalAtLastClaim"))
+    if previous is not None:
+        baseline = max(baseline, previous)
+    st["claimsOk"] = st.get("claimsOk", 0) + 1
+    st["claimRetry"] = False
+    st["lastClaimAt"] = updated
+    st["lastClaimAmount"] = amount
+    if nonce is not None:
+        st["lastClaimNonce"] = nonce
+    st["settledTotalAtLastClaim"] = baseline
+    hist = [c for c in history
+            if updated - float(c.get("at") or 0) < 86400]
+    if amount:
+        entry = {"at": updated, "amount": amount}
+        if nonce is not None:
+            entry["nonce"] = nonce
+        hist.append(entry)
+    st["claimHistory"] = hist
+    save_state(st)
+    log(f"claim reconciled after restart amount={amount} "
+        f"settledBaseline={baseline:.4f}")
+    return st
+
 def refill_state(st=None, now=None):
     """Expected refill from state baseline: settled total at last
     successful claim + claim amounts inside rolling 24h."""
     st = st if st is not None else load_state()
+    st = reconcile_finalized_claim(st)
     now = now if now is not None else time.time()
     total = settled_spend_total()
     baseline = st.get("settledTotalAtLastClaim")
@@ -1518,22 +1745,40 @@ def _claim_now_locked(reason, escrow=None):
             amount = float(m.group(1)) if m else 0
             st["lastClaimAt"] = time.time()
             st["lastClaimAmount"] = amount
+            claim_record = _claim_state_record() or {}
+            claim_nonce = claim_record.get("nonce") \
+                if claim_record.get("finalized") else None
+            if claim_nonce is not None:
+                st["lastClaimNonce"] = str(claim_nonce)
             hist = [c for c in st.get("claimHistory") or []
                     if time.time() - float(c.get("at") or 0) < 86400]
-            hist.append({"at": time.time(), "amount": amount})
+            entry = {"at": time.time(), "amount": amount}
+            if claim_nonce is not None:
+                entry["nonce"] = str(claim_nonce)
+            hist.append(entry)
             st["claimHistory"] = hist
+            # Baseline is max(startup log figure, live total): the
+            # log figure is read at claim startup and can be hours
+            # stale when a background claim finally pays (H2).
             sm = re.search(r"Spend settled\s+: ([\d.]+) FLOP", text)
-            if sm:
-                st["settledTotalAtLastClaim"] = float(sm.group(1))
-            else:
-                total = settled_spend_total()
-                if total is not None:
-                    st["settledTotalAtLastClaim"] = total
+            baseline = claim_baseline_after_success(
+                float(sm.group(1)) if sm else None,
+                settled_spend_total(),
+                st.get("settledTotalAtLastClaim"))
+            if baseline is not None:
+                st["settledTotalAtLastClaim"] = baseline
         elif claim_rate_limit_pause_seconds(text):
             pause_seconds = claim_rate_limit_pause_seconds(text)
             st["claimPauseUntil"] = time.time() + pause_seconds
             st["claimRetry"] = False
             log(f"claim rate limited: pause {pause_seconds}s")
+        elif claim_rejected_pause_seconds(text):
+            # Definitive non-429 rejection: pause instead of
+            # retrying every five minutes into a 429 (M4).
+            pause_seconds = claim_rejected_pause_seconds(text)
+            st["claimPauseUntil"] = time.time() + pause_seconds
+            st["claimRetry"] = False
+            log(f"claim rejected: pause {pause_seconds}s")
         else: st["claimRetry"] = True
         save_state(st)
     log(f"claim ({reason}) ok={ok}")
@@ -1952,7 +2197,8 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None,
     try:
         gn_turn = _gn_per_turn(m.get("model"))
         cap_est = allowance_cap_estimate(m, outcomes, ratio_mode)
-        eff_dur = min(int(m.get("maxDurationSeconds") or 0), 3600)
+        eff_dur = min(int(m.get("maxDurationSeconds") or 0),
+                      MAX_DURATION or 3600, 3600)
         if not gn_turn or cap_est <= 0 or eff_dur < MIN_CHANNEL_DURATION:
             return zero
         min_escrow = float(m.get("minEscrowFlop", 9))
@@ -2186,7 +2432,7 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
         # beats waiting for a perfect model that never appears.
         # Gate: at least 4 substantive turns of THIS model fit the
         # allowance window, or the old 16-turn Gn target passes.
-        eff_dur = min(max_dur, 3600)
+        eff_dur = min(max_dur, MAX_DURATION or 3600, 3600)
         # Allowance entry check at the configured base margin; _job_efficiency
         # replans with 1800 only when PLANNED escrow reaches 1.18.
         allowance_gn = allowance_cap_estimate(m, outcomes, "conservative") * max(
@@ -2197,6 +2443,8 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
             return False
         floor = MIN_VOUCHER_EST if min_voucher_est is None \
             else float(min_voucher_est)
+        if not math.isfinite(floor):
+            return False
         job = _job_efficiency(m, tier, outcomes, ratio_mode="conservative",
                               escrow_target=escrow_target)
         if floor > 0 and job.get("disproportionateMinEscrow") and not job.get("evGateOk"):
@@ -2221,9 +2469,12 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
             # it when the shrunken job is still substantive; a
             # 2400-window 8-turn/0.18 job at escrow1.18 is exactly
             # the bad bet that expired unsettled on 2026-12-25.
+            # The configured floor still binds when it is stricter
+            # than the short-window minimum: this early return must
+            # not admit a job below a floor above 0.30.
             return (job["turns"] >= HIGH_ESCROW_SHORT_DURATION_MIN_TURNS
-                    and job["voucher"]
-                    >= HIGH_ESCROW_SHORT_DURATION_MIN_VOUCHER)
+                    and job["voucher"] >= max(
+                        HIGH_ESCROW_SHORT_DURATION_MIN_VOUCHER, floor))
         return job["turns"] >= 4 and job["voucher"] >= floor
     except Exception:
         return False
@@ -2684,7 +2935,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
         escrow = ESCROW_TIERS[0]
     max_turns = TURNS if max_turns is None else max_turns
     min_turns = MIN_TURNS if min_turns is None else min_turns
-    return ["--escrow", str(escrow), "--turns", str(max_turns),
+    args = ["--escrow", str(escrow), "--turns", str(max_turns),
             "--min-turns", str(min_turns), "--max-tokens", str(MAX_TOKENS),
             "--max-fee", str(MAX_FEE), "--safe-blocks", str(SAFE_BLOCKS),
             "--prompt-tokens", str(PROMPT_TOKENS), "--repeat-prompt",
@@ -2713,6 +2964,8 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             str(SLOT_ESCROW_TARGET_MIN_FINISH_TIER),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
+    args.extend(["--open-mode", OPEN_MODE])
+    return args
 def journal_escrow(slot):
     """Escrow of a running/resumed channel from its own journal; the
     adaptive tier applies only to NEW channels and never changes a
@@ -2755,7 +3008,7 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
     best = pool[0]
     best_score = _job_efficiency(
         best, tier, outcomes, escrow_target=escrow_target)["score"]
-    band = [m for m in pool
+    band = list(pool) if OFFER_ONLY else [m for m in pool
             if best_score <= 0
             or _job_efficiency(
                 m, tier, outcomes,
@@ -2777,7 +3030,7 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
             continue
         seen_ops.add(op_key)
         deduped.append(m)
-    return deduped[:max(1, int(limit))]
+    return deduped[:max(1, int(limit if not OFFER_ONLY else max(limit, 8)))]
 
 def pick_from_pool(pool, tier, slot, attempt, outcomes=None, exclude=(),
                    exclude_operators=(), escrow_target=0.0):
@@ -2848,6 +3101,7 @@ def flopscan_shadow_sessions(record, now_ms=None, own_agent=None):
             "openedAt": opened,
             "updatedAt": _shadow_int(row.get("updatedAt")),
             "paymentStatus": payment,
+            "status": str(row.get("status") or "").lower(),
             "capZero": cap_zero,
             "end": end,
         })
@@ -2917,6 +3171,150 @@ def flopscan_shadow_summary(sessions, planned_escrow, served_agents=()):
     }
 
 
+def _shadow_median(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def flopscan_shadow_onchain_stats(sessions, thresholds=None,
+                                  now_ms=None):
+    """Overall 6h on-chain stats for one miner (log only).
+
+    Unlike the similar-escrow summary, this counts every recent
+    session regardless of escrow size: paid / dropped / refunded
+    ends, long paid (Gn >= FLOPSCAN_SHADOW_LONG_GN), still-locked
+    and still-open channels, and the median voucher and duration
+    of paid sessions. Voucher per paid session is
+    min(escrow, Gn * 2e-8), matching the mint formula. Crossing a
+    configurable threshold only adds a would-skip reason for the
+    shadow log; it must never affect gate, ranking, or picks.
+    A miner can look clean in the similar-escrow sample simply by
+    having no similar-escrow history (2026-12-27 dtmvycmcsd:
+    sample 0 at escrow 5, but 3 paid / 32 locked in 6h), which is
+    exactly the blind spot this evidence closes.
+
+    Locked channels are split by age and progress: a locked
+    channel with no Gn at or past the stale age (default 90
+    minutes, beyond any configured duration) is a zombie
+    candidate, while a younger locked channel is normal
+    in-flight work on a busy rig and must not count against the
+    miner (2026-12-27 surfai / outcrop.vc false skips). Dropped
+    sessions (cap 0) also carry paymentStatus LOCKED on Flopscan,
+    so they are excluded from locked to avoid double counting.
+    Recency matters as much as the 6h aggregate: a miner that
+    paid all morning and then died still passes every ratio, so
+    the age of the most recent long paid session is checked too.
+    """
+    cfg = dict(FLOPSCAN_SHADOW)
+    if thresholds:
+        cfg.update(thresholds)
+    now = time.time() * 1000 if now_ms is None else float(now_ms)
+    rows = list(sessions or [])
+    paid = [s for s in rows if s.get("paymentStatus") == "PAID"]
+    long_paid = [s for s in paid
+                 if (s.get("aggregateGn") or 0)
+                 >= FLOPSCAN_SHADOW_LONG_GN]
+    dropped = sum(1 for s in rows if s.get("end") == "dropped")
+    refunded = sum(1 for s in rows if s.get("end") == "refunded")
+    # Dropped (cap=0) rows are also LOCKED; count them once.
+    locked_rows = [s for s in rows
+                   if s.get("paymentStatus") == "LOCKED"
+                   and s.get("end") != "dropped"]
+    stale_locked = sum(
+        1 for s in locked_rows
+        if not (s.get("aggregateGn") or 0)
+        and (now - (s.get("openedAt") or now)) / 60_000
+        >= cfg["staleLockedAgeMinutes"])
+    fresh_locked = len(locked_rows) - stale_locked
+    open_now = sum(1 for s in rows if s.get("status") == "open")
+    total = len(rows)
+    ends = len(paid) + dropped + refunded
+
+    def _last_paid_age_minutes(subset):
+        stamps = [max(s.get("updatedAt") or 0, s.get("openedAt") or 0)
+                  for s in subset]
+        stamps = [t for t in stamps if t > 0]
+        if not stamps:
+            return None
+        return max(0.0, (now - max(stamps)) / 60_000)
+
+    last_paid_age = _last_paid_age_minutes(paid)
+    last_long_paid_age = _last_paid_age_minutes(long_paid)
+    vouchers = []
+    minutes = []
+    for s in paid:
+        gn = s.get("aggregateGn") or 0
+        if gn > 0:
+            escrow = (s.get("escrowRaw") or 0) / 10**18
+            vouchers.append(min(escrow, gn * 2e-8) if escrow > 0
+                            else gn * 2e-8)
+        span = ((s.get("updatedAt") or 0)
+                - (s.get("openedAt") or 0)) / 60_000
+        if span > 0:
+            minutes.append(span)
+    median_voucher = _shadow_median(vouchers)
+    median_minutes = _shadow_median(minutes)
+    locked_ratio = len(locked_rows) / total if total else 0.0
+    # Fresh in-flight channels are not evidence either way,
+    # so they must not dilute the stale ratio: a busy rig
+    # opening many new channels would otherwise mask a
+    # stale majority among settled-age sessions (audit PoC
+    # 2026-12-27: 10 paid + 14 stale + 26 fresh reported
+    # 0.28 instead of 14/24 = 0.583).
+    stale_locked_ratio = stale_locked / max(
+        1, total - fresh_locked)
+    bad_end_ratio = (dropped + refunded) / ends if ends else 0.0
+    reasons = []
+    if total < cfg["minSample6h"]:
+        reasons.append("insufficient_sample_6h")
+    if len(paid) < cfg["minPaid6h"]:
+        reasons.append("low_paid_6h")
+    if len(long_paid) < cfg["minLongPaid6h"]:
+        reasons.append("low_long_paid_6h")
+    if stale_locked_ratio > cfg["maxStaleLockedRatio"]:
+        reasons.append("high_stale_locked_ratio")
+    if bad_end_ratio > cfg["maxBadEndRatio"]:
+        reasons.append("high_bad_end_ratio")
+    if cfg["maxLastLongPaidAgeMinutes"] > 0 and (
+            last_long_paid_age is None
+            or last_long_paid_age > cfg["maxLastLongPaidAgeMinutes"]):
+        reasons.append("stale_last_long_paid")
+    if cfg["minMedianVoucher"] > 0 and (
+            median_voucher is None
+            or median_voucher < cfg["minMedianVoucher"]):
+        reasons.append("low_median_voucher")
+    return {
+        "paid6h": len(paid),
+        "longPaid6h": len(long_paid),
+        "dropped6h": dropped,
+        "refunded6h": refunded,
+        "locked6h": len(locked_rows),
+        "freshLocked6h": fresh_locked,
+        "staleLocked6h": stale_locked,
+        "open6h": open_now,
+        "total6h": total,
+        "lockedRatio": round(locked_ratio, 4),
+        "staleLockedRatio": round(stale_locked_ratio, 4),
+        "badEndRatio": round(bad_end_ratio, 4),
+        "lastPaidAgeMinutes": (round(last_paid_age, 1)
+                               if last_paid_age is not None else None),
+        "lastLongPaidAgeMinutes": (
+            round(last_long_paid_age, 1)
+            if last_long_paid_age is not None else None),
+        "medianVoucher": (round(median_voucher, 6)
+                          if median_voucher is not None else None),
+        "medianMinutes": (round(median_minutes, 1)
+                          if median_minutes is not None else None),
+        "wouldSkipOnchain": bool(reasons),
+        "wouldSkipReasons": reasons,
+    }
+
+
 def _flopscan_shadow_operator_summary(sessions, planned_escrow,
                                       served_agents=()):
     summary = flopscan_shadow_summary(
@@ -2966,17 +3364,24 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
                             now_ms=None, fetcher=None,
                             log_fn=None, metric_fn=None,
                             escrow_target=0.0):
-    """Log shadow evidence for the shortlisted band; return summaries.
+    """Log shadow/gate evidence for the band; return summaries.
 
-    The caller ignores the return value for picking. Fetch set is the
-    band (already gate-passing, at most five) plus at most one
-    same-operator gate-passing peer per band operator, so operator
-    evidence is not just one miner. Every failure is fail-soft.
+    With the hard gate off (default) the caller ignores the
+    return value for picking. With it on, the caller filters the
+    band through filter_band_by_flopscan_gate before spawning.
+    Fetch set is the band (already gate-passing, at most five)
+    plus at most one same-operator gate-passing peer per band
+    operator, so operator evidence is not just one miner. Fetch
+    failures are fail-soft here; the gate policy decides what
+    missing evidence means.
     """
     log_fn = log_fn or log
     metric_fn = metric_fn or metric
-    if not FLOPSCAN_SHADOW["enabled"] or not band:
+    if not (FLOPSCAN_SHADOW["enabled"]
+            or FLOPSCAN_SHADOW["gateEnabled"]) or not band:
         return []
+    pick_note = ("gate evaluation" if FLOPSCAN_SHADOW["gateEnabled"]
+                 else "pick unchanged")
     now = time.time() * 1000 if now_ms is None else float(now_ms)
     outcomes = outcomes if outcomes is not None else load_miner_outcomes()
     band_rows = [dict(m) for m in band if isinstance(m, dict) and m.get("miner")]
@@ -3033,8 +3438,8 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
                     "sessions": sessions, "cached": cached,
                     "error": error}
     except Exception as e:
-        log_fn(f"[flopscan-shadow] w{slot} unavailable ({str(e)[:120]}); "
-               "pick unchanged")
+        log_fn(f"[flopscan-shadow] w{slot} unavailable "
+               f"({str(e)[:120]}); {pick_note}")
         return []
 
     served = {s["agent"] for item in loaded.values()
@@ -3061,10 +3466,12 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
             log_fn(f"[flopscan-shadow] w{slot} miner={miner} "
                    f"operator={row.get('operator')} "
                    f"plannedEscrow={planned} unavailable "
-                   f"({item.get('error') or 'no record'}); pick unchanged")
+                   f"({item.get('error') or 'no record'}); {pick_note}")
             continue
         summary = flopscan_shadow_summary(
             item["sessions"], planned, served)
+        onchain = flopscan_shadow_onchain_stats(
+            item["sessions"], now_ms=now)
         operator = str(row.get("operator") or miner).lower()
         operator_summary = _flopscan_shadow_operator_summary(
             by_operator.get(operator) or [], planned, served)
@@ -3076,7 +3483,7 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
         record = {
             "kind": "flopscan-shadow", "slot": slot, "miner": miner,
             "operator": row.get("operator"),
-            "plannedEscrow": planned, **summary,
+            "plannedEscrow": planned, **summary, **onchain,
             "wouldSkipOperator": operator_summary["wouldSkipOperator"],
             "operatorSample": operator_summary["operatorSample"],
             "operatorMiners": operator_miners,
@@ -3099,12 +3506,85 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
             f"typicalSample={summary['typicalSample']} "
             f"paceGnMin={summary['paceGnPerMin']} "
             f"paceSample={summary['paceSample']} "
-            f"cached={str(item['cached']).lower()}; pick unchanged")
+            f"onchain6h paid={onchain['paid6h']} "
+            f"longPaid={onchain['longPaid6h']} "
+            f"dropped={onchain['dropped6h']} "
+            f"refunded={onchain['refunded6h']} "
+            f"locked={onchain['locked6h']} "
+            f"freshLocked={onchain['freshLocked6h']} "
+            f"staleLocked={onchain['staleLocked6h']} "
+            f"open={onchain['open6h']} total={onchain['total6h']} "
+            f"lockedRatio={onchain['lockedRatio']} "
+            f"staleLockedRatio={onchain['staleLockedRatio']} "
+            f"lastPaidAgeMin={onchain['lastPaidAgeMinutes']} "
+            f"lastLongPaidAgeMin={onchain['lastLongPaidAgeMinutes']} "
+            f"badEndRatio={onchain['badEndRatio']} "
+            f"medianVoucher={onchain['medianVoucher']} "
+            f"medianMinutes={onchain['medianMinutes']} "
+            f"wouldSkipOnchain="
+            f"{str(onchain['wouldSkipOnchain']).lower()} "
+            f"reasons={','.join(onchain['wouldSkipReasons']) or 'none'} "
+            f"cached={str(item['cached']).lower()}; {pick_note}")
         try:
             metric_fn(record)
         except Exception:
             pass
     return summaries
+
+
+def filter_band_by_flopscan_gate(band, summaries, gate_enabled=None,
+                                 fail_closed=None):
+    """Apply the optional Flopscan hard gate to a shortlisted band.
+
+    Returns (kept_rows, rejected) where rejected entries carry
+    miner/operator/reasons/unavailable. The gate is off by
+    default: shadow evidence stays log-only and the band is
+    returned unchanged. When enabled, a miner whose 6h on-chain
+    summary says wouldSkipOnchain is removed before any spend
+    process spawns. A miner with no summary (Flopscan fetch
+    failed or no record) is unavailable evidence, not a proven
+    zombie: it is kept under the default fail-soft policy and
+    removed only when fail_closed is explicitly enabled. The
+    caller cools down would-skip miners, never unavailable ones.
+    """
+    if gate_enabled is None:
+        gate_enabled = FLOPSCAN_SHADOW["gateEnabled"]
+    if fail_closed is None:
+        fail_closed = FLOPSCAN_SHADOW["gateFailClosed"]
+    rows = list(band or [])
+    if not gate_enabled:
+        return rows, []
+    by_miner = {}
+    for summary in summaries or []:
+        miner = str((summary or {}).get("miner") or "").lower()
+        if miner:
+            by_miner[miner] = summary
+    kept = []
+    rejected = []
+    for row in rows:
+        miner = str((row or {}).get("miner") or "")
+        summary = by_miner.get(miner.lower())
+        if summary is None:
+            if fail_closed:
+                rejected.append({
+                    "miner": miner,
+                    "operator": (row or {}).get("operator"),
+                    "reasons": ["flopscan_unavailable"],
+                    "unavailable": True,
+                })
+            else:
+                kept.append(row)
+        elif summary.get("wouldSkipOnchain"):
+            rejected.append({
+                "miner": miner,
+                "operator": (row or {}).get("operator"),
+                "reasons": list(summary.get("wouldSkipReasons") or []),
+                "unavailable": False,
+            })
+        else:
+            kept.append(row)
+    return kept, rejected
+
 
 def other_slot_open_pending(slot):
     """Slot whose open tx outcome is unproven (journal prepared/
@@ -3112,8 +3592,11 @@ def other_slot_open_pending(slot):
     open_lock is in-process only, so a supervisor restart orphaning
     a spend loses the stagger and the next slot can prepare with
     the same nonce (2026-12-24 w1 nonce78 prepared, w0 launched).
-    Confirmed channels do not block: stagger releases at proof."""
-    for s2 in range(8):
+    Confirmed channels do not block: stagger releases at proof.
+    Scan every configured slot (MAX_PARALLEL may exceed the
+    historical eight) and keep covering the first eight slots, so
+    an orphan from a wider earlier configuration stays visible."""
+    for s2 in range(max(8, MAX_PARALLEL)):
         if s2 == slot:
             continue
         state, channel_id = journal_state(s2)
@@ -3186,6 +3669,56 @@ def write_open_intent(slot, candidates, escrow=None):
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     return path
+
+def narrow_open_intent(slot, journal=None):
+    """Shrink a slot intent to the one proven channel (audit H3).
+
+    The intent reserves every candidate operator while the open
+    outcome is unproven, which is required pre-journal: an orphan
+    spend may still open any candidate. Once the journal is
+    confirmed with a channelId, exactly one miner/operator is
+    proven, and keeping the other candidates reserved starves
+    parallel slots for the whole channel lifetime. Returns True
+    when the intent was narrowed (or already narrow).
+    """
+    journal = journal_record(slot) if journal is None else journal
+    if not journal or journal.get("state") != "confirmed" \
+            or not journal.get("channelId") or not journal.get("miner"):
+        return False
+    intent = read_open_intent(slot)
+    if not intent:
+        return True
+    miner = str(journal["miner"])
+    candidates = intent.get("candidates") or []
+    if len(candidates) == 1 and str(
+            candidates[0].get("miner") or "").lower() == miner.lower():
+        return True
+    match = next((c for c in candidates
+                  if str(c.get("miner") or "").lower() == miner.lower()),
+                 {})
+    intent["candidates"] = [{
+        "miner": miner,
+        "operator": journal.get("operator") or match.get("operator"),
+        "endpoint": journal.get("endpoint") or match.get("endpoint"),
+    }]
+    intent["channelId"] = journal.get("channelId")
+    intent["narrowedAt"] = time.time()
+    path = open_intent_path(slot)
+    tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
+    try:
+        os.makedirs(FLOP_DIR, exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump(intent, f, indent=1)
+            f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        return False
+    return True
 
 def clear_open_intent(slot):
     try:
@@ -3304,7 +3837,9 @@ def reserved_miners_operators(slot, rows=None, external=None):
             row_by_miner[str(m["miner"]).lower()] = m
     external = external_spend_processes() if external is None else external
     external_slots = {p.get("slot") for p in external}
-    for s2 in range(8):
+    # Same coverage as other_slot_open_pending: every configured
+    # slot, plus the first eight for orphans from a wider config.
+    for s2 in range(max(8, MAX_PARALLEL)):
         if s2 == slot:
             continue
         j = journal_record(s2)
@@ -3320,7 +3855,19 @@ def reserved_miners_operators(slot, rows=None, external=None):
                 s2 in external_slots
                 or _pid_alive(intent.get("supervisorPid"))
                 or journal_active)
-            if active:
+            if active and j and j.get("state") == "confirmed" \
+                    and j.get("channelId") and j.get("miner"):
+                # Proven channel: only its miner/operator stay
+                # reserved. The other intent candidates were never
+                # opened and must not starve parallel slots (H3);
+                # this also covers an orphan spend after a
+                # supervisor restart. Narrow the persisted intent
+                # so later readers see the same reservation.
+                narrow_open_intent(s2, j)
+                miners.add(str(j["miner"]).lower())
+                if j.get("operator"):
+                    operators.add(str(j["operator"]).lower())
+            elif active:
                 for c in intent.get("candidates") or []:
                     if c.get("miner"):
                         miners.add(str(c["miner"]).lower())
@@ -3335,6 +3882,15 @@ def reserved_miners_operators(slot, rows=None, external=None):
         if p.get("slot") == slot:
             continue
         proc_miners = [str(x).lower() for x in p.get("miners") or []]
+        ext_journal = journal_record(p.get("slot")) \
+            if p.get("slot") is not None else None
+        if ext_journal and ext_journal.get("state") == "confirmed" \
+                and ext_journal.get("channelId") \
+                and ext_journal.get("miner"):
+            # Orphan spend with a proven channel: its cmdline still
+            # lists every pre-open candidate, but only the proven
+            # miner/operator are actually taken (H3).
+            proc_miners = [str(ext_journal["miner"]).lower()]
         miners.update(proc_miners)
         known_ops = set()
         for miner in proc_miners:
@@ -3376,6 +3932,24 @@ def reserved_miners_operators(slot, rows=None, external=None):
                 f"external spend pid={p.get('pid')} slot={p.get('slot')} "
                 "miner unknown")
     return miners, operators, blockers
+
+def pre_open_exit_decision(parsed, journal_before, journal_after):
+    """True for a spend exit that provably opened nothing (H12).
+
+    Preflight, fee-ceiling, and low-balance exits happen before
+    any signature: no channel, no escrow, no miner failure
+    evidence. They require a short retry sleep, never a channel
+    failure count toward the one-hour circuit breaker. The
+    journal must be unchanged from before launch; a changed
+    journal means value may have moved and the normal terminal
+    handling applies.
+    """
+    if not parsed or not (parsed.get("preflightStop")
+                          or parsed.get("feeCeilingStop")
+                          or parsed.get("lowBalanceStop")):
+        return False
+    return tuple(journal_before or (None, None)) == \
+        tuple(journal_after or (None, None))
 
 def failure_class(reason):
     """Normalize terminal channel failures for the adaptive
@@ -3527,6 +4101,80 @@ class RepickMiner(Exception):
     """Chosen miner was taken by another slot between pick and
     open_lock; re-pick from a fresh directory, no escrow moved."""
 
+def auto_recover_command():
+    """Exact recovery command: never force, fee check stays in
+    recover.mjs (fee + tip must be below escrow)."""
+    return ["node", "recover.mjs"]
+
+
+def auto_recover_once(runner=None, lock=None, pending_check=None):
+    """Run one single-flight auto-recover sweep when safe.
+
+    The sweep must hold open_lock so its transaction can never
+    race an open/close transaction for the account nonce. If the
+    lock is busy or any slot has an unproven open, skip this tick.
+    The passphrase is fed through stdin by run_segment; it is
+    never placed in argv or the environment.
+    """
+    if not AUTO_RECOVER.get("enabled"):
+        return "disabled"
+    sweep_lock = lock or _auto_recover_lock
+    if not sweep_lock.acquire(blocking=False):
+        log("[auto-recover] skip: sweep already running")
+        return "already-running"
+    try:
+        if not open_lock.acquire(blocking=False):
+            log("[auto-recover] skip: open_lock busy")
+            return "open-lock-busy"
+        try:
+            pending = (pending_check or
+                       (lambda: other_slot_open_pending(-1)))()
+            if pending is not None:
+                log(f"[auto-recover] skip: open pending slot={pending}")
+                return "open-pending"
+            # A persisted open intent means a worker is between pick
+            # and open proof on some slot; its open transaction can
+            # still race the recovery nonce, so skip this tick.
+            intent_slot = next(
+                (s for s in range(max(8, MAX_PARALLEL))
+                 if read_open_intent(s)), None)
+            if intent_slot is not None:
+                log("[auto-recover] skip: open intent "
+                    f"slot={intent_slot}")
+                return "open-intent"
+            cmd = auto_recover_command()
+            log("[auto-recover] sweep start (fee-checked, no --force)")
+            if runner is not None:
+                result = runner(cmd)
+            else:
+                result = run_segment("auto-recover", cmd, timeout=900)
+            # One summary line only: dumping the full result tuple
+            # floods the supervisor log with the sweep transcript.
+            if isinstance(result, tuple) and len(result) == 2:
+                exit_code, sweep_text = result
+            else:
+                exit_code, sweep_text = None, result
+            lines = [line.strip() for line in
+                     str(sweep_text).splitlines() if line.strip()]
+            summary = lines[-1][:200] if lines else ""
+            log(f"[auto-recover] sweep done exit={exit_code} "
+                f"summary={summary}")
+            return "ran"
+        finally:
+            open_lock.release()
+    finally:
+        sweep_lock.release()
+
+
+def auto_recover_loop():
+    while True:
+        time.sleep(AUTO_RECOVER["intervalSeconds"])
+        try:
+            auto_recover_once()
+        except Exception as e:
+            log(f"[auto-recover] sweep failed: {e}")
+
+
 def worker(slot):
     if slot in SKIP_SLOTS:
         log(f"w{slot} skipped via FLOP_SKIP_SLOTS; manual watcher owns this journal")
@@ -3537,6 +4185,7 @@ def worker(slot):
     while True:
         attempt += 1
         spend_thread = None
+        journal_before_open = (None, None)
         try:
             st = load_state()
             if slot >= int(st.get("maxParallel", 1)):
@@ -3749,6 +4398,48 @@ def worker(slot):
                     log(f"w{slot} quality band exhausted / miners taken by other slots; "
                         f"rescan in {SCAN_INTERVAL_SECONDS}s")
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
+                # Flopscan evidence for the shortlisted band. With
+                # the hard gate off (default) this is log-only and
+                # the band/pick are untouched. With it on, would-
+                # skip miners are filtered out here, before any
+                # spend process spawns; unavailable evidence is
+                # kept unless fail-closed was explicitly enabled.
+                shadow_summaries = []
+                try:
+                    shadow_summaries = flopscan_shadow_observe(
+                        slot, band, pool, escrow,
+                        outcomes=load_miner_outcomes(),
+                        escrow_target=escrow_target)
+                except Exception as shadow_err:
+                    log(f"[flopscan-shadow] w{slot} unavailable "
+                        f"({str(shadow_err)[:120]}); "
+                        + ("gate evaluation"
+                           if FLOPSCAN_SHADOW["gateEnabled"]
+                           else "pick unchanged"))
+                if FLOPSCAN_SHADOW["gateEnabled"]:
+                    band, gate_rejected = \
+                        filter_band_by_flopscan_gate(
+                            band, shadow_summaries)
+                    if gate_rejected:
+                        cooled = record_strict_flap([
+                            r["miner"] for r in gate_rejected
+                            if not r["unavailable"]])
+                        log(f"[flopscan-gate] w{slot} rejected "
+                            + ", ".join(
+                                f"{r['miner'][:14]}"
+                                f"({','.join(r['reasons']) or 'would-skip'})"
+                                for r in gate_rejected)
+                            + f"; cooldown={len(cooled)} "
+                              f"kept={len(band)}")
+                    if not band:
+                        # Every candidate rejected: spawn nothing.
+                        # Would-skip miners are already cooled
+                        # down above; unavailable miners are not,
+                        # so the next scan can retry their fetch.
+                        log(f"[flopscan-gate] w{slot} all candidates "
+                            f"rejected; no spawn, rescan in "
+                            f"{SCAN_INTERVAL_SECONDS}s")
+                        time.sleep(SCAN_INTERVAL_SECONDS); continue
                 pick = band[0]
                 chosen_rows = [m for m in band if m.get("miner")]
                 chosen_candidates = [m.get("miner") for m in chosen_rows]
@@ -3785,17 +4476,6 @@ def worker(slot):
                     f"cycleNet={pick_expected.get('cycleNetEstimate', 0):.4f} "
                     f"sizedEscrow={pick_expected.get('sizedEscrow', 0):.2f} "
                     f"targetForced={pick_expected.get('targetForced', False)})")
-                # Log-only evidence for the shortlisted band. The
-                # result is deliberately ignored: shadow mode must
-                # not affect gate, ranking, band order, or the pick.
-                try:
-                    flopscan_shadow_observe(
-                        slot, band, pool, escrow,
-                        outcomes=pick_outcomes,
-                        escrow_target=escrow_target)
-                except Exception as shadow_err:
-                    log(f"[flopscan-shadow] w{slot} unavailable "
-                        f"({str(shadow_err)[:120]}); pick unchanged")
             except Exception as e:
                 # Fail closed: an unreadable directory/gate must not
                 # launch an unpinned spend that can land on another
@@ -3805,6 +4485,8 @@ def worker(slot):
                     f"not opening, rescan in {SCAN_INTERVAL_SECONDS}s")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
             # Reserve gate + stagger open
+            balance_unknown = False
+            need_claim = False
             with open_lock:
                 # Race recheck: both slots can pick the same miner
                 # or operator before either journal is written
@@ -3849,73 +4531,83 @@ def worker(slot):
                     raise RepickMiner("other-slot-open-pending")
                 bal = balance()
                 if bal is None:
-                    time.sleep(120); continue
-                # Reserve/intent accounting at the largest PLANNED
-                # escrow in the band, not the tier ceiling: spend
-                # locks job-sized escrow per candidate.
-                cost = channel_cost(planned_max)
-                if bal - cost < RESERVE:
-                    log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (planned escrow {planned_max}, ceiling {escrow}); claim first")
-                    need_claim = True
+                    # No open is in flight and no intent has been
+                    # written yet, so the retry wait must not hold
+                    # open_lock and starve the other workers.
+                    balance_unknown = True
                 else:
-                    need_claim = False
-                    log(f"w{slot} open channel balance={bal:.4f} reserve={RESERVE}")
-                    # Intent first, process second: a supervisor
-                    # restart after this point leaves an orphan spend
-                    # whose miner/operator reservation survives even
-                    # before its journal is written.
-                    write_open_intent(
-                        slot,
-                        chosen_rows or [{"miner": chosen_miner}],
-                        escrow=planned_max)
-                    # Run spend on this thread but release open_lock once
-                    # the monitor thread detects a confirmed journal.
-                    proc_holder = {}
-                    def run_spend():
-                        proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow,
-                                          candidates=chosen_candidates,
-                                          min_voucher_est=gate_floor,
-                                          escrow_target=escrow_target), timeout=5400)
-                    t = threading.Thread(target=run_spend, daemon=True)
-                    spend_thread = t
-                    t.start()
-                    # Wait for a confirmed journal or process exit before
-                    # the next open, with no time bound: releasing the
-                    # lock while the open outcome is unproven would
-                    # violate the nonce invariant
-                    # (observed 2026-12-22, open unknown >240s).
-                    lock_wait_start = time.time(); lock_wait_logged = 0
-                    while True:
-                        if not t.is_alive(): break
-                        # Heartbeat while holding open_lock: a hung
-                        # spend pre-confirm (evidence RPC hang,
-                        # 2026-12-24) starves every other worker
-                        # silently. Log state every 5 min; lock is
-                        # still held (nonce invariant), but the
-                        # stall is visible instead of silent.
-                        waited = time.time() - lock_wait_start
-                        if waited >= 300 and waited - lock_wait_logged >= 300:
-                            lock_wait_logged = waited
+                    # Reserve/intent accounting at the largest PLANNED
+                    # escrow in the band, not the tier ceiling: spend
+                    # locks job-sized escrow per candidate.
+                    cost = channel_cost(planned_max)
+                    if bal - cost < RESERVE:
+                        log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (planned escrow {planned_max}, ceiling {escrow}); claim first")
+                        need_claim = True
+                    else:
+                        need_claim = False
+                        log(f"w{slot} open channel balance={bal:.4f} reserve={RESERVE}")
+                        # Intent first, process second: a supervisor
+                        # restart after this point leaves an orphan spend
+                        # whose miner/operator reservation survives even
+                        # before its journal is written.
+                        journal_before_open = journal_state(slot)
+                        write_open_intent(
+                            slot,
+                            chosen_rows or [{"miner": chosen_miner}],
+                            escrow=planned_max)
+                        # Run spend on this thread but release open_lock once
+                        # the monitor thread detects a confirmed journal.
+                        proc_holder = {}
+                        def run_spend():
+                            proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow,
+                                              candidates=chosen_candidates,
+                                              min_voucher_est=gate_floor,
+                                              escrow_target=escrow_target), timeout=5400)
+                        t = threading.Thread(target=run_spend, daemon=True)
+                        spend_thread = t
+                        t.start()
+                        # Wait for a confirmed journal or process exit before
+                        # the next open, with no time bound: releasing the
+                        # lock while the open outcome is unproven would
+                        # violate the nonce invariant
+                        # (observed 2026-12-22, open unknown >240s).
+                        lock_wait_start = time.time(); lock_wait_logged = 0
+                        while True:
+                            if not t.is_alive(): break
+                            # Heartbeat while holding open_lock: a hung
+                            # spend pre-confirm (evidence RPC hang,
+                            # 2026-12-24) starves every other worker
+                            # silently. Log state every 5 min; lock is
+                            # still held (nonce invariant), but the
+                            # stall is visible instead of silent.
+                            waited = time.time() - lock_wait_start
+                            if waited >= 300 and waited - lock_wait_logged >= 300:
+                                lock_wait_logged = waited
+                                try:
+                                    with open(journal_path(slot)) as jf: jj = json.load(jf)
+                                    jstate = jj.get("state")
+                                except Exception:
+                                    jstate = "unreadable"
+                                log(f"w{slot} open_lock held {int(waited)}s journalState={jstate}; "
+                                    f"open outcome unproven, other workers queued")
                             try:
-                                with open(journal_path(slot)) as jf: jj = json.load(jf)
-                                jstate = jj.get("state")
-                            except Exception:
-                                jstate = "unreadable"
-                            log(f"w{slot} open_lock held {int(waited)}s journalState={jstate}; "
-                                f"open outcome unproven, other workers queued")
-                        try:
-                            with open(journal_path(slot)) as jf: j = json.load(jf)
-                            if j.get("state") == "confirmed" and j.get("channelId"):
-                                clear_strict_flap(j.get("miner"))
-                                log(f"w{slot} channel open {j['channelId']} miner={j.get('endpoint')} "
-                                    f"escrow={j.get('escrow')} balance={bal:.4f}")
-                                metric({"kind": "channel-open", "slot": slot,
-                                        "channelId": j["channelId"], "miner": j.get("miner"),
-                                        "endpoint": j.get("endpoint"), "escrow": j.get("escrow"),
-                                        "balance": round(bal, 4)})
-                                break
-                        except Exception: pass
-                        time.sleep(5)
+                                with open(journal_path(slot)) as jf: j = json.load(jf)
+                                if j.get("state") == "confirmed" and j.get("channelId"):
+                                    clear_strict_flap(j.get("miner"))
+                                    narrow_open_intent(slot, j)
+                                    log(f"w{slot} channel open {j['channelId']} miner={j.get('endpoint')} "
+                                        f"escrow={j.get('escrow')} balance={bal:.4f}")
+                                    metric({"kind": "channel-open", "slot": slot,
+                                            "channelId": j["channelId"], "miner": j.get("miner"),
+                                            "endpoint": j.get("endpoint"), "escrow": j.get("escrow"),
+                                            "balance": round(bal, 4)})
+                                    break
+                            except Exception: pass
+                            time.sleep(5)
+            if balance_unknown:
+                log(f"w{slot} balance unknown; retrying in 120s "
+                    "without holding open_lock")
+                time.sleep(120); continue
             if need_claim:
                 if not claim_now("reserve", escrow=planned_max):
                     time.sleep(300)
@@ -3953,7 +4645,9 @@ def worker(slot):
             if r.get("strictMinerFailed") or (
                     r.get("allMinersFailed")
                     and (r.get("endpointUnreachable")
-                         or r.get("capacityFullyReserved"))):
+                         or r.get("capacityFullyReserved")
+                         or r.get("offerOnlyNoOffer")
+                         or r.get("sessionInfoProofRejected"))):
                 # Pick flapped out of the gate, or its endpoint was
                 # unreachable, before any signature: no escrow moved,
                 # not a channel failure. But the directory still
@@ -3978,6 +4672,15 @@ def worker(slot):
                     log(f"w{slot} pre-open failed (offer/miner) escrow={escrow}; "
                         f"retry in 30s from tier {ESCROW_TIERS[tier_offset]}")
                 time.sleep(30); continue
+            if pre_open_exit_decision(
+                    r, journal_before_open, journal_state(slot)):
+                # Preflight/fee/balance exit with an unchanged
+                # journal: nothing opened, no escrow moved. Short
+                # retry only; two such exits must not trip the
+                # one-hour global breaker (H12).
+                log(f"w{slot} pre-open exit (preflight/fee/balance), "
+                    f"no channel opened; retry {SCAN_INTERVAL_SECONDS}s")
+                time.sleep(SCAN_INTERVAL_SECONDS); continue
             if journal_pending(slot):
                 log(f"w{slot} spend failed with journal pending: resume loop"); continue
             record_channel_failure(slot, "spend terminal failure",
@@ -4068,7 +4771,11 @@ def validate_strategy_config(env=None):
         except (TypeError, ValueError):
             invalid.append(name); continue
         parsed[name] = value
-        if value < minimum or (name == "FLOP_MAX_FEE" and value <= 0):
+        # NaN comparisons are always false, so a bounds check alone
+        # would admit FLOP_RESERVE=nan and silently disable the
+        # reserve gate; non-finite values are never valid strategy.
+        if not math.isfinite(value) or value < minimum or \
+                (name == "FLOP_MAX_FEE" and value <= 0):
             invalid.append(name)
     if str(env.get("FLOP_PROMPT_MODE") or "").strip() not in ("repeat", "natural"):
         invalid.append("FLOP_PROMPT_MODE")
@@ -4078,7 +4785,8 @@ def validate_strategy_config(env=None):
                  if part.strip()]
     except ValueError:
         tiers = []
-    if not tiers or any(tier <= 0 for tier in tiers):
+    if not tiers or any(not math.isfinite(tier) or tier <= 0
+                        for tier in tiers):
         invalid.append("FLOP_ESCROW_TIERS")
     if parsed.get("FLOP_MIN_TURNS", 0) > parsed.get("FLOP_TURNS", 0):
         invalid.append("FLOP_MIN_TURNS")
@@ -4121,6 +4829,8 @@ def main():
     rotate_supervisor_logs()
     log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} slotEscrowTargets={list(SLOT_ESCROW_TARGETS)} reserve={RESERVE} recipe={PROMPT_TOKENS}tok/{MIN_TURNS}-{TURNS}turn/max{MAX_TOKENS} voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
+    if AUTO_RECOVER["enabled"]:
+        threading.Thread(target=auto_recover_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in active_slots]
     for t in threads: t.start()
     for t in threads: t.join()

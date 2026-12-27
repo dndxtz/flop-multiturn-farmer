@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   connectVerifiedRpc, DEFAULT_RPC_URLS, rpcUrlsForScheme,
-  TESTNET_GENESIS,
+  TESTNET_GENESIS, verifyRpcApi,
 } from '../lib/rpc.mjs';
 
 function fakeApi({
@@ -86,6 +86,22 @@ test('stale finalized provider is skipped', async () => {
       : fakeApi({ best: 1000, finalized: 999 }),
   });
   assert.equal(connected.url, 'https://fresh.example');
+});
+
+test('finalized head one block ahead of best is a race, not stale', async () => {
+  // Load-balanced providers can answer best/finalized from nodes
+  // one block apart (lag=-1); that must not reject the provider.
+  const proof = await verifyRpcApi(
+    fakeApi({ best: 100, finalized: 101 }), 'https://lb.example');
+  assert.equal(proof.lag, 0);
+  assert.equal(proof.best, 100);
+  assert.equal(proof.finalized, 101);
+  // A finalized head far ahead of best is an inconsistent
+  // provider and still fails closed.
+  await assert.rejects(
+    verifyRpcApi(fakeApi({ best: 100, finalized: 1000 }),
+      'https://lb.example'),
+    /finalized lag -900 blocks exceeds 64/);
 });
 
 test('single wss RPC derives HTTPS counterpart and vice versa', () => {

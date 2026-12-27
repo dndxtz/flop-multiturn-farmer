@@ -8,8 +8,8 @@ import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
-  adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillClaimDecision, refillEstimate, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
+  adaptiveTurnPlan, dedupeSignedOffers, isPinnedTestnetGenesis, parseOfferIndexerUrls, signedOfferMatches, validateSessionInfoProof, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -86,11 +86,55 @@ test('child env strips secrets and sets stdin flag', () => {
 
 test('isSafeEndpoint rejects private/local/non-https', () => {
   assert.equal(isSafeEndpoint('https://miner.example.com:8443'), true);
+  // A trailing root dot on a public host is the same public host.
+  assert.equal(isSafeEndpoint('https://miner.example.com./'), true);
+  assert.equal(isSafeEndpoint('https://8.8.8.8/'), true);
+  assert.equal(isSafeEndpoint('https://[2606:4700:4700::1111]/'), true);
   for (const bad of [
     'http://miner.example.com', 'https://localhost', 'https://127.0.0.1',
     'https://10.0.0.5', 'https://192.168.1.2', 'https://172.16.0.9',
     'https://169.254.1.1', 'https://[::1]', 'https://host.internal', 'not a url',
+    // Audit H9 bypasses: unspecified/this-host, trailing-dot and
+    // subdomain localhost, link-local beyond fe80, NAT64 embedding
+    // a private IPv4 target, multicast, reserved/documentation.
+    'https://[::]/', 'https://0.1.2.3/', 'https://localhost./',
+    'https://foo.localhost/', 'https://foo.localhost./',
+    'https://[fe90::1]/', 'https://[febf::1]/',
+    'https://[64:ff9b::127.0.0.1]/', 'https://[64:ff9b:1::a9fe:a9fe]/',
+    'https://[ff02::1]/', 'https://host.internal./', 'https://host.local./',
+    'https://host.home.arpa/', 'https://miner/', 'https://198.18.0.1/',
+    'https://240.0.0.1/', 'https://255.255.255.255/', 'https://192.0.2.1/',
+    'https://[2001:db8::1]/', 'https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/',
+    'https://[2002:7f00:1::]/', 'https://[100::1]/', 'https://[fd00::1]/',
+    'https://[::ffff:127.0.0.1]/', 'https://2130706433/',
   ]) assert.equal(isSafeEndpoint(bad), false, bad);
+  assert.equal(normalizeHostname('LOCALHOST.'), 'localhost');
+  assert.equal(normalizeHostname('[::1]'), '::1');
+});
+
+test('H4: resume escrow resolves on-chain, then journal, then CLI', () => {
+  // CLI ceiling 2.0 must never become the payable for a channel
+  // that locked 0.80 in its journal.
+  assert.equal(resolveChannelEscrowRaw({
+    journalEscrow: '0.80', cliEscrow: 2.0,
+  }), parseFlopToRaw('0.80'));
+  // On-chain escrow (raw) is the absolute truth once snapshotted.
+  assert.equal(resolveChannelEscrowRaw({
+    onChainEscrowRaw: parseFlopToRaw('0.75'),
+    journalEscrow: '0.80', cliEscrow: 2.0,
+  }), parseFlopToRaw('0.75'));
+  assert.equal(resolveChannelEscrowRaw({
+    onChainEscrowRaw: String(parseFlopToRaw('3')),
+    journalEscrow: '0.80', cliEscrow: 2.0,
+  }), parseFlopToRaw('3'));
+  // Unusable sources fall through; nothing usable fails closed.
+  assert.equal(resolveChannelEscrowRaw({
+    onChainEscrowRaw: 0n, journalEscrow: 'junk', cliEscrow: 1.18,
+  }), parseFlopToRaw('1.18'));
+  assert.equal(resolveChannelEscrowRaw({
+    journalEscrow: null, cliEscrow: null,
+  }), 0n);
+  assert.equal(resolveChannelEscrowRaw({}), 0n);
 });
 
 const miner = (over) => ({
@@ -428,6 +472,16 @@ test('session challenge gate + endpoint operator blacklist', () => {
   assert.equal(endpointHostBlocked('https://thefmdev.com', blocked), true);
   assert.equal(endpointHostBlocked('https://notthefmdev.com', blocked), false);
   assert.equal(endpointHostBlocked('https://a.example.com', blocked), false);
+  // Audit H9: a trailing root dot names the same blocked host, on
+  // either side of the comparison.
+  assert.equal(endpointHostBlocked('https://thefmdev.com./', blocked), true);
+  assert.equal(endpointHostBlocked('https://flop-mining-2.thefmdev.com./', blocked), true);
+  assert.equal(endpointHostBlocked('https://thefmdev.com',
+    new Set(['thefmdev.com.'])), true);
+  assert.deepEqual(
+    [...getConfig({ FLOP_ENDPOINT_BLACKLIST: 'thefmdev.com., .Example.COM.' }).endpointBlacklist],
+    ['thefmdev.com', 'example.com'],
+  );
   assert.deepEqual(
     [...getConfig({ FLOP_ENDPOINT_BLACKLIST: 'thefmdev.com, Example.COM' }).endpointBlacklist],
     ['thefmdev.com', 'example.com'],
@@ -569,6 +623,54 @@ test('recover anti-loss decision', () => {
   assert.equal(noDur.action, 'skip');
   assert.equal(noDur.failClosed, true);
   assert.equal(recoverDecision({ ...base, maxDur: undefined, feeRaw: 0n }).failClosed, true);
+  // H10: an unproven age (missing openedAt) must fail closed, not
+  // fall through NaN <= maxDur === false into 'expired'/refund.
+  for (const age of [NaN, Infinity, -Infinity, -1, undefined, null]) {
+    const d = recoverDecision({ ...base, age, feeRaw: parseFlopToRaw('0.10') });
+    assert.equal(d.action, 'skip', `age=${age}`);
+    assert.equal(d.failClosed, true, `age=${age}`);
+  }
+  // A negative fee/tip must not invert the anti-loss guard.
+  const negFee = recoverDecision({ ...base, feeRaw: -1n, force: true });
+  assert.equal(negFee.action, 'skip');
+  assert.equal(negFee.failClosed, true);
+});
+
+test('M3: null queue fields, planned target below minEscrow, promptTokens', () => {
+  // Number(null) === 0 used to pass waiting/in_progress as a
+  // perfect empty queue in both the serving gate and the
+  // calibration-candidate filter.
+  for (const field of ['waiting', 'in_progress', 'capacity_free_slots']) {
+    for (const value of [null, '', '  ', true, -1]) {
+      const row = miner({ [field]: value });
+      assert.equal(minerServingGate(row).ok, false, `${field}=${value}`);
+      assert.equal(minerCapCandidate(row, { maxEscrow: 1 }), false,
+        `${field}=${value}`);
+    }
+  }
+  assert.equal(minerServingGate(miner({})).ok, true);
+  assert.equal(minerCapCandidate(miner({}), { maxEscrow: 1 }), true);
+  // A forced planned escrow below the miner minimum can never
+  // open as planned; a null minEscrow must not read as 0.
+  const planOpts = {
+    escrowCap: 3, durationSeconds: 3600, maxTurns: 40,
+    promptTokens: 31000, tipEstimate: 0.065,
+  };
+  assert.equal(servingJobPlan(
+    miner({ minEscrowFlop: 1.5, cap_gflops: 1100000 }),
+    { ...planOpts, plannedEscrowTarget: 1 }), null);
+  assert.equal(servingJobPlan(
+    miner({ minEscrowFlop: null, cap_gflops: 1100000 }),
+    { ...planOpts, plannedEscrowTarget: 1 }), null);
+  const exact = servingJobPlan(
+    miner({ minEscrowFlop: 1.5, cap_gflops: 1100000 }),
+    { ...planOpts, plannedEscrowTarget: 1.5 });
+  assert.equal(exact.plannedEscrow, 1.5);
+  // Gn/turn scales with the configured prompt size; the turns
+  // estimate must use the caller's promptTokens, not the default.
+  const row14b = miner({ model: 'qwen/qwen3-14b' });
+  assert.equal(estimatedTurnsToTarget(row14b, 1145044, 31000), 1);
+  assert.equal(estimatedTurnsToTarget(row14b, 1145044, 1000), 31);
 });
 
 test('atomic state write/read roundtrip with 0600', () => {
@@ -680,6 +782,59 @@ test('liveOfferDecision defers force-open only inside probe budget', () => {
   assert.equal(liveOfferDecision({ probesUsed: 5, candidatesRemaining: 3 }), 'open-force');
   assert.equal(liveOfferDecision({ probesUsed: 0, candidatesRemaining: 0 }), 'open-force');
   assert.equal(liveOfferDecision({ strict: true, probesUsed: 0, candidatesRemaining: 3 }), 'open-force');
+  assert.equal(liveOfferDecision({ offerOnly: true, strict: true }), 'skip-no-offer');
+  assert.equal(liveOfferDecision({ offerOnly: true, hasSignedOffer: true }), 'open-signed');
+  assert.equal(parseSpendArgs(['--offer-only']).offerOnly, true);
+  assert.equal(parseSpendArgs([]).offerOnly, false);
+  assert.equal(parseSpendArgs([]).openMode, 'force');
+  assert.equal(parseSpendArgs(['--open-mode', 'offer']).openMode, 'offer');
+  assert.equal(parseSpendArgs(['--open-mode', 'offer']).offerOnly, true);
+  assert.equal(parseSpendArgs(['--open-mode', 'force']).offerOnly, false);
+  assert.equal(parseSpendArgs(['--force-open']).openMode, 'force');
+  assert.equal(parseSpendArgs(['--open-mode', 'bogus']).openMode, null);
+  assert.ok(missingSpendOptions(parseSpendArgs(['--open-mode', 'bogus']))
+    .includes('--open-mode <offer|force>'));
+  assert.equal(resolveOpenMode({}), 'force');
+  assert.equal(resolveOpenMode({ legacyOfferOnly: true }), 'offer');
+  assert.equal(resolveOpenMode({ envMode: 'force', legacyOfferOnly: true }), 'force');
+  assert.equal(resolveOpenMode({ cli: 'offer', envMode: 'force' }), 'offer');
+  assert.equal(resolveOpenMode({ envMode: 'bogus' }), null);
+  // Audit ac5a9da HIGH-1: the spend entry point resolves the mode
+  // through resolveSpendOpenMode, so an explicit invalid CLI value
+  // must stay null (fail-closed) instead of degrading to force, and
+  // a missing value must never swallow the next flag.
+  for (const argv of [['--open-mode', 'offeronly'],
+                      ['--open-mode', 'bogus'], ['--open-mode']]) {
+    const opts = parseSpendArgs(argv);
+    opts.openMode = resolveSpendOpenMode(opts, {});
+    assert.equal(opts.openMode, null, argv.join(' '));
+    assert.ok(missingSpendOptions(opts)
+      .includes('--open-mode <offer|force>'), argv.join(' '));
+  }
+  const dry = parseSpendArgs(['--open-mode', '--dry-run']);
+  assert.equal(dry.dryRun, true);
+  assert.equal(resolveSpendOpenMode(dry, {}), null);
+  const cliWins = parseSpendArgs(['--open-mode', 'offer']);
+  assert.equal(resolveSpendOpenMode(cliWins,
+    { FLOP_OPEN_MODE: 'force' }), 'offer');
+  assert.equal(resolveSpendOpenMode(parseSpendArgs([]),
+    { FLOP_OPEN_MODE: 'offer' }), 'offer');
+  assert.equal(resolveSpendOpenMode(parseSpendArgs([]),
+    { FLOP_OFFER_ONLY: '1' }), 'offer');
+  assert.equal(resolveSpendOpenMode(parseSpendArgs([]),
+    { FLOP_OPEN_MODE: 'bogus' }), null);
+  assert.equal(liveOfferDecision({ openMode: 'offer', strict: true }), 'skip-no-offer');
+  assert.equal(liveOfferDecision({ openMode: 'force', strict: true }), 'open-force');
+  // Audit ac5a9da MEDIUM: the legacy farm loop must accept and
+  // forward the open-mode flags to its spend child, and reject an
+  // invalid value instead of falling back to force-open.
+  const farm = fs.readFileSync(
+    new URL('../farm_multiturn.mjs', import.meta.url), 'utf8');
+  assert.ok(farm.includes("a === '--open-mode'"));
+  assert.ok(farm.includes("a === '--offer-only'"));
+  assert.ok(farm.includes("a === '--force-open'"));
+  assert.ok(farm.includes("'--open-mode', opts.openMode"));
+  assert.ok(farm.includes('Refusing to fall back to force-open'));
 });
 
 test('learned allowance ratio: median ranking, conservative gate, operator fallback', () => {
@@ -832,6 +987,46 @@ test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () 
   assert.equal(claimWaitMs({ retryAfterSec: 22, defaultWaitSec: 30, minWaitSec: 15 }), 22000);
   assert.equal(claimWaitMs({ retryAfterSec: 0, defaultWaitSec: 30, minWaitSec: 15 }), 30000);
   assert.equal(claimWaitMs({ retryAfterSec: 5, defaultWaitSec: 30, minWaitSec: 15 }), 15000);
+});
+
+test('claimRetryAfterSec parses delay-seconds and HTTP-date', async () => {
+  const { claimRetryAfterSec } = await import('../lib/common.mjs');
+  const now = Date.parse('2026-12-27T00:00:00Z');
+  assert.equal(claimRetryAfterSec(new Headers({ 'retry-after': '27' }), {}, now), 27);
+  assert.equal(claimRetryAfterSec(
+    new Headers({ 'retry-after': 'Sun, 27 Dec 2026 00:01:00 GMT' }), {}, now), 60);
+  assert.equal(claimRetryAfterSec(new Headers(), { retryAfterSeconds: 33 }, now), 33);
+  assert.equal(claimRetryAfterSec(
+    new Headers({ 'retry-after': 'garbage' }), { retryAfterSeconds: 21 }, now), 21);
+  assert.equal(claimRetryAfterSec(new Headers(), {}, now), 0);
+  assert.equal(claimRetryAfterSec(
+    new Headers({ 'retry-after': 'Sun, 27 Dec 2026 00:00:00 GMT' }), {}, now + 60_000), 0);
+});
+
+test('finalized claim state persists amount and settled spend', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-claim-final-'));
+  const file = path.join(dir, 'claim-state.json');
+  saveClaimState(file, { address: '5Addr', nonce: '123', attempts: 5,
+    finalized: true, amount: 10, settledSpend: 12.75 });
+  const saved = loadClaimState(file);
+  assert.equal(saved.finalized, true);
+  assert.equal(saved.amount, 10);
+  assert.equal(saved.settledSpend, 12.75);
+  // Non-finalized state never carries stale finalized metadata.
+  saveClaimState(file, { address: '5Addr', nonce: '124', attempts: 1,
+    amount: 10, settledSpend: 12.75 });
+  assert.equal(loadClaimState(file).amount, null);
+  assert.equal(loadClaimState(file).settledSpend, null);
+});
+
+test('stale receipt never rotates on unknown balance evidence', () => {
+  const old = new Date(Date.now() - 13 * 3600_000).toISOString();
+  const baseArgs = { receiptCreatedAt: old,
+    balanceBeforeRaw: '9660500000000000000', nonJson502Count: 3 };
+  assert.equal(staleReceiptDecision(
+    { ...baseArgs, balanceNowRaw: null }).rotate, false);
+  assert.equal(staleReceiptDecision(
+    { ...baseArgs, balanceNowRaw: '9660500000000000000' }).rotate, true);
 });
 
 test('background claim rides out transient /chain failures', async () => {
@@ -1740,4 +1935,170 @@ test('adaptive EV gate: disproportionate minEscrow needs proof', () => {
     ratioMode: 'conservative' });
   assert.equal(floor.disproportionateMinEscrow, false);
   assert.equal(floor.evGateOk, true);
+});
+
+
+test('H7: null fallback floor fails closed, configured fallback still works', () => {
+  // Junk miner: serving gate passes, but no canonical job plan
+  // exists (unknown model). A null fallback used to admit it via
+  // poolFor(null); every unconfigured fallback must reject it.
+  const junk = miner({
+    miner: '5JunkMinerNo', model: 'unknown-model', cap_gflops: 0,
+    minEscrowFlop: 0.1, endpoint: 'https://junk.example.com',
+  });
+  const base = {
+    maxEscrow: 1.18, minVoucherEstimate: 0.20,
+    targetGn: 8_671_664, maxDuration: 3600, minDuration: 2400,
+    closeMarginBlocks: 650, promptTokens: 31000, maxTurns: 40,
+  };
+  for (const fallbackMinVoucherEstimate of [null, undefined, NaN, 0, -0.09]) {
+    assert.deepEqual(filterAndRankMiners([junk], {
+      ...base, fallbackMinVoucherEstimate,
+    }), [], `fallback=${fallbackMinVoucherEstimate}`);
+  }
+  // An unconfigured primary floor also fails closed.
+  assert.deepEqual(filterAndRankMiners([junk], {
+    ...base, minVoucherEstimate: null, fallbackMinVoucherEstimate: 0.09,
+  }), []);
+  // A real fallback-band job (11x4b, voucher ~0.10) is rejected
+  // when the fallback is unconfigured, and admitted in pass 2
+  // when it is configured at 0.09.
+  const small = miner({
+    miner: '5Fallback10H7', model: 'qwen/qwen3-4b', minEscrowFlop: 0.10,
+    maxDurationSeconds: 2400, cap_gflops: 240000, maxTurns: 11,
+    endpoint: 'https://fallback10h7.example.com', calibrationActive: true,
+  });
+  const opts = { maxEscrow: 1.18, targetGn: 18_320_704,
+    maxDuration: 3600, requireCalibration: true };
+  assert.deepEqual(filterAndRankMiners([small], {
+    ...opts, minVoucherEstimate: 0.20, fallbackMinVoucherEstimate: null,
+  }), []);
+  assert.deepEqual(filterAndRankMiners([small], {
+    ...opts, minVoucherEstimate: 0.20, fallbackMinVoucherEstimate: 0.09,
+  }).map((m) => m.miner), ['5Fallback10H7']);
+});
+
+test('H8: natural prompt mode keeps targetGn and min-duration gate', () => {
+  const natural = parseSpendArgs(['--prompt-mode', 'natural',
+    '--prompt-tokens', '31000', '--turns', '40', '--min-turns', '8',
+    '--min-duration', '2400']);
+  assert.equal(natural.repeatPrompt, false);
+  assert.ok(natural.targetGn > 0, natural.targetGn);
+  assert.equal(natural.targetGn, recipeTargetGn({
+    turns: 40, minTurns: 8, promptTokens: 31000, promptMode: 'natural',
+  }));
+  assert.equal(recipeTargetGn({
+    turns: 8, promptTokens: 30000, promptMode: 'natural',
+  }), recipeTargetGn({ turns: 8, promptTokens: 30000, repeatPrompt: true }));
+  // A 1200s miner is rejected at min-duration 2400 even with no
+  // Gn target, and with the natural target.
+  for (const targetGn of [0, natural.targetGn]) {
+    assert.equal(minerAllowanceGate(
+      { cap_gflops: 500000, maxDurationSeconds: 1200 },
+      { targetGn, maxDuration: 3600, minDuration: 2400, closeMarginBlocks: 650 },
+    ).ok, false, `targetGn=${targetGn}`);
+  }
+  assert.equal(minerAllowanceGate(
+    { cap_gflops: 500000, maxDurationSeconds: 2400 },
+    { targetGn: 0, maxDuration: 3600, minDuration: 2400, closeMarginBlocks: 650 },
+  ).ok, true);
+  // End to end: the 1200s miner never enters the ranked pool
+  // under the natural recipe; the same miner at 3600s does.
+  const short = miner({
+    miner: '5Short1200', maxDurationSeconds: 1200, cap_gflops: 500000,
+    minEscrowFlop: 0.1, endpoint: 'https://short1200.example.com',
+    calibrationActive: true,
+  });
+  const filterOpts = {
+    maxEscrow: 1.18, minVoucherEstimate: 0.20,
+    fallbackMinVoucherEstimate: 0.09, targetGn: natural.targetGn,
+    maxDuration: 3600, minDuration: 2400, closeMarginBlocks: 650,
+    promptTokens: 31000, maxTurns: 40, requireCalibration: true,
+  };
+  assert.deepEqual(filterAndRankMiners([short], filterOpts), []);
+  assert.deepEqual(filterAndRankMiners(
+    [{ ...short, miner: '5Long3600', maxDurationSeconds: 3600,
+       endpoint: 'https://long3600.example.com' }], filterOpts,
+  ).map((m) => m.miner), ['5Long3600']);
+});
+
+
+test('offer indexer parsing, dedupe, and signed-offer security filter', () => {
+  assert.deepEqual(parseOfferIndexerUrls(undefined), [
+    'https://mailbox.testnet.flop.network',
+    'https://flopmesh.com',
+    'https://hayesfloptribe.com',
+  ]);
+  assert.deepEqual(parseOfferIndexerUrls(
+    'https://one.example/,http://plain.example,https://127.0.0.1,https://one.example,not-a-url'),
+  ['https://one.example']);
+  assert.deepEqual(parseOfferIndexerUrls(''), []);
+  assert.deepEqual(getConfig({ FLOP_OFFER_INDEXER_URLS: 'https://idx.example' })
+    .offerIndexerUrls, ['https://idx.example']);
+  assert.deepEqual(parseSpendArgs([
+    '--offer-indexer-urls', 'https://cli.example,https://cli.example',
+  ]).offerIndexerUrls, ['https://cli.example']);
+
+  const base = { miner: '5Miner', nonce: 7n, forward: false, precision: 2,
+    minEscrow: 3n, maxDuration: 2400n, maxTurns: 24, expiry: 1100n };
+  const signed = (offer) => ({ offer, minerSignature: new Uint8Array([1]) });
+  const deduped = dedupeSignedOffers([
+    signed(base), signed({ ...base }), signed({ ...base, nonce: 8n }),
+    signed({ ...base, miner: '5Other' }), null, {},
+  ]);
+  assert.equal(deduped.length, 3);
+
+  const match = (offer, extra = {}) => signedOfferMatches(offer, {
+    sameMiner: true, sameModel: true, precision: 2,
+    maxEscrowRaw: 5n, minDurationSeconds: 2400, minTurns: 8,
+    headBlock: 1000n, expiryBufferBlocks: 32n, ...extra,
+  });
+  assert.equal(match(base), true);
+  for (const bad of [
+    { ...base, forward: true }, { ...base, precision: 3 },
+    { ...base, minEscrow: 6n }, { ...base, maxDuration: 2399n },
+    { ...base, maxTurns: 7 }, { ...base, expiry: 1032n },
+  ]) assert.equal(match(bad), false);
+  assert.equal(match(base, { sameMiner: false }), false);
+  assert.equal(match(base, { sameModel: false }), false);
+});
+
+test('validateSessionInfoProof ready and model hash policy', () => {
+  const hash = 'ab'.repeat(32);
+  assert.equal(validateSessionInfoProof(
+    { proof: { ready: true, model_identity: { model_hash: hash } } },
+    `0x${hash.toUpperCase()}`).ok, true);
+  assert.equal(validateSessionInfoProof(
+    { ready: true, model_identity: { modelHash: hash } }, hash).ok, true);
+  assert.equal(validateSessionInfoProof(
+    { ready: false, model_identity: { model_hash: hash } }, hash).ok, false);
+  assert.equal(validateSessionInfoProof(
+    { ready: true, model_identity: { model_hash: 'cd'.repeat(32) } },
+    hash).ok, false);
+  assert.equal(validateSessionInfoProof(null, hash).ok, false);
+  assert.equal(validateSessionInfoProof({}, hash).ok, false);
+});
+
+test('audit 926e792: proof skip, fail-soft mailbox offers', () => {
+  // spend_multiturn.mjs runs main on import, so pin the candidate
+  // catch contract at source level like the farm forwarding test.
+  const spend = fs.readFileSync(
+    new URL('../spend_multiturn.mjs', import.meta.url), 'utf8');
+  // CRITICAL: a proof-rejected candidate returns null before the
+  // channel-opened STOP, and refunds its offer probe.
+  const proofGuard = spend.indexOf(
+    "if (e?.code === 'SESSION_INFO_PROOF_REJECTED')");
+  assert.ok(proofGuard > 0);
+  assert.ok(proofGuard < spend.indexOf('STOP: Channel was already opened'));
+  assert.ok(spend.includes(
+    'offerProbesUsed = Math.max(0, offerProbesUsed - 1)'));
+  // Explicit channelOpened=false (pre-open) never triggers STOP,
+  // even when the reason contains "not ready".
+  assert.ok(spend.includes(
+    'e?.channelOpened || (e?.channelOpened !== false && ' +
+    '/Channel dibuka|not ready|tidak kunjung/i.test(msg))'));
+  // HIGH: mailbox offers are fail-soft inside the parallel fetch,
+  // so one indexer error cannot cancel the other sources.
+  assert.ok(spend.includes('rt.offers(identity).catch((e) => {'));
+  assert.ok(spend.includes("debugLog('spend-mailbox-offers', e); return [];"));
 });
