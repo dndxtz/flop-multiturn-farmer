@@ -868,8 +868,58 @@ class SupervisorStateTest(unittest.TestCase):
             "nonce unconsumed past era expiry")["openTxDispatchFailed"])
         import inspect
         worker_src = inspect.getsource(self.sup.worker)
-        self.assertIn('r.get("openTxDispatchFailed")', worker_src)
+        self.assertIn("open_tx_dispatch_cooldown_miner(", worker_src)
         self.assertIn("min_cooldown_seconds=1800", worker_src)
+
+    def test_dispatch_cooldown_only_terminal_all_candidates_dead(self):
+        decide = self.sup.open_tx_dispatch_cooldown_miner
+        miner_a = "5" + "A" * 47
+        miner_b = "5" + "B" * 47
+        dead_a = {"state": "dead", "miner": miner_a}
+        # Single candidate dispatch-dead, nothing pending: cooldown.
+        self.assertEqual(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": True},
+            dead_a, None), miner_a)
+        # Multi-candidate: minerA dispatch-failed, minerB then opened
+        # and failed a channel (allMinersFailed False, journal names
+        # minerB). Must NOT shortcut: worker falls through to
+        # journal_pending / record_channel_failure + stop-loss, and
+        # minerB is not wrongly cooled as the dispatch failure.
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": False},
+            {"state": "close-unknown", "miner": miner_b}, None))
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": False},
+            dead_a, None))
+        # Startup reconcile printed dispatch-dead, then another
+        # candidate ran: same fall-through requirement.
+        r = self.sup.parse_spend(
+            "[journal] outcome=dead (tx dispatch failed on chain)\n"
+            "channel opened then cooperative close failed")
+        self.assertTrue(r["openTxDispatchFailed"])
+        self.assertFalse(r["allMinersFailed"])
+        self.assertIsNone(decide(r, dead_a, None))
+        # Pending journal (unproven open) never shortcuts.
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": True},
+            dead_a, "/tmp/journal-w0.json"))
+        # Journal not dead: miner identity is not the failed one.
+        for state in ("prepared", "confirmed", "settled", "close-unknown"):
+            self.assertIsNone(decide(
+                {"openTxDispatchFailed": True, "allMinersFailed": True},
+                {"state": state, "miner": miner_b}, None))
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": True},
+            None, None))
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": False, "allMinersFailed": True},
+            dead_a, None))
+        # Worker ordering: dispatch shortcut is evaluated with the
+        # guard, and record_channel_failure remains reachable after it.
+        import inspect
+        worker_src = inspect.getsource(self.sup.worker)
+        self.assertLess(worker_src.index("open_tx_dispatch_cooldown_miner("),
+                        worker_src.rindex("record_channel_failure("))
 
     def test_strict_flap_cooldown_skips_miner_then_expires(self):
         # Live 2026-12-25: directory pick kept flapping out of

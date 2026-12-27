@@ -1006,6 +1006,27 @@ def journal_pending(slot):
             return p
     return None
 
+def open_tx_dispatch_cooldown_miner(parsed, journal, journal_is_pending):
+    """Miner to cool down after a fee-burning dispatch failure.
+
+    Only the terminal all-candidates-failed path may take this
+    shortcut. In a multi-candidate run an earlier dispatch failure
+    can be followed by a later candidate opening (and then failing)
+    a channel; that run must fall through to journal_pending /
+    record_channel_failure (stop-loss), and the journal then names
+    the later miner, not the dispatch-failed one. Spend bans the
+    exact dispatch-failed miner itself in that case. Likewise a
+    startup-reconcile dispatch-dead journal followed by another
+    candidate must not shortcut channel-failure accounting.
+    """
+    if not (parsed.get("openTxDispatchFailed")
+            and parsed.get("allMinersFailed")
+            and not journal_is_pending):
+        return None
+    if not isinstance(journal, dict) or journal.get("state") != "dead":
+        return None
+    return journal.get("miner") or None
+
 def external_process(script, needle=None):
     """PID of a script process that is NOT a child of this supervisor
     (an orphan from a restarted supervisor). Restarting the supervisor
@@ -4647,19 +4668,23 @@ def worker(slot):
             if r.get("pendingStop"):
                 log(f"w{slot} pending-channel guard (reader lag / parallel slots full), transient retry 180s")
                 time.sleep(180); continue
-            if r.get("openTxDispatchFailed"):
+            dispatch_journal = None
+            try:
+                with open(journal_path(slot)) as jf:
+                    dispatch_journal = json.load(jf)
+            except Exception:
+                pass
+            failed_miner = open_tx_dispatch_cooldown_miner(
+                r, dispatch_journal, journal_pending(slot))
+            if failed_miner:
                 # Dispatch failure burns the fee (unlike era-expired
                 # dead txs); cool this miner at least 30 minutes so
                 # the next scan cannot immediately repeat the loss.
-                failed_miner = None
-                try:
-                    with open(journal_path(slot)) as jf:
-                        failed_miner = json.load(jf).get("miner")
-                except Exception:
-                    pass
+                # Guarded to all-candidates-failed + dead journal +
+                # nothing pending, so a later candidate's channel
+                # failure still reaches record_channel_failure.
                 cooled = record_strict_flap(
-                    [failed_miner or chosen_miner],
-                    min_cooldown_seconds=1800)
+                    [failed_miner], min_cooldown_seconds=1800)
                 log(f"w{slot} open tx dispatch failed on chain; "
                     f"cooldown>=1800s miner="
                     f"{','.join(m[:14] for m in cooled) or '?'}; "

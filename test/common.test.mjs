@@ -17,6 +17,20 @@ import {
 import { INITIAL_CONTEXT, PROMPTS, buildNaturalPrompt, estimateNaturalPromptTokens } from '../lib/dossier.mjs';
 import { enrichMinerCaps, minerCapCandidate } from '../lib/miner_caps.mjs';
 
+test('dispatch-dead miner is banned in spend; offer log names source', () => {
+  const spend = fs.readFileSync(new URL('../spend_multiturn.mjs', import.meta.url), 'utf8');
+  // Exact dispatch-failed miner banned 30m inside the dead branch,
+  // before the candidate loop can move on to another miner.
+  const deadAt = spend.indexOf("if (result.outcome === 'dead')");
+  const banAt = spend.indexOf('banMiner(target.miner, 30)', deadAt);
+  const throwAt = spend.indexOf('open tx provably dead', deadAt);
+  assert.ok(deadAt >= 0 && banAt > deadAt && throwAt > banAt);
+  assert.match(spend.slice(deadAt, throwAt),
+    /result\.reason === 'tx dispatch failed on chain'/);
+  assert.match(spend,
+    /\[offers\] live signed offer miner=\$\{target\.miner\} source=\$\{signed\.source \|\| '\?'\}/);
+});
+
 test('parseFlopToRaw / formatFlop are exact', () => {
   assert.equal(parseFlopToRaw('0.55'), 550000000000000000n);
   assert.equal(parseFlopToRaw(0.55), 550000000000000000n);

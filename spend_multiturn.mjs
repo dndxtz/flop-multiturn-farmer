@@ -571,7 +571,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     throw err;
   }
   if (signed) {
-    console.log(`[offers] live signed offer miner=${target.miner} maxTurns=${signed.offer.maxTurns} maxDuration=${signed.offer.maxDuration} minEscrow=${signed.offer.minEscrow}`);
+    console.log(`[offers] live signed offer miner=${target.miner} source=${signed.source || '?'} maxTurns=${signed.offer.maxTurns} maxDuration=${signed.offer.maxDuration} minEscrow=${signed.offer.minEscrow}`);
   }
   const forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
   if (forcePlan) {
@@ -674,6 +674,14 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     if (result.outcome === 'dead') {
       const j = readJsonSafe(JOURNAL_PATH) || {};
       atomicWriteJson(JOURNAL_PATH, { ...j, state: 'dead' });
+      if (result.reason === 'tx dispatch failed on chain') {
+        // Fee burned on-chain (e.g. OfferNonceUsed on a raced public
+        // offer). Ban the exact miner that failed dispatch now, even
+        // if the candidate loop continues to another miner: the
+        // supervisor only sees the final journal, which by then may
+        // name a different miner.
+        banMiner(target.miner, 30);
+      }
       throw new Error(`open tx provably dead (${result.reason}, tx ${prepared.txHash}, broadcasts=${result.broadcasts}); no escrow opened`);
     }
     if (result.outcome !== 'opened') {
