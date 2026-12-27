@@ -1425,7 +1425,7 @@ test('close-expiry and slow-ack outcomes penalize tier/history until coop after 
 });
 
 test('job-sized escrow: tier is ceiling, small 4b job locks 0.15', () => {
-  // Mandatory examples (adu 2026-12-25): voucher 0.1092 (12x4b),
+  // Mandatory examples (contest, 2026-12-25): voucher 0.1092 (12x4b),
   // minEscrow 0.10, cap 0.8 or 0.96 -> 0.15; minEscrow binds at 0.5.
   assert.equal(jobSizedEscrow({ voucherPotential: 0.1092, minEscrow: 0.10, effectiveCap: 0.8 }), 0.15);
   assert.equal(jobSizedEscrow({ voucherPotential: 0.1092, minEscrow: 0.10, effectiveCap: 0.96 }), 0.15);
@@ -1435,7 +1435,7 @@ test('job-sized escrow: tier is ceiling, small 4b job locks 0.15', () => {
   // End to end: ambitiouslabs-like 4b, maxTurns 12, duration 2400,
   // under a 1.18 ceiling plans 12 turns / 0.1092 / escrow 0.15.
   // Below first-pass 0.20, but the simple two-pass fallback
-  // (0.09, same scan) serves it alone: idle mints 0, adu
+  // (0.09, same scan) serves it alone: idle mints 0; the contest
   // settled this band 3/3. A 0.20 job present outranks it
   // (asserted below with floorJob).
   const amb = miner({

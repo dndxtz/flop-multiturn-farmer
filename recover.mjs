@@ -21,7 +21,9 @@ import { connectVerifiedRpc } from './lib/rpc.mjs';
 const argv = process.argv.slice(2);
 const config = getConfig();
 const RPCS = splitList(getFlagValue(argv, '--rpc') || config.rpcs.join(','));
-const READER = (getFlagValue(argv, '--reader') || config.reader).replace(/\/$/, '');
+const READERS = splitList(getFlagValue(argv, '--reader') || (config.readers || [config.reader]).join(',')).map((u) => u.replace(/\/$/, ''));
+const TIP_FLOP = Number(getFlagValue(argv, '--tip') || process.env.FLOP_OPEN_TIP_FLOP || 0.07);
+const ERA_PERIOD = Number(getFlagValue(argv, '--era') || 64);
 const KEYSTORE = expandHome(getFlagValue(argv, '--keystore') || path.join(os.homedir(), '.flop', 'keystore.json'));
 const STATUS_ONLY = argv.includes('--status');
 const FORCE = argv.includes('--force');
@@ -35,10 +37,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function openChannels(agent) {
   for (let i = 1; i <= 5; i++) {
     try {
-      const r = await fetch(`${READER}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' }, signal: AbortSignal.timeout(20_000) });
+      const reader = READERS[(i - 1) % READERS.length];
+      const r = await fetch(`${reader}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' }, signal: AbortSignal.timeout(20_000) });
       const j = await r.json();
       if (!Array.isArray(j.data)) throw new Error('unexpected reader response');
-      return j.data.filter((c) => c.status === 'open');
+      return j.data.filter((c) => ['open', 'pending_ack', 'pendingAck'].includes(c.status));
     } catch (e) {
       console.log(`   reader ${i}/5 failed (${String(e.message).slice(0, 60)})...`);
       await sleep(5000);
@@ -82,6 +85,7 @@ async function main() {
     const blockNow = (await api.query.system.number()).toNumber();
     console.log(`block now    : ${blockNow}`);
     let refunded = 0, skipped = 0, failed = 0, failClosed = 0;
+    let nextNonce = null;
 
     for (const c of chans) {
       const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
@@ -90,8 +94,9 @@ async function main() {
       const age = blockNow - ch.openedAt;
       const maxDur = ch.sla?.maxDuration; // missing stays undefined: fail-closed
       const isOpen = Boolean(ch.state && Object.prototype.hasOwnProperty.call(ch.state, 'open'));
+      const isPendingAck = Boolean(ch.state && (Object.prototype.hasOwnProperty.call(ch.state, 'pendingAck') || Object.prototype.hasOwnProperty.call(ch.state, 'pending_ack')));
       console.log(`\n${c.channelId.slice(0, 16)}…  escrow ${formatFlop(escrowRaw)} FLOP | age ${age}/${maxDur}`);
-      const tx = api.tx.computeChannel.timeout(c.channelId);
+      const tx = isPendingAck && api.tx.computeChannel.expireForceOpen ? api.tx.computeChannel.expireForceOpen(c.channelId) : api.tx.computeChannel.timeout(c.channelId);
       let estFee = 0n;
       let paymentInfoOk = true;
       try {
@@ -103,7 +108,7 @@ async function main() {
       }
 
       const decision = recoverDecision({
-        isOpen, age, maxDur, escrowRaw, feeRaw: estFee, force: FORCE,
+        isOpen: isOpen || isPendingAck, age, maxDur, escrowRaw, feeRaw: estFee + toRawBigInt(Math.round(TIP_FLOP * 1e18)), force: FORCE,
         statusOnly: STATUS_ONLY, paymentInfoOk,
       });
       if (decision.failClosed) failClosed++;
@@ -134,7 +139,9 @@ async function main() {
         let unsub;
         const finished = new Promise((r) => { done = r; });
         const finish = () => { if (!settled) { settled = true; try { unsub?.(); } catch (e) { debugLog('recover', e); } done(); } };
-        unsub = await tx.signAndSend(pair, ({ status, dispatchError, txHash }) => {
+        if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
+        const nonce = nextNonce++;
+        unsub = await tx.signAndSend(pair, { nonce, tip: BigInt(Math.round(TIP_FLOP * 1e18)), era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
           if (settled) return;
           if (dispatchError) {
             const msg = dispatchError.isModule

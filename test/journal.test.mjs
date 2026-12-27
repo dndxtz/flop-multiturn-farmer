@@ -17,6 +17,11 @@ test('journal: nonce unconsumed and finality past era -> provably dead', () => {
   assert.equal(d.outcome, 'dead');
 });
 
+test('journal: future nonce gap and finality past era -> provably dead', () => {
+  const d = journalDecision({ journal: J, txStatus: 'not_found', channelId: null, channelState: null, accountNonceNow: 6, finalizedBlock: 200 });
+  assert.equal(d.outcome, 'dead');
+});
+
 test('journal: nonce unconsumed but era not expired -> unknown', () => {
   const d = journalDecision({ journal: J, txStatus: 'not_found', channelId: null, channelState: null, accountNonceNow: 7, finalizedBlock: 120 });
   assert.equal(d.outcome, 'unknown');

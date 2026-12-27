@@ -270,8 +270,8 @@ class SupervisorStateTest(unittest.TestCase):
         tiers = (0.69, 0.96, 1.18)
         cheap_short = self._miner("mCheap", 0.45, cap=200000, max_dur=1200)
         tier, pool, skipped, floor = sel([cheap_short], tiers)
-        self.assertIsNone(tier)  # window pendek: bukan alasan tier rendah
-        # Cheap short + 1.18 long: tier naik ke 1.18, bukan terkunci murah.
+        self.assertIsNone(tier)  # short window: not a reason for a lower tier
+        # Cheap short + 1.18 long: tier rises to 1.18, not locked into the cheap tier.
         tier, pool, skipped, floor = sel(
             [cheap_short, self._miner("mLong", 1.18)], tiers)
         self.assertEqual(tier, 1.18)
@@ -1155,7 +1155,7 @@ class SupervisorStateTest(unittest.TestCase):
         # Ambitiouslabs-like 4b maxTurns12 dur2400 under 1.18
         # ceiling: planned 0.15, voucher 0.1092. Below first-pass
         # 0.20, but the 0.09 fallback serves it when nothing
-        # passes at 0.20 (adu 3/3 settled this band); idle
+        # passes at 0.20 (contest: 3/3 settled in this band); idle
         # would mint 0.
         amb = self._miner("mAmbSmall", 0.10, cap=240000, max_dur=2400)
         amb.update({"model": "qwen/qwen3-4b", "maxTurns": 12,

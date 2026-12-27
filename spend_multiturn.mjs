@@ -1183,9 +1183,10 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   }
   console.log(formatChannelWindow({ phase: 'turns-done', block: openedBlock, channel: opened }));
 
-  // Tunggu sampai allowance kalibrasi on-chain (cap * dur) BENAR-BENAR >= totalGn!
-  // PENTING: Jangan pernah panggil closeCooperative sebelum totalGn <= cap * dur,
-  // kalau terlalu cepat blockchain akan menolak settle miner!
+  // Wait until the on-chain calibration allowance (cap * dur) is
+  // TRULY >= totalGn!
+  // IMPORTANT: Never call closeCooperative before totalGn <= cap * dur;
+  // closing too early makes the chain reject the miner settle!
   console.log(`\nWaiting for finalized settlement allowance for ${turnsOk} turns (total_Gn=${totalGn})...`);
   // Allowance polling over HTTPS RPC only: WSS from this machine
   // disconnects 1006 and killed the allowance wait mid-flight
@@ -1720,7 +1721,7 @@ async function main() {
     const deferredForce = [];
     let offerProbesUsed = 0;
     const tryCandidate = async (target, { allowForce, candidatesRemaining }) => {
-      // Pre-flight HTTP ping ke endpoint miner (0 FLOP!) — langsung skip kalau 502/503/504/timeout
+      // Pre-flight HTTP ping to the miner endpoint (0 FLOP): skip immediately on 502/503/504/timeout
       try {
         const pingCtrl = new AbortController();
         const pt = setTimeout(() => pingCtrl.abort(), 6000);

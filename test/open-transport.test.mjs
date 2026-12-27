@@ -101,6 +101,20 @@ test('open transport: dead only on nonce-unconsumed past era, rebroadcast stops 
   assert.ok(submitsAtDead >= 1);
 });
 
+test('open transport: future nonce gap past era is dead', async () => {
+  const clock = fakeClock();
+  const submitters = [{ name: 'https', submit: async () => prepared.txHash }];
+  const evidence = async () => ({
+    finalizedBlock: 1200, accountNonceNow: 69, channelId: null,
+    txStatus: 'unknown',
+  });
+  const out = await broadcastSignedOpen({
+    prepared, submitters, evidence, ...clock, pollMs: 6_000, maxMs: 30_000,
+  });
+  assert.equal(out.outcome, 'dead');
+  assert.match(out.reason, /nonce unconsumed/);
+});
+
 test('open transport: nonce consumed but channel unproven stays unknown, never dead', async () => {
   const clock = fakeClock();
   const submitters = [{ name: 'https', submit: async () => prepared.txHash }];
