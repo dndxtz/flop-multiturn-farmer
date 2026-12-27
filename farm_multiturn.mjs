@@ -21,7 +21,7 @@ import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady } from '@polkadot/util-crypto';
 import {
   buildChildEnv, debugLog, expandHome, fetchVoucherTotals, formatFlop, getConfig, getPassphrase,
-  numArg, parseFlopToRaw, readJsonSafe, toRawBigInt,
+  normalizeOpenMode, numArg, parseFlopToRaw, readJsonSafe, toRawBigInt,
 } from './lib/common.mjs';
 import { channelAffordable, circuitBreakerDecision, preflightDecision } from './lib/guard.mjs';
 import { EXIT_UNKNOWN } from './lib/journal.mjs';
@@ -55,6 +55,8 @@ function parseArgs(argv) {
     maxLoss: null,
     sessionTimeout: null,
     spendStrategy: {},
+    openMode: null,
+    openModeExplicit: false,
     rpc: null, reader: null, faucet: null,
     flopmeshMiners: null, indexer: null, blacklist: null,
   };
@@ -77,6 +79,20 @@ function parseArgs(argv) {
     else if (a === '--keystore' && argv[i + 1]) opts.keystore = expandHome(argv[++i]);
     else if (a === '--key' && argv[i + 1]) opts.key = expandHome(argv[++i]);
     else if (a === '--state' && argv[i + 1]) opts.state = expandHome(argv[++i]);
+    else if (a === '--offer-only') {
+      opts.openMode = 'offer'; opts.openModeExplicit = true;
+    }
+    else if (a === '--force-open') {
+      opts.openMode = 'force'; opts.openModeExplicit = true;
+    }
+    else if (a === '--open-mode') {
+      // Never consume a following flag as the value: swallowing
+      // --dry-run here would silently turn a dry run live.
+      const value = argv[i + 1] && !argv[i + 1].startsWith('--')
+        ? argv[++i] : null;
+      opts.openMode = normalizeOpenMode(value);
+      opts.openModeExplicit = true;
+    }
     else if (a === '--fresh') opts.fresh = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--skip-preflight') opts.skipPreflight = true;
@@ -89,9 +105,14 @@ function parseArgs(argv) {
     else if (a === '--indexer' && argv[i + 1]) opts.indexer = String(argv[++i]);
     else if (a === '--blacklist' && argv[i + 1]) opts.blacklist = String(argv[++i]);
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node farm_multiturn.mjs --channels <N> --escrow <FLOP> --turns <N> --max-tokens <N> --max-fee <N> --claim-tries <N> --claim-every <N> --min-turns <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural>');
+      console.log('Usage: node farm_multiturn.mjs --channels <N> --escrow <FLOP> --turns <N> --max-tokens <N> --max-fee <N> --claim-tries <N> --claim-every <N> --min-turns <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural> [--open-mode <offer|force>] [--offer-only] [--force-open]');
       process.exit(0);
     }
+  }
+  if (opts.openModeExplicit && !opts.openMode) {
+    console.error('Invalid --open-mode value: expected offer or force. ' +
+      'Refusing to fall back to force-open.');
+    process.exit(1);
   }
   const required = ['channels', 'escrow', 'turns', 'maxTokens', 'maxFee',
     'claimTries', 'claimEvery'];
@@ -225,6 +246,7 @@ async function main() {
     '--max-tokens', String(opts.maxTokens),
     '--max-fee', String(opts.maxFee),
     ...Object.entries(opts.spendStrategy).flatMap(([flag, value]) => [flag, value]),
+    ...(opts.openMode ? ['--open-mode', opts.openMode] : []),
     ...(opts.rpc ? ['--rpc', opts.rpc] : []),
     ...(opts.reader ? ['--reader', opts.reader] : []),
     ...(opts.skipPreflight ? ['--skip-preflight'] : []),

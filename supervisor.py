@@ -1058,7 +1058,11 @@ def parse_spend(text):
         "closeFailed": "Cooperative close" in text and "failed" in text.lower(),
         "allowanceImpossible": "cannot cover total_Gn" in text,
         "allMinersFailed": "All candidate miners failed" in text,
-        "offerOnlyNoOffer": "offer-only: no matching live signed offer" in text,
+        # Match the skip line spend actually prints; the matching
+        # exception message is swallowed by its no-offer handler and
+        # never reaches stdout, so it cannot drive the cooldown.
+        "offerOnlyNoOffer": ("[offers] offer-only: skip miner=" in text
+                             or "offer-only: no matching live signed offer" in text),
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
         "endpointUnreachable": "endpoint unreachable" in text.lower(),

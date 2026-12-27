@@ -9,7 +9,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -799,8 +799,42 @@ test('liveOfferDecision defers force-open only inside probe budget', () => {
   assert.equal(resolveOpenMode({ envMode: 'force', legacyOfferOnly: true }), 'force');
   assert.equal(resolveOpenMode({ cli: 'offer', envMode: 'force' }), 'offer');
   assert.equal(resolveOpenMode({ envMode: 'bogus' }), null);
+  // Audit ac5a9da HIGH-1: the spend entry point resolves the mode
+  // through resolveSpendOpenMode, so an explicit invalid CLI value
+  // must stay null (fail-closed) instead of degrading to force, and
+  // a missing value must never swallow the next flag.
+  for (const argv of [['--open-mode', 'offeronly'],
+                      ['--open-mode', 'bogus'], ['--open-mode']]) {
+    const opts = parseSpendArgs(argv);
+    opts.openMode = resolveSpendOpenMode(opts, {});
+    assert.equal(opts.openMode, null, argv.join(' '));
+    assert.ok(missingSpendOptions(opts)
+      .includes('--open-mode <offer|force>'), argv.join(' '));
+  }
+  const dry = parseSpendArgs(['--open-mode', '--dry-run']);
+  assert.equal(dry.dryRun, true);
+  assert.equal(resolveSpendOpenMode(dry, {}), null);
+  const cliWins = parseSpendArgs(['--open-mode', 'offer']);
+  assert.equal(resolveSpendOpenMode(cliWins,
+    { FLOP_OPEN_MODE: 'force' }), 'offer');
+  assert.equal(resolveSpendOpenMode(parseSpendArgs([]),
+    { FLOP_OPEN_MODE: 'offer' }), 'offer');
+  assert.equal(resolveSpendOpenMode(parseSpendArgs([]),
+    { FLOP_OFFER_ONLY: '1' }), 'offer');
+  assert.equal(resolveSpendOpenMode(parseSpendArgs([]),
+    { FLOP_OPEN_MODE: 'bogus' }), null);
   assert.equal(liveOfferDecision({ openMode: 'offer', strict: true }), 'skip-no-offer');
   assert.equal(liveOfferDecision({ openMode: 'force', strict: true }), 'open-force');
+  // Audit ac5a9da MEDIUM: the legacy farm loop must accept and
+  // forward the open-mode flags to its spend child, and reject an
+  // invalid value instead of falling back to force-open.
+  const farm = fs.readFileSync(
+    new URL('../farm_multiturn.mjs', import.meta.url), 'utf8');
+  assert.ok(farm.includes("a === '--open-mode'"));
+  assert.ok(farm.includes("a === '--offer-only'"));
+  assert.ok(farm.includes("a === '--force-open'"));
+  assert.ok(farm.includes("'--open-mode', opts.openMode"));
+  assert.ok(farm.includes('Refusing to fall back to force-open'));
 });
 
 test('learned allowance ratio: median ranking, conservative gate, operator fallback', () => {

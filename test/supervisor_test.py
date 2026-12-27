@@ -517,8 +517,14 @@ class SupervisorStateTest(unittest.TestCase):
             {"FLOP_OPEN_MODE": "force", "FLOP_OFFER_ONLY": "1"}), "force")
         with self.assertRaises(SystemExit):
             self.sup.parse_open_mode_env({"FLOP_OPEN_MODE": "bogus"})
+        # Audit ac5a9da HIGH-2: parse the stdout line spend actually
+        # prints for a skipped candidate. The matching exception
+        # message is swallowed by spend's no-offer handler and never
+        # reaches stdout, so it must not be the only trigger.
         parsed = self.sup.parse_spend(
-            "offer-only: no matching live signed offer; no escrow opened\n"
+            "[offers] offer-only: skip miner=5Example "
+            "endpoint=https://miner.example; no matching live "
+            "signed offer, no force-open, no escrow opened\n"
             "All candidate miners failed before opening a channel")
         self.assertTrue(parsed["offerOnlyNoOffer"])
         self.assertTrue(parsed["allMinersFailed"])
