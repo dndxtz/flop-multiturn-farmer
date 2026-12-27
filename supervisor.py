@@ -698,7 +698,7 @@ def _prune_strict_flap_entries(entries, ts):
     return bool(stale)
 
 
-def record_strict_flap(miners, now_ts=None):
+def record_strict_flap(miners, now_ts=None, min_cooldown_seconds=0):
     """Persist a strict-flap cooldown, escalating repeated flaps.
 
     The cooldown must survive supervisor restarts: an in-memory-only
@@ -726,7 +726,8 @@ def record_strict_flap(miners, now_ts=None):
                     failures = 1
                 cooldown = min(
                     STRICT_FLAP_MAX_COOLDOWN_SECONDS,
-                    STRICT_FLAP_COOLDOWN_SECONDS * (2 ** (failures - 1)),
+                    max(int(min_cooldown_seconds or 0),
+                        STRICT_FLAP_COOLDOWN_SECONDS * (2 ** (failures - 1))),
                 )
                 until = ts + cooldown
                 entries[key] = {
@@ -1137,6 +1138,7 @@ def parse_spend(text):
             and "no escrow opened, no fallthrough" in text,
         "endpointUnreachable": "endpoint unreachable" in text.lower(),
         "capacityFullyReserved": "capacity reservation fully_reserved" in text,
+        "openTxDispatchFailed": "tx dispatch failed on chain" in text.lower(),
         "noMiners": "No ready miners" in text,
         # Expired-resume park evidence (2026-12-25 w0/w1: Open past
         # openedAt+maxDuration, /session/info 401 every 60s for
@@ -2759,14 +2761,14 @@ def gate_rejection_breakdown(miners, tiers, banned=(), outcomes=None,
             if int(free) < SERVING_MIN_FREE_SLOTS or \
                     int(in_progress) / max(1, int(in_progress) + int(free)) > SERVING_MAX_UTILISATION:
                 bump("headroom"); continue
-            if m.get("calibrationActive") is not True or \
-                    m.get("calibrationBlocked") or m.get("calibration_blocked"):
-                bump("calibration"); continue
             if float(m.get("minEscrowFlop", 9)) > tier:
                 bump("escrow"); continue
             if int(m.get("maxDurationSeconds", 0)) < MIN_CHANNEL_DURATION or \
                     (m.get("maxTurns") is not None and int(m.get("maxTurns")) < 4):
                 bump("duration_turns"); continue
+            if m.get("calibrationActive") is not True or \
+                    m.get("calibrationBlocked") or m.get("calibration_blocked"):
+                bump("calibration"); continue
             if escrow_target and int(m.get("maxDurationSeconds", 0)) < \
                     SLOT_ESCROW_TARGET_DURATION:
                 bump("target_duration"); continue
@@ -2861,8 +2863,11 @@ def _enrich_miner_caps(rows):
             enriched = json.loads(r.stdout)
             if isinstance(enriched, list) and enriched:
                 return enriched
-    except Exception:
-        pass
+        log(f"[miner-caps] warning: enrichment failed rc={r.returncode} "
+            f"stderr={str(r.stderr or '')[:160]!r}; rows unverified")
+    except Exception as e:
+        log(f"[miner-caps] warning: enrichment unavailable "
+            f"({type(e).__name__}: {str(e)[:160]}); rows unverified")
     return rows
 
 def finality_lag_blocks():
@@ -3342,7 +3347,7 @@ def fetch_flopscan_shadow_record(miner, base_url, timeout_seconds):
     url = f"{base_url}/api/miners/{miner}"
     try:
         result = subprocess.run(
-            ["curl", "-fsS", "-m", str(max(1, int(timeout_seconds))),
+            ["curl", "-fsS", "--retry", "2", "--retry-delay", "1", "-m", str(max(1, int(timeout_seconds))),
              "-H", "accept: application/json",
              "-H", "user-agent: flop-multiturn-farmer-shadow/1.0",
              url],
@@ -3432,7 +3437,7 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
     loaded = {}
     try:
         with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(6, len(fetch_rows))) as ex:
+                max_workers=min(2, len(fetch_rows))) as ex:
             for miner, sessions, cached, error in ex.map(load, fetch_rows):
                 loaded[miner] = {
                     "sessions": sessions, "cached": cached,
@@ -4642,6 +4647,24 @@ def worker(slot):
             if r.get("pendingStop"):
                 log(f"w{slot} pending-channel guard (reader lag / parallel slots full), transient retry 180s")
                 time.sleep(180); continue
+            if r.get("openTxDispatchFailed"):
+                # Dispatch failure burns the fee (unlike era-expired
+                # dead txs); cool this miner at least 30 minutes so
+                # the next scan cannot immediately repeat the loss.
+                failed_miner = None
+                try:
+                    with open(journal_path(slot)) as jf:
+                        failed_miner = json.load(jf).get("miner")
+                except Exception:
+                    pass
+                cooled = record_strict_flap(
+                    [failed_miner or chosen_miner],
+                    min_cooldown_seconds=1800)
+                log(f"w{slot} open tx dispatch failed on chain; "
+                    f"cooldown>=1800s miner="
+                    f"{','.join(m[:14] for m in cooled) or '?'}; "
+                    f"re-pick {SCAN_INTERVAL_SECONDS}s")
+                time.sleep(SCAN_INTERVAL_SECONDS); continue
             if r.get("strictMinerFailed") or (
                     r.get("allMinersFailed")
                     and (r.get("endpointUnreachable")

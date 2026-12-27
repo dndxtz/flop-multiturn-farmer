@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
-  adaptiveTurnPlan, dedupeSignedOffers, isPinnedTestnetGenesis, parseOfferIndexerUrls, signedOfferMatches, validateSessionInfoProof, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
+  adaptiveTurnPlan, dedupeSignedOffers, mergeSignedOffersBySource, isPinnedTestnetGenesis, parseOfferIndexerUrls, signedOfferMatches, validateSessionInfoProof, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
@@ -2047,6 +2047,14 @@ test('offer indexer parsing, dedupe, and signed-offer security filter', () => {
     signed({ ...base, miner: '5Other' }), null, {},
   ]);
   assert.equal(deduped.length, 3);
+  const merged = mergeSignedOffersBySource({
+    direct: [signed({ ...base, nonce: 9n, expiry: 1200n })],
+    mailbox: [signed({ ...base, nonce: 9n, expiry: 1300n }),
+      signed({ ...base, nonce: 10n, expiry: 1400n })],
+    indexer: [signed({ ...base, nonce: 11n, expiry: 1500n })],
+  });
+  assert.deepEqual(merged.map((x) => [x.offer.nonce, x.source]),
+    [[9n, 'direct'], [11n, 'indexer'], [10n, 'mailbox']]);
 
   const match = (offer, extra = {}) => signedOfferMatches(offer, {
     sameMiner: true, sameModel: true, precision: 2,
