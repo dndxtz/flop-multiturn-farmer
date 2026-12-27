@@ -834,6 +834,46 @@ test('claimWaitMs waits exactly Retry-After, no added jitter/backoff', async () 
   assert.equal(claimWaitMs({ retryAfterSec: 5, defaultWaitSec: 30, minWaitSec: 15 }), 15000);
 });
 
+test('claimRetryAfterSec parses delay-seconds and HTTP-date', async () => {
+  const { claimRetryAfterSec } = await import('../lib/common.mjs');
+  const now = Date.parse('2026-12-27T00:00:00Z');
+  assert.equal(claimRetryAfterSec(new Headers({ 'retry-after': '27' }), {}, now), 27);
+  assert.equal(claimRetryAfterSec(
+    new Headers({ 'retry-after': 'Sun, 27 Dec 2026 00:01:00 GMT' }), {}, now), 60);
+  assert.equal(claimRetryAfterSec(new Headers(), { retryAfterSeconds: 33 }, now), 33);
+  assert.equal(claimRetryAfterSec(
+    new Headers({ 'retry-after': 'garbage' }), { retryAfterSeconds: 21 }, now), 21);
+  assert.equal(claimRetryAfterSec(new Headers(), {}, now), 0);
+  assert.equal(claimRetryAfterSec(
+    new Headers({ 'retry-after': 'Sun, 27 Dec 2026 00:00:00 GMT' }), {}, now + 60_000), 0);
+});
+
+test('finalized claim state persists amount and settled spend', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-claim-final-'));
+  const file = path.join(dir, 'claim-state.json');
+  saveClaimState(file, { address: '5Addr', nonce: '123', attempts: 5,
+    finalized: true, amount: 10, settledSpend: 12.75 });
+  const saved = loadClaimState(file);
+  assert.equal(saved.finalized, true);
+  assert.equal(saved.amount, 10);
+  assert.equal(saved.settledSpend, 12.75);
+  // Non-finalized state never carries stale finalized metadata.
+  saveClaimState(file, { address: '5Addr', nonce: '124', attempts: 1,
+    amount: 10, settledSpend: 12.75 });
+  assert.equal(loadClaimState(file).amount, null);
+  assert.equal(loadClaimState(file).settledSpend, null);
+});
+
+test('stale receipt never rotates on unknown balance evidence', () => {
+  const old = new Date(Date.now() - 13 * 3600_000).toISOString();
+  const baseArgs = { receiptCreatedAt: old,
+    balanceBeforeRaw: '9660500000000000000', nonJson502Count: 3 };
+  assert.equal(staleReceiptDecision(
+    { ...baseArgs, balanceNowRaw: null }).rotate, false);
+  assert.equal(staleReceiptDecision(
+    { ...baseArgs, balanceNowRaw: '9660500000000000000' }).rotate, true);
+});
+
 test('background claim rides out transient /chain failures', async () => {
   const { claimChainRetryPlan } = await import('../lib/common.mjs');
   assert.deepEqual(claimChainRetryPlan({ maxDurationSec: 10800 }),

@@ -37,7 +37,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  claimChainRetryPlan, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
+  claimChainRetryPlan, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimRetryAfterSec, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
   splitList, staleReceiptDecision, toRawBigInt,
 } from './lib/common.mjs';
@@ -99,7 +99,10 @@ async function rpcBalanceRaw(address, readers) {
     const r = await readerGet(`/api/accounts/${address}`, readers);
     if (r && r.balance !== undefined) return toRawBigInt(r.balance);
   } catch (e) { debugLog('claim', e); }
-  return 0n;
+  // Unknown, not zero: a reader outage must never read as an empty
+  // balance (it fed the stale-receipt escape as "balance did not
+  // increase" and could rotate a live receipt).
+  return null;
 }
 
 async function readerGet(apiPath, readers) {
@@ -217,7 +220,7 @@ async function main() {
   const genesis = chainRes.json.genesisHash;
   const f = limRes.json?.faucet || {};
   console.log(`SS58 Address   : ${address}`);
-  console.log(`Balance before : ${formatFlop(balBefore)} FLOP`);
+  console.log(`Balance before : ${balBefore === null ? 'unknown (reader unreachable)' : `${formatFlop(balBefore)} FLOP`}`);
   console.log(`Faucet         : status=${f.status ?? '?'} · pending=${f.pendingGrants ?? '?'}`);
   if (spend) {
     console.log(`Spend settled  : ${formatFlop(toRawBigInt(spend.totalSpentRaw || 0))} FLOP (${spend.settledChannels}/${spend.channelCount} channel)`);
@@ -266,7 +269,8 @@ async function main() {
     ? (saved.receiptCreatedAt || saved.updatedAt || new Date().toISOString())
     : null;
   let balanceBeforeRaw = receipt
-    ? (saved.balanceBeforeRaw || String(balBefore)) : null;
+    ? (saved.balanceBeforeRaw ||
+       (balBefore === null ? null : String(balBefore))) : null;
   let nonJson502Count = receipt ? (saved.nonJson502Count || 0) : 0;
   let lastNonJson502At = receipt ? saved.lastNonJson502At : null;
   let lastClaimOutcome = saved?.lastClaimOutcome || null;
@@ -295,7 +299,8 @@ async function main() {
     const balanceNowRaw = await rpcBalanceRaw(address, READERS);
     const decision = staleReceiptDecision({
       receiptCreatedAt, balanceBeforeRaw,
-      balanceNowRaw: String(balanceNowRaw), nonJson502Count,
+      balanceNowRaw: balanceNowRaw === null ? null : String(balanceNowRaw),
+      nonJson502Count,
     });
     if (!decision.rotate) return false;
     const archivePath = `${opts.state}.stale-${Date.now()}.json`;
@@ -352,7 +357,7 @@ async function main() {
         return { r: { status: 0, json: { error: 'claim status receipt mismatch' }, headers: r.headers }, hadReceipt: true };
       }
       if (claimPollDecision(r.status, r.json) === 'continue') {
-        const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+        const ra = claimRetryAfterSec(r.headers, r.json);
         waitMs = claimPollWaitMs({ retryAfterSec: ra, defaultWaitSec: 3 });
         const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
         console.log(`   [claim-poll ${polls}] HTTP ${r.status} ${reason} — receipt preserved, ` +
@@ -379,13 +384,13 @@ async function main() {
     noteClaimOutcome(r);
     const decision = claimReconcileDecision(r.status, r.json);
     const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
-    const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+    const ra = claimRetryAfterSec(r.headers, r.json);
     console.log(`   [claim-reconcile] identical re-POST (same nonce, idempotent) -> HTTP ${r.status} ${reason} (${decision})` +
       (ra > 0 ? ` Retry-After ${ra}s` : ''));
     if (decision === 'pending') {
       if (r.json.receipt !== receipt) {
         receiptCreatedAt = new Date().toISOString();
-        balanceBeforeRaw = String(balBefore);
+        balanceBeforeRaw = balBefore === null ? null : String(balBefore);
         nonJson502Count = 0;
         lastNonJson502At = null;
       }
@@ -430,7 +435,7 @@ async function main() {
     }
     receipt = r.json.receipt;
     receiptCreatedAt = new Date().toISOString();
-    balanceBeforeRaw = String(balBefore);
+    balanceBeforeRaw = balBefore === null ? null : String(balBefore);
     nonJson502Count = 0;
     lastNonJson502At = null;
     persist(); // receipt durable before polling starts
@@ -455,14 +460,14 @@ async function main() {
       // Mark finalized instead of deleting: a later run must take a fresh
       // nonce, never reuse one the faucet already paid (SDK nonce is
       // per-claim; same-nonce retry is only for unknown outcomes).
-      saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, finalized: true });
+      saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, finalized: true, amount: Number(r.json.amount) || 0, settledSpend: spend ? Number(toRawBigInt(spend.totalSpentRaw || 0)) / 1e18 : null });
       const elapsedMin = ((Date.now() - startedAt) / 60000).toFixed(1);
       console.log(`\nCLAIM SUCCEEDED! +${r.json.amount} FLOP  tx=${r.json.txHash}`);
       await sleep(8000);
       const balAfter = await rpcBalanceRaw(address, READERS).catch((e) => { debugLog('claim', e); return balBefore; });
       console.log('------------------------------------------------');
-      console.log(`Balance before : ${formatFlop(balBefore)} FLOP`);
-      console.log(`Balance now    : ${formatFlop(balAfter)} FLOP (est. +${r.json.amount} FLOP)`);
+      console.log(`Balance before : ${balBefore === null ? 'unknown' : `${formatFlop(balBefore)} FLOP`}`);
+      console.log(`Balance now    : ${balAfter === null ? 'unknown' : `${formatFlop(balAfter)} FLOP`} (est. +${r.json.amount} FLOP)`);
       console.log(`Attempts       : ${busyCount}x busy in ~${elapsedMin} min (total ${attempt} reqs)`);
       console.log('Nonce          : (persisted in claim state, not logged)');
       console.log('------------------------------------------------');
@@ -500,7 +505,7 @@ async function main() {
 
     if (decision === 'rate_limited') {
       persist();
-      const ra = Number(r.headers.get('retry-after') || r.json?.retryAfterSeconds || 0);
+      const ra = claimRetryAfterSec(r.headers, r.json);
       console.error(`STOP [429] reason=${reason || 'rate_limited'} retry_after_seconds=${ra || 0}: do not retry until cooldown expires.`);
       process.exit(1);
     }
@@ -520,7 +525,7 @@ async function main() {
       console.log(`   ${reason}: nonce rotated (${decision}; values in claim state, not logged)`);
     }
     persist();
-    const ra = Number(r.headers.get('retry-after') || r.json.retryAfterSeconds || 0);
+    const ra = claimRetryAfterSec(r.headers, r.json);
     // Exactly Retry-After, no added jitter/backoff (see claimWaitMs).
     const waitMs = claimWaitMs({ retryAfterSec: ra, defaultWaitSec: opts.defaultWaitSec, minWaitSec: opts.minWait });
     console.log(`[${attempt}/${opts.maxTries}] ${r.status} ${reason} (${decision}) — waiting ${(waitMs / 1000).toFixed(1)}s` +
