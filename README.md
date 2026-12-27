@@ -113,12 +113,21 @@ export FLOP_ENDPOINT_BLACKLIST="<COMMA_SEPARATED_ENDPOINT_SUBSTRINGS>"
 export FLOP_ALLOW_UNKNOWN_HIGH_ESCROW="<0-or-1>"
 export FLOP_CLAIM_DISABLED="<0-or-1>"
 export FLOP_OPEN_MODE="<offer-or-force>"
+export FLOP_FLOPSCAN_SHADOW="<0-or-1>"
+export FLOP_FLOPSCAN_SHADOW_MIN_SAMPLE_6H="<MINIMUM_6H_SESSION_SAMPLE>"
+export FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H="<MINIMUM_6H_PAID_SESSIONS>"
+export FLOP_FLOPSCAN_SHADOW_MIN_LONG_PAID_6H="<MINIMUM_6H_LONG_PAID_SESSIONS>"
+export FLOP_FLOPSCAN_SHADOW_MAX_LOCKED_RATIO="<MAXIMUM_6H_LOCKED_RATIO_0_TO_1>"
+export FLOP_FLOPSCAN_SHADOW_MAX_BAD_END_RATIO="<MAXIMUM_6H_DROPPED_PLUS_REFUNDED_RATIO_0_TO_1>"
+export FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER="<MINIMUM_6H_MEDIAN_PAID_VOUCHER>"
 ```
 
 `FLOP_OPEN_MODE=offer` opens only against a live signed mailbox offer and
 skips candidates without one; `force` (the default) probes for a signed offer
 first and falls back to a permissionless force-open. The legacy
 `FLOP_OFFER_ONLY=1` setting maps to `offer` when `FLOP_OPEN_MODE` is unset.
+
+Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and overall 6-hour on-chain paid/long-paid/dropped/refunded/locked/open counts with median paid voucher and duration are recorded for shortlisted miners, including would-skip reasons when a threshold above is crossed. Shadow results never change gate, ranking, or picks.
 
 When a positive slot escrow target is configured, its duration and finish-tier settings are also required.
 

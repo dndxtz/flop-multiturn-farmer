@@ -355,6 +355,20 @@ def parse_flopscan_shadow_env(env):
             "FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS", 600, 60, 1800),
         "timeoutSeconds": _bounded(
             "FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS", 4, 1, 10),
+        # On-chain 6h stats thresholds. Shadow only: crossing one
+        # logs a would-skip reason, it never changes the pick.
+        "minSample6h": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MIN_SAMPLE_6H", 5, 0, 500),
+        "minPaid6h": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H", 5, 0, 500),
+        "minLongPaid6h": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MIN_LONG_PAID_6H", 3, 0, 500),
+        "maxLockedRatio": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MAX_LOCKED_RATIO", 0.5, 0, 1),
+        "maxBadEndRatio": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MAX_BAD_END_RATIO", 0.34, 0, 1),
+        "minMedianVoucher": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER", 0.10, 0, 10),
     }
 
 
@@ -3031,6 +3045,7 @@ def flopscan_shadow_sessions(record, now_ms=None, own_agent=None):
             "openedAt": opened,
             "updatedAt": _shadow_int(row.get("updatedAt")),
             "paymentStatus": payment,
+            "status": str(row.get("status") or "").lower(),
             "capZero": cap_zero,
             "end": end,
         })
@@ -3097,6 +3112,96 @@ def flopscan_shadow_summary(sessions, planned_escrow, served_agents=()):
         "typicalSample": len(done),
         "paceGnPerMin": pace,
         "paceSample": len(paces),
+    }
+
+
+def _shadow_median(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def flopscan_shadow_onchain_stats(sessions, thresholds=None):
+    """Overall 6h on-chain stats for one miner (log only).
+
+    Unlike the similar-escrow summary, this counts every recent
+    session regardless of escrow size: paid / dropped / refunded
+    ends, long paid (Gn >= FLOPSCAN_SHADOW_LONG_GN), still-locked
+    and still-open channels, and the median voucher and duration
+    of paid sessions. Voucher per paid session is
+    min(escrow, Gn * 2e-8), matching the mint formula. Crossing a
+    configurable threshold only adds a would-skip reason for the
+    shadow log; it must never affect gate, ranking, or picks.
+    A miner can look clean in the similar-escrow sample simply by
+    having no similar-escrow history (2026-12-27 dtmvycmcsd:
+    sample 0 at escrow 5, but 3 paid / 32 locked in 6h), which is
+    exactly the blind spot this evidence closes.
+    """
+    cfg = dict(FLOPSCAN_SHADOW)
+    if thresholds:
+        cfg.update(thresholds)
+    rows = list(sessions or [])
+    paid = [s for s in rows if s.get("paymentStatus") == "PAID"]
+    long_paid = [s for s in paid
+                 if (s.get("aggregateGn") or 0)
+                 >= FLOPSCAN_SHADOW_LONG_GN]
+    dropped = sum(1 for s in rows if s.get("end") == "dropped")
+    refunded = sum(1 for s in rows if s.get("end") == "refunded")
+    locked = sum(1 for s in rows
+                 if s.get("paymentStatus") == "LOCKED")
+    open_now = sum(1 for s in rows if s.get("status") == "open")
+    total = len(rows)
+    ends = len(paid) + dropped + refunded
+    vouchers = []
+    minutes = []
+    for s in paid:
+        gn = s.get("aggregateGn") or 0
+        if gn > 0:
+            escrow = (s.get("escrowRaw") or 0) / 10**18
+            vouchers.append(min(escrow, gn * 2e-8) if escrow > 0
+                            else gn * 2e-8)
+        span = ((s.get("updatedAt") or 0)
+                - (s.get("openedAt") or 0)) / 60_000
+        if span > 0:
+            minutes.append(span)
+    median_voucher = _shadow_median(vouchers)
+    median_minutes = _shadow_median(minutes)
+    locked_ratio = locked / total if total else 0.0
+    bad_end_ratio = (dropped + refunded) / ends if ends else 0.0
+    reasons = []
+    if total < cfg["minSample6h"]:
+        reasons.append("insufficient_sample_6h")
+    if len(paid) < cfg["minPaid6h"]:
+        reasons.append("low_paid_6h")
+    if len(long_paid) < cfg["minLongPaid6h"]:
+        reasons.append("low_long_paid_6h")
+    if locked_ratio > cfg["maxLockedRatio"]:
+        reasons.append("high_locked_ratio")
+    if bad_end_ratio > cfg["maxBadEndRatio"]:
+        reasons.append("high_bad_end_ratio")
+    if median_voucher is None \
+            or median_voucher < cfg["minMedianVoucher"]:
+        reasons.append("low_median_voucher")
+    return {
+        "paid6h": len(paid),
+        "longPaid6h": len(long_paid),
+        "dropped6h": dropped,
+        "refunded6h": refunded,
+        "locked6h": locked,
+        "open6h": open_now,
+        "total6h": total,
+        "lockedRatio": round(locked_ratio, 4),
+        "badEndRatio": round(bad_end_ratio, 4),
+        "medianVoucher": (round(median_voucher, 6)
+                          if median_voucher is not None else None),
+        "medianMinutes": (round(median_minutes, 1)
+                          if median_minutes is not None else None),
+        "wouldSkipOnchain": bool(reasons),
+        "wouldSkipReasons": reasons,
     }
 
 
@@ -3248,6 +3353,7 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
             continue
         summary = flopscan_shadow_summary(
             item["sessions"], planned, served)
+        onchain = flopscan_shadow_onchain_stats(item["sessions"])
         operator = str(row.get("operator") or miner).lower()
         operator_summary = _flopscan_shadow_operator_summary(
             by_operator.get(operator) or [], planned, served)
@@ -3259,7 +3365,7 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
         record = {
             "kind": "flopscan-shadow", "slot": slot, "miner": miner,
             "operator": row.get("operator"),
-            "plannedEscrow": planned, **summary,
+            "plannedEscrow": planned, **summary, **onchain,
             "wouldSkipOperator": operator_summary["wouldSkipOperator"],
             "operatorSample": operator_summary["operatorSample"],
             "operatorMiners": operator_miners,
@@ -3282,6 +3388,19 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
             f"typicalSample={summary['typicalSample']} "
             f"paceGnMin={summary['paceGnPerMin']} "
             f"paceSample={summary['paceSample']} "
+            f"onchain6h paid={onchain['paid6h']} "
+            f"longPaid={onchain['longPaid6h']} "
+            f"dropped={onchain['dropped6h']} "
+            f"refunded={onchain['refunded6h']} "
+            f"locked={onchain['locked6h']} "
+            f"open={onchain['open6h']} total={onchain['total6h']} "
+            f"lockedRatio={onchain['lockedRatio']} "
+            f"badEndRatio={onchain['badEndRatio']} "
+            f"medianVoucher={onchain['medianVoucher']} "
+            f"medianMinutes={onchain['medianMinutes']} "
+            f"wouldSkipOnchain="
+            f"{str(onchain['wouldSkipOnchain']).lower()} "
+            f"reasons={','.join(onchain['wouldSkipReasons']) or 'none'} "
             f"cached={str(item['cached']).lower()}; pick unchanged")
         try:
             metric_fn(record)

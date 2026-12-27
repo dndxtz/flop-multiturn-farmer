@@ -1817,12 +1817,27 @@ class SupervisorStateTest(unittest.TestCase):
             "baseUrl": "https://testnet.flopscan.io",
             "cacheSeconds": 600,
             "timeoutSeconds": 4,
+            "minSample6h": 5,
+            "minPaid6h": 5,
+            "minLongPaid6h": 3,
+            "maxLockedRatio": 0.5,
+            "maxBadEndRatio": 0.34,
+            "minMedianVoucher": 0.10,
         })
+        custom = parse({
+            "FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H": "10",
+            "FLOP_FLOPSCAN_SHADOW_MAX_LOCKED_RATIO": "0.25",
+        })
+        self.assertEqual(custom["minPaid6h"], 10)
+        self.assertEqual(custom["maxLockedRatio"], 0.25)
         self.assertFalse(parse({"FLOP_FLOPSCAN_SHADOW": "0"})["enabled"])
         for env in ({"FLOP_FLOPSCAN_SHADOW": "yes"},
                     {"FLOP_FLOPSCAN_URL": "ftp://example"},
                     {"FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS": "10"},
-                    {"FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS": "99"}):
+                    {"FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS": "99"},
+                    {"FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H": "-1"},
+                    {"FLOP_FLOPSCAN_SHADOW_MAX_LOCKED_RATIO": "2"},
+                    {"FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER": "x"}):
             with self.assertRaises(SystemExit, msg=str(env)):
                 parse(env)
 
@@ -1832,7 +1847,8 @@ class SupervisorStateTest(unittest.TestCase):
              "escrow": str(int(escrow * 10**18)),
              "aggregateGn": gn, "openedAt": now - age_min * 60_000,
              "updatedAt": now - age_min * 60_000 + minutes * 60_000,
-             "paymentStatus": payment, "status": "closed",
+             "paymentStatus": payment,
+             "status": "open" if payment == "LOCKED" else "closed",
              "capGflopsPerSec": cap}
             for i, (agent, escrow, gn, age_min, minutes, payment, cap)
             in enumerate(rows)]}}
@@ -1871,6 +1887,65 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(summary["paceGnPerMin"], 600_000)
         self.assertEqual(summary["paceSample"], 3)
 
+    def test_flopscan_shadow_onchain_stats_weak_vs_strong(self):
+        # Regression 2026-12-27: dtmvycmcsd had no similar-escrow
+        # sample at escrow 5, so the old shadow logged wouldSkip
+        # false while 6h on-chain was 3 paid / 31 locked. Overall
+        # 6h stats must flag that shape and clear a tora-fleet
+        # shape (many paid, minority locked).
+        sup = self.sup
+        now = 10_000_000_000
+        weak = self._shadow_record(now, [
+            ("a", 1.3, 24_000_000, 300, 70, "PAID", 14000),
+            ("b", 1.2, 100_000, 290, 70, "PAID", 14000),
+            ("c", 0.8, 12_000_000, 280, 55, "PAID", 14000),
+            ("d", 1.1, 0, 270, 30, "REFUNDED", 14000),
+        ] + [("e", 1.2, 0, 10 + i, 0, "LOCKED", 14000)
+             for i in range(31)])
+        weak_stats = sup.flopscan_shadow_onchain_stats(
+            sup.flopscan_shadow_sessions(weak, now_ms=now))
+        self.assertEqual(
+            (weak_stats["paid6h"], weak_stats["longPaid6h"],
+             weak_stats["dropped6h"], weak_stats["refunded6h"],
+             weak_stats["locked6h"], weak_stats["open6h"],
+             weak_stats["total6h"]), (3, 2, 0, 1, 31, 31, 35))
+        self.assertTrue(weak_stats["wouldSkipOnchain"])
+        self.assertEqual(weak_stats["wouldSkipReasons"], [
+            "low_paid_6h", "low_long_paid_6h", "high_locked_ratio"])
+        self.assertAlmostEqual(weak_stats["medianVoucher"], 0.24)
+        self.assertEqual(weak_stats["medianMinutes"], 70.0)
+
+        strong = self._shadow_record(now, [
+            (f"agent-{i}", 5.0, 15_000_000, 300 - i * 5, 30,
+             "PAID", 21000) for i in range(35)
+        ] + [("x", 5.0, 0, 200, 30, "REFUNDED", 21000),
+             ("y", 5.0, 0, 190, 30, "REFUNDED", 21000),
+        ] + [("z", 5.0, 0, 10 + i, 0, "LOCKED", 21000)
+             for i in range(13)])
+        strong_stats = sup.flopscan_shadow_onchain_stats(
+            sup.flopscan_shadow_sessions(strong, now_ms=now))
+        self.assertEqual(
+            (strong_stats["paid6h"], strong_stats["longPaid6h"],
+             strong_stats["refunded6h"], strong_stats["locked6h"]),
+            (35, 35, 2, 13))
+        self.assertFalse(strong_stats["wouldSkipOnchain"])
+        self.assertEqual(strong_stats["wouldSkipReasons"], [])
+        self.assertAlmostEqual(strong_stats["medianVoucher"], 0.30)
+
+        # Thresholds are configurable and shadow-only: relaxing
+        # them clears the weak miner without touching any pick.
+        relaxed = sup.flopscan_shadow_onchain_stats(
+            sup.flopscan_shadow_sessions(weak, now_ms=now),
+            thresholds={"minPaid6h": 0, "minLongPaid6h": 0,
+                        "maxLockedRatio": 1.0})
+        self.assertFalse(relaxed["wouldSkipOnchain"])
+        # Empty history is insufficient evidence, not a clean pass.
+        empty = sup.flopscan_shadow_onchain_stats([])
+        self.assertTrue(empty["wouldSkipOnchain"])
+        self.assertIn("insufficient_sample_6h",
+                      empty["wouldSkipReasons"])
+        self.assertIsNone(empty["medianVoucher"])
+
     def test_flopscan_shadow_observe_is_log_only_cached_and_fail_soft(self):
         sup = self.sup
         sup._flopscan_shadow_cache.clear()
@@ -1907,6 +1982,10 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertTrue(summaries[0]["wouldSkipMiner"])
         self.assertTrue(summaries[0]["wouldSkipOperator"])
         self.assertEqual(summaries[0]["operatorMiners"], 2)
+        self.assertIn("paid6h", summaries[0])
+        self.assertIn("wouldSkipReasons", summaries[0])
+        self.assertTrue(any("onchain6h paid=" in line
+                            and "reasons=" in line for line in logs))
         self.assertTrue(any("unavailable" in line for line in logs))
         self.assertTrue(all("pick unchanged" in line for line in logs))
         self.assertEqual(len(metrics), 1)
