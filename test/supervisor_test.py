@@ -2406,6 +2406,59 @@ class SupervisorStateTest(unittest.TestCase):
             parsed, (None, None), (None, None)))
 
 
+    def test_auto_recover_env_and_safety(self):
+        sup = self.sup
+        self.assertEqual(sup.parse_auto_recover_env({}),
+                         {"enabled": False, "intervalSeconds": 300})
+        self.assertEqual(sup.parse_auto_recover_env({
+            "FLOP_AUTO_RECOVER": "1",
+            "FLOP_AUTO_RECOVER_INTERVAL_SECONDS": "60"}),
+            {"enabled": True, "intervalSeconds": 60})
+        for env in ({"FLOP_AUTO_RECOVER": "yes"},
+                    {"FLOP_AUTO_RECOVER_INTERVAL_SECONDS": "59"},
+                    {"FLOP_AUTO_RECOVER_INTERVAL_SECONDS": "3601"},
+                    {"FLOP_AUTO_RECOVER_INTERVAL_SECONDS": "soon"}):
+            with self.assertRaises(SystemExit):
+                sup.parse_auto_recover_env(env)
+        self.assertEqual(sup.auto_recover_command(),
+                         ["node", "recover.mjs"])
+        self.assertNotIn("--force", sup.auto_recover_command())
+
+        old = sup.AUTO_RECOVER
+        try:
+            sup.AUTO_RECOVER = {"enabled": True, "intervalSeconds": 300}
+            calls = []
+            # Open pending: skip without invoking recovery.
+            self.assertEqual(sup.auto_recover_once(
+                runner=lambda cmd: calls.append(cmd),
+                pending_check=lambda: 1), "open-pending")
+            self.assertEqual(calls, [])
+            # Busy open lock: skip without invoking recovery.
+            self.assertTrue(sup.open_lock.acquire(blocking=False))
+            try:
+                self.assertEqual(sup.auto_recover_once(
+                    runner=lambda cmd: calls.append(cmd),
+                    pending_check=lambda: None), "open-lock-busy")
+            finally:
+                sup.open_lock.release()
+            self.assertEqual(calls, [])
+            # Safe tick: exact command, still no --force. The real
+            # runner feeds the passphrase through stdin and strips
+            # passphrase environment variables.
+            self.assertEqual(sup.auto_recover_once(
+                runner=lambda cmd: calls.append(cmd) or (0, "ok"),
+                pending_check=lambda: None), "ran")
+            self.assertEqual(calls, [["node", "recover.mjs"]])
+            src = open(os.path.join(os.path.dirname(__file__), "..",
+                                    "supervisor.py")).read()
+            self.assertIn('"FLOP_PASSPHRASE_STDIN": "1"', src)
+            self.assertIn('env.pop("FLOP_KPASS", None)', src)
+            self.assertIn('env.pop("TECHNOCORE_PASS", None)', src)
+        finally:
+            sup.AUTO_RECOVER = old
+
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -394,6 +394,35 @@ def parse_flopscan_shadow_env(env):
 
 FLOPSCAN_SHADOW = parse_flopscan_shadow_env(os.environ)
 
+
+def parse_auto_recover_env(env):
+    """Optional fee-checked auto-recover configuration.
+
+    Default off preserves manual recovery. Invalid values refuse
+    to start rather than silently enabling value-moving sweeps.
+    """
+    raw_enabled = str(env.get("FLOP_AUTO_RECOVER") or "0").strip()
+    if raw_enabled not in ("0", "1"):
+        raise SystemExit(
+            f"FLOP_AUTO_RECOVER must be 0 or 1, got: {raw_enabled!r}")
+    raw_interval = str(
+        env.get("FLOP_AUTO_RECOVER_INTERVAL_SECONDS") or "300").strip()
+    try:
+        interval = int(raw_interval)
+    except ValueError:
+        raise SystemExit(
+            "FLOP_AUTO_RECOVER_INTERVAL_SECONDS must be an integer "
+            f"60..3600, got: {raw_interval!r}")
+    if not 60 <= interval <= 3600:
+        raise SystemExit(
+            "FLOP_AUTO_RECOVER_INTERVAL_SECONDS must be an integer "
+            f"60..3600, got: {raw_interval!r}")
+    return {"enabled": raw_enabled == "1", "intervalSeconds": interval}
+
+
+AUTO_RECOVER = parse_auto_recover_env(os.environ)
+_auto_recover_lock = threading.Lock()
+
 TESTNET_GENESIS = (
     "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800")
 DEFAULT_RPC_URLS = (
@@ -1009,6 +1038,8 @@ def run_segment(kind, cmd, timeout):
     log(f"run {kind}: {' '.join(cmd)}")
     with open(PASSPHRASE_FILE, "rb") as pw, open(seg, "wb") as out:
         env = {**os.environ, "FLOP_PASSPHRASE_STDIN": "1"}
+        env.pop("FLOP_KPASS", None)
+        env.pop("TECHNOCORE_PASS", None)
         try:
             p = subprocess.run(cmd, cwd=REPO, stdin=pw, stdout=out,
                                stderr=subprocess.STDOUT, env=env, timeout=timeout)
@@ -4065,6 +4096,60 @@ class RepickMiner(Exception):
     """Chosen miner was taken by another slot between pick and
     open_lock; re-pick from a fresh directory, no escrow moved."""
 
+def auto_recover_command():
+    """Exact recovery command: never force, fee check stays in
+    recover.mjs (fee + tip must be below escrow)."""
+    return ["node", "recover.mjs"]
+
+
+def auto_recover_once(runner=None, lock=None, pending_check=None):
+    """Run one single-flight auto-recover sweep when safe.
+
+    The sweep must hold open_lock so its transaction can never
+    race an open/close transaction for the account nonce. If the
+    lock is busy or any slot has an unproven open, skip this tick.
+    The passphrase is fed through stdin by run_segment; it is
+    never placed in argv or the environment.
+    """
+    if not AUTO_RECOVER.get("enabled"):
+        return "disabled"
+    sweep_lock = lock or _auto_recover_lock
+    if not sweep_lock.acquire(blocking=False):
+        log("[auto-recover] skip: sweep already running")
+        return "already-running"
+    try:
+        if not open_lock.acquire(blocking=False):
+            log("[auto-recover] skip: open_lock busy")
+            return "open-lock-busy"
+        try:
+            pending = (pending_check or
+                       (lambda: other_slot_open_pending(-1)))()
+            if pending is not None:
+                log(f"[auto-recover] skip: open pending slot={pending}")
+                return "open-pending"
+            cmd = auto_recover_command()
+            log("[auto-recover] sweep start (fee-checked, no --force)")
+            if runner is not None:
+                result = runner(cmd)
+            else:
+                result = run_segment("auto-recover", cmd, timeout=900)
+            log(f"[auto-recover] sweep done result={result!r}")
+            return "ran"
+        finally:
+            open_lock.release()
+    finally:
+        sweep_lock.release()
+
+
+def auto_recover_loop():
+    while True:
+        time.sleep(AUTO_RECOVER["intervalSeconds"])
+        try:
+            auto_recover_once()
+        except Exception as e:
+            log(f"[auto-recover] sweep failed: {e}")
+
+
 def worker(slot):
     if slot in SKIP_SLOTS:
         log(f"w{slot} skipped via FLOP_SKIP_SLOTS; manual watcher owns this journal")
@@ -4718,6 +4803,8 @@ def main():
     rotate_supervisor_logs()
     log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} slotEscrowTargets={list(SLOT_ESCROW_TARGETS)} reserve={RESERVE} recipe={PROMPT_TOKENS}tok/{MIN_TURNS}-{TURNS}turn/max{MAX_TOKENS} voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
+    if AUTO_RECOVER["enabled"]:
+        threading.Thread(target=auto_recover_loop, daemon=True).start()
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in active_slots]
     for t in threads: t.start()
     for t in threads: t.join()

@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
-  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  adaptiveTurnPlan, dedupeSignedOffers, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
@@ -48,12 +48,15 @@ const { assertFeeMultiplierWithin } = cc.feeGuard;
 const { offerOpenCall, forceOpenCall } = cc.chain;
 const { assertFinalizedHeadFresh, SPEND_ERA_PERIOD } = cc.flopSubmitter;
 const { readMinerCapacity } = cc.capacityReservation;
+const { offerFromRow } = cc.offerRow;
+const { requestSessionInfoProof } = cc.peerInfo;
 
 // Endpoint config: env defaults, CLI flags override in parseArgs/main.
 const config = getConfig();
 let RPCS = config.rpcs;
 let FLOPMESH_MINERS = config.flopmeshMiners;
 let INDEXER_URL = config.indexer;
+let OFFER_INDEXER_URLS = config.offerIndexerUrls;
 let READER = config.reader;
 let READERS = config.readers;
 let FAUCET = config.faucet;
@@ -416,22 +419,94 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     console.log(`Resuming journaled channel ${resume.channelId} with persisted session seed...`);
     return continueChannel(api, pair, target, opts, rt, identity, key, hexToU8a(resume.channelId), makeRt, liveApi, wireVersion, rendered, resume.checkpoint || null);
   }
-  const mailboxOffers = await rt.offers(identity);
-  const offers = mailboxOffers.filter(({ offer }) =>
-    !offer.forward &&
-    sameSessionAccount(offer.miner, target.miner) &&
-    u8aEq(offer.modelHash, identity.modelHash) &&
-    offer.precision === identity.precision &&
-    offer.minEscrow <= maxFlop &&
-    offer.maxDuration >= rt.maxDuration &&
-    offerSupportsTurns(offer, opts.minTurns)
-  );
+  // Fresh-open session-info proof: never run on resume (the
+  // resume branch returned above), never after a journal write or
+  // open signature. A missing/unready/mismatched proof skips this
+  // candidate with zero escrow moved; transient endpoint failures
+  // use the same clear skip policy instead of crashing the loop.
+  if (!isSafeEndpoint(target.endpoint)) {
+    const err = new Error('session-info proof skipped: unsafe miner endpoint; no escrow opened');
+    err.code = 'SESSION_INFO_PROOF_REJECTED'; err.channelOpened = false; throw err;
+  }
+  try {
+    const proof = await requestSessionInfoProof(
+      target.endpoint, fetch, AbortSignal.timeout(8000));
+    const verdict = validateSessionInfoProof(proof, identity.modelHash);
+    if (!verdict.ok) throw new Error(verdict.reason);
+    console.log(`[session-info-proof] ready miner=${target.miner} modelHash matched`);
+  } catch (e) {
+    console.log(`[session-info-proof] skip miner=${target.miner}: ${String(e?.message || e).slice(0, 200)}; no escrow opened`);
+    const err = new Error(`session-info proof rejected: ${String(e?.message || e).slice(0, 200)}`);
+    err.code = 'SESSION_INFO_PROOF_REJECTED'; err.channelOpened = false; throw err;
+  }
+  // Multi-indexer discovery plus a direct miner quote. Every
+  // source is fail-soft and every returned row still passes the
+  // same signed-term filter and used-nonce check below.
+  const modelHashHex = u8aToHex(identity.modelHash);
+  const fetchIndexerOffers = async (host) => {
+    try {
+      const url = `${host}/api/session-offers?model=${encodeURIComponent(modelHashHex)}&limit=100`;
+      const response = await fetch(url, {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(8000), redirect: 'error', credentials: 'omit',
+      });
+      if (!response.ok) return [];
+      const payload = await response.json();
+      const rows = Array.isArray(payload) ? payload : payload?.data;
+      if (!Array.isArray(rows)) return [];
+      return rows.slice(0, 100).flatMap((row) => {
+        try { return [offerFromRow(row)]; } catch { return []; }
+      });
+    } catch { return []; }
+  };
+  const fetchDirectOffer = async () => {
+    if (!isSafeEndpoint(target.endpoint)) return [];
+    try {
+      const response = await fetch(`${String(target.endpoint).replace(/\/$/, '')}/session/offer`, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: '{}', signal: AbortSignal.timeout(6000),
+        redirect: 'error', credentials: 'omit',
+      });
+      if (!response.ok) return [];
+      const payload = await response.json();
+      const rows = Array.isArray(payload) ? payload
+        : Array.isArray(payload?.data) ? payload.data : [payload];
+      return rows.slice(0, 100).flatMap((row) => {
+        try { return [offerFromRow(row)]; } catch { return []; }
+      });
+    } catch { return []; }
+  };
+  const [mailboxOffers, indexerGroups, directOffers] = await Promise.all([
+    rt.offers(identity),
+    Promise.all((OFFER_INDEXER_URLS || []).map(fetchIndexerOffers)),
+    fetchDirectOffer(),
+  ]);
+  const indexerOffers = indexerGroups.flat();
+  const discoveredOffers = dedupeSignedOffers([
+    ...mailboxOffers, ...indexerOffers, ...directOffers,
+  ]);
+  console.log(`[offers] sources mailbox=${mailboxOffers.length} indexers=${indexerOffers.length} direct=${directOffers.length} deduped=${discoveredOffers.length}`);
+  let headBlock = null;
+  try {
+    const header = await api.rpc.chain.getHeader();
+    headBlock = BigInt(header.number.toString());
+  } catch (e) { debugLog('spend-offer-head', e); }
+  const offers = discoveredOffers.filter(({ offer }) => signedOfferMatches(offer, {
+    sameMiner: sameSessionAccount(offer.miner, target.miner),
+    sameModel: u8aEq(offer.modelHash, identity.modelHash),
+    precision: identity.precision,
+    maxEscrowRaw: maxFlop,
+    minDurationSeconds: rt.maxDuration,
+    minTurns: opts.minTurns,
+    headBlock,
+    expiryBufferBlocks: 32n,
+  }));
   // Directory signed_offer is an announcement (boarders12
   // advertised one, no live matching offer, force-opened
   // 2026-12-24). Log why mailbox offers did not match so the
   // next audit sees the exact filter instead of guessing.
   if (!offers.length) {
-    const mine = mailboxOffers.filter(({ offer }) =>
+    const mine = discoveredOffers.filter(({ offer }) =>
       sameSessionAccount(offer.miner, target.miner));
     const why = { forward: 0, model: 0, precision: 0, minEscrow: 0, duration: 0, turns: 0 };
     for (const { offer } of mine) {
@@ -442,7 +517,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       else if (!(offer.maxDuration >= rt.maxDuration)) why.duration++;
       else if (!offerSupportsTurns(offer, opts.minTurns)) why.turns++;
     }
-    console.log(`[offers] mailbox=${mailboxOffers.length} thisMiner=${mine.length} matching=0 rejected=${JSON.stringify(why)} wantDuration>=${rt.maxDuration} escrow=${opts.escrow} minTurns=${opts.minTurns} directorySignedOffer=${target.signed_offer === true}`);
+    console.log(`[offers] discovered=${discoveredOffers.length} thisMiner=${mine.length} matching=0 rejected=${JSON.stringify(why)} wantDuration>=${rt.maxDuration} escrow=${opts.escrow} minTurns=${opts.minTurns} directorySignedOffer=${target.signed_offer === true}`);
   }
   // Prefer newest offers (highest expiry) and check usedOfferNonces on-chain (free, 0 gas)
   offers.sort((a, b) => (b.offer.expiry > a.offer.expiry ? 1 : b.offer.expiry < a.offer.expiry ? -1 : 0));
@@ -1611,6 +1686,7 @@ async function main() {
   if (opts.reader) { READERS = splitList(opts.reader); READER = READERS[0].replace(/\/$/, ''); }
   if (opts.flopmeshMiners) FLOPMESH_MINERS = opts.flopmeshMiners;
   if (opts.indexer) INDEXER_URL = opts.indexer.replace(/\/$/, '');
+  if (opts.offerIndexerUrls) OFFER_INDEXER_URLS = opts.offerIndexerUrls;
   if (opts.blacklist) {
     BLACKLIST = new Set([...BLACKLIST, ...splitList(opts.blacklist).map((x) => x.toLowerCase())]);
   }

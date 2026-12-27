@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
-  adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
+  adaptiveTurnPlan, dedupeSignedOffers, isPinnedTestnetGenesis, parseOfferIndexerUrls, signedOfferMatches, validateSessionInfoProof, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
   adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
@@ -2020,4 +2020,61 @@ test('H8: natural prompt mode keeps targetGn and min-duration gate', () => {
     [{ ...short, miner: '5Long3600', maxDurationSeconds: 3600,
        endpoint: 'https://long3600.example.com' }], filterOpts,
   ).map((m) => m.miner), ['5Long3600']);
+});
+
+
+test('offer indexer parsing, dedupe, and signed-offer security filter', () => {
+  assert.deepEqual(parseOfferIndexerUrls(undefined), [
+    'https://mailbox.testnet.flop.network',
+    'https://flopmesh.com',
+    'https://hayesfloptribe.com',
+  ]);
+  assert.deepEqual(parseOfferIndexerUrls(
+    'https://one.example/,http://plain.example,https://127.0.0.1,https://one.example,not-a-url'),
+  ['https://one.example']);
+  assert.deepEqual(parseOfferIndexerUrls(''), []);
+  assert.deepEqual(getConfig({ FLOP_OFFER_INDEXER_URLS: 'https://idx.example' })
+    .offerIndexerUrls, ['https://idx.example']);
+  assert.deepEqual(parseSpendArgs([
+    '--offer-indexer-urls', 'https://cli.example,https://cli.example',
+  ]).offerIndexerUrls, ['https://cli.example']);
+
+  const base = { miner: '5Miner', nonce: 7n, forward: false, precision: 2,
+    minEscrow: 3n, maxDuration: 2400n, maxTurns: 24, expiry: 1100n };
+  const signed = (offer) => ({ offer, minerSignature: new Uint8Array([1]) });
+  const deduped = dedupeSignedOffers([
+    signed(base), signed({ ...base }), signed({ ...base, nonce: 8n }),
+    signed({ ...base, miner: '5Other' }), null, {},
+  ]);
+  assert.equal(deduped.length, 3);
+
+  const match = (offer, extra = {}) => signedOfferMatches(offer, {
+    sameMiner: true, sameModel: true, precision: 2,
+    maxEscrowRaw: 5n, minDurationSeconds: 2400, minTurns: 8,
+    headBlock: 1000n, expiryBufferBlocks: 32n, ...extra,
+  });
+  assert.equal(match(base), true);
+  for (const bad of [
+    { ...base, forward: true }, { ...base, precision: 3 },
+    { ...base, minEscrow: 6n }, { ...base, maxDuration: 2399n },
+    { ...base, maxTurns: 7 }, { ...base, expiry: 1032n },
+  ]) assert.equal(match(bad), false);
+  assert.equal(match(base, { sameMiner: false }), false);
+  assert.equal(match(base, { sameModel: false }), false);
+});
+
+test('validateSessionInfoProof ready and model hash policy', () => {
+  const hash = 'ab'.repeat(32);
+  assert.equal(validateSessionInfoProof(
+    { proof: { ready: true, model_identity: { model_hash: hash } } },
+    `0x${hash.toUpperCase()}`).ok, true);
+  assert.equal(validateSessionInfoProof(
+    { ready: true, model_identity: { modelHash: hash } }, hash).ok, true);
+  assert.equal(validateSessionInfoProof(
+    { ready: false, model_identity: { model_hash: hash } }, hash).ok, false);
+  assert.equal(validateSessionInfoProof(
+    { ready: true, model_identity: { model_hash: 'cd'.repeat(32) } },
+    hash).ok, false);
+  assert.equal(validateSessionInfoProof(null, hash).ok, false);
+  assert.equal(validateSessionInfoProof({}, hash).ok, false);
 });
