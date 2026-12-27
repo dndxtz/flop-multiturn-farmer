@@ -528,6 +528,18 @@ class SupervisorStateTest(unittest.TestCase):
             "All candidate miners failed before opening a channel")
         self.assertTrue(parsed["offerOnlyNoOffer"])
         self.assertTrue(parsed["allMinersFailed"])
+        # Audit 926e792 HIGH: the proof-skip line spend prints must
+        # parse so the worker cools the candidate down instead of
+        # hot-looping on it every scan.
+        parsed = self.sup.parse_spend(
+            "[session-info-proof] skip miner=5Example: miner not "
+            "ready; no escrow opened\n"
+            "All candidate miners failed before opening a channel")
+        self.assertTrue(parsed["sessionInfoProofRejected"])
+        self.assertTrue(parsed["allMinersFailed"])
+        src = open(os.path.join(os.path.dirname(__file__), "..",
+                                "supervisor.py")).read()
+        self.assertIn('or r.get("sessionInfoProofRejected")', src)
 
     def test_spend_args_carry_adaptive_turns_min_gate(self):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
@@ -2442,6 +2454,18 @@ class SupervisorStateTest(unittest.TestCase):
             finally:
                 sup.open_lock.release()
             self.assertEqual(calls, [])
+            # Audit 926e792 MEDIUM: an active open intent on any
+            # slot skips the tick even with no open pending.
+            old_intent = sup.read_open_intent
+            try:
+                sup.read_open_intent = (
+                    lambda s: {"miner": "5Example"} if s == 3 else None)
+                self.assertEqual(sup.auto_recover_once(
+                    runner=lambda cmd: calls.append(cmd),
+                    pending_check=lambda: None), "open-intent")
+            finally:
+                sup.read_open_intent = old_intent
+            self.assertEqual(calls, [])
             # Safe tick: exact command, still no --force. The real
             # runner feeds the passphrase through stdin and strips
             # passphrase environment variables.
@@ -2449,6 +2473,23 @@ class SupervisorStateTest(unittest.TestCase):
                 runner=lambda cmd: calls.append(cmd) or (0, "ok"),
                 pending_check=lambda: None), "ran")
             self.assertEqual(calls, [["node", "recover.mjs"]])
+            # Summary-only sweep log: exit code plus one line, never
+            # the full result tuple transcript.
+            logged = []
+            old_log = sup.log
+            try:
+                sup.log = logged.append
+                self.assertEqual(sup.auto_recover_once(
+                    runner=lambda cmd: (0, "line one\n"
+                                        "recovered 1 channel"),
+                    pending_check=lambda: None), "ran")
+            finally:
+                sup.log = old_log
+            done = [m for m in logged if "sweep done" in m]
+            self.assertEqual(len(done), 1)
+            self.assertIn("exit=0", done[0])
+            self.assertIn("summary=recovered 1 channel", done[0])
+            self.assertNotIn("line one", done[0])
             src = open(os.path.join(os.path.dirname(__file__), "..",
                                     "supervisor.py")).read()
             self.assertIn('"FLOP_PASSPHRASE_STDIN": "1"', src)

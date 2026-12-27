@@ -2078,3 +2078,27 @@ test('validateSessionInfoProof ready and model hash policy', () => {
   assert.equal(validateSessionInfoProof(null, hash).ok, false);
   assert.equal(validateSessionInfoProof({}, hash).ok, false);
 });
+
+test('audit 926e792: proof skip, fail-soft mailbox offers', () => {
+  // spend_multiturn.mjs runs main on import, so pin the candidate
+  // catch contract at source level like the farm forwarding test.
+  const spend = fs.readFileSync(
+    new URL('../spend_multiturn.mjs', import.meta.url), 'utf8');
+  // CRITICAL: a proof-rejected candidate returns null before the
+  // channel-opened STOP, and refunds its offer probe.
+  const proofGuard = spend.indexOf(
+    "if (e?.code === 'SESSION_INFO_PROOF_REJECTED')");
+  assert.ok(proofGuard > 0);
+  assert.ok(proofGuard < spend.indexOf('STOP: Channel was already opened'));
+  assert.ok(spend.includes(
+    'offerProbesUsed = Math.max(0, offerProbesUsed - 1)'));
+  // Explicit channelOpened=false (pre-open) never triggers STOP,
+  // even when the reason contains "not ready".
+  assert.ok(spend.includes(
+    'e?.channelOpened || (e?.channelOpened !== false && ' +
+    '/Channel dibuka|not ready|tidak kunjung/i.test(msg))'));
+  // HIGH: mailbox offers are fail-soft inside the parallel fetch,
+  // so one indexer error cannot cancel the other sources.
+  assert.ok(spend.includes('rt.offers(identity).catch((e) => {'));
+  assert.ok(spend.includes("debugLog('spend-mailbox-offers', e); return [];"));
+});

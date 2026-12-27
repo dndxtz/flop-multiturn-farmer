@@ -1128,6 +1128,11 @@ def parse_spend(text):
         # never reaches stdout, so it cannot drive the cooldown.
         "offerOnlyNoOffer": ("[offers] offer-only: skip miner=" in text
                              or "offer-only: no matching live signed offer" in text),
+        # Pre-open proof skip line spend actually prints; drives the
+        # same 10-minute candidate cooldown as offer-only no-offer
+        # so a proof-rejecting miner cannot hot-loop every scan.
+        "sessionInfoProofRejected":
+            "[session-info-proof] skip miner=" in text,
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
         "endpointUnreachable": "endpoint unreachable" in text.lower(),
@@ -4127,13 +4132,33 @@ def auto_recover_once(runner=None, lock=None, pending_check=None):
             if pending is not None:
                 log(f"[auto-recover] skip: open pending slot={pending}")
                 return "open-pending"
+            # A persisted open intent means a worker is between pick
+            # and open proof on some slot; its open transaction can
+            # still race the recovery nonce, so skip this tick.
+            intent_slot = next(
+                (s for s in range(max(8, MAX_PARALLEL))
+                 if read_open_intent(s)), None)
+            if intent_slot is not None:
+                log("[auto-recover] skip: open intent "
+                    f"slot={intent_slot}")
+                return "open-intent"
             cmd = auto_recover_command()
             log("[auto-recover] sweep start (fee-checked, no --force)")
             if runner is not None:
                 result = runner(cmd)
             else:
                 result = run_segment("auto-recover", cmd, timeout=900)
-            log(f"[auto-recover] sweep done result={result!r}")
+            # One summary line only: dumping the full result tuple
+            # floods the supervisor log with the sweep transcript.
+            if isinstance(result, tuple) and len(result) == 2:
+                exit_code, sweep_text = result
+            else:
+                exit_code, sweep_text = None, result
+            lines = [line.strip() for line in
+                     str(sweep_text).splitlines() if line.strip()]
+            summary = lines[-1][:200] if lines else ""
+            log(f"[auto-recover] sweep done exit={exit_code} "
+                f"summary={summary}")
             return "ran"
         finally:
             open_lock.release()
@@ -4621,7 +4646,8 @@ def worker(slot):
                     r.get("allMinersFailed")
                     and (r.get("endpointUnreachable")
                          or r.get("capacityFullyReserved")
-                         or r.get("offerOnlyNoOffer"))):
+                         or r.get("offerOnlyNoOffer")
+                         or r.get("sessionInfoProofRejected"))):
                 # Pick flapped out of the gate, or its endpoint was
                 # unreachable, before any signature: no escrow moved,
                 # not a channel failure. But the directory still

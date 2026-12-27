@@ -477,7 +477,11 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     } catch { return []; }
   };
   const [mailboxOffers, indexerGroups, directOffers] = await Promise.all([
-    rt.offers(identity),
+    // Fail-soft per source: a mailbox 503/timeout must not cancel
+    // the indexer and direct-quote results gathered in parallel.
+    rt.offers(identity).catch((e) => {
+      debugLog('spend-mailbox-offers', e); return [];
+    }),
     Promise.all((OFFER_INDEXER_URLS || []).map(fetchIndexerOffers)),
     fetchDirectOffer(),
   ]);
@@ -2004,6 +2008,17 @@ async function main() {
       } catch (e) {
         if (e?.code === 'FORCE_OPEN_DEFERRED') return { deferred: true };
         if (e?.code === 'NO_SIGNED_OFFER') return { noOffer: true };
+        if (e?.code === 'SESSION_INFO_PROOF_REJECTED') {
+          // Pre-open proof skip: zero escrow moved, so this must
+          // never reach the channel-opened STOP below (its reason
+          // can contain "not ready"). Refund the offer probe so a
+          // proof-rejected candidate does not burn the budget
+          // meant for live-offer discovery.
+          if (!allowForce) {
+            offerProbesUsed = Math.max(0, offerProbesUsed - 1);
+          }
+          return null;
+        }
         const msg = String(e?.message || e);
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
         if (e?.channelOpened && isMinerSessionFailure(msg)) {
@@ -2013,7 +2028,7 @@ async function main() {
           recordMinerOutcome(target, 'session-fail');
           banMiner(target.miner, 6 * 60);
         }
-        if (e?.channelOpened || /Channel dibuka|not ready|tidak kunjung/i.test(msg)) {
+        if (e?.channelOpened || (e?.channelOpened !== false && /Channel dibuka|not ready|tidak kunjung/i.test(msg))) {
           console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
           process.exit(e?.unreconciledOpen ? EXIT_UNKNOWN : 1);
         }
