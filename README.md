@@ -114,10 +114,14 @@ export FLOP_ALLOW_UNKNOWN_HIGH_ESCROW="<0-or-1>"
 export FLOP_CLAIM_DISABLED="<0-or-1>"
 export FLOP_OPEN_MODE="<offer-or-force>"
 export FLOP_FLOPSCAN_SHADOW="<0-or-1>"
+export FLOP_FLOPSCAN_GATE="<0-or-1>"
+export FLOP_FLOPSCAN_GATE_FAIL_CLOSED="<0-or-1>"
 export FLOP_FLOPSCAN_SHADOW_MIN_SAMPLE_6H="<MINIMUM_6H_SESSION_SAMPLE>"
 export FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H="<MINIMUM_6H_PAID_SESSIONS>"
 export FLOP_FLOPSCAN_SHADOW_MIN_LONG_PAID_6H="<MINIMUM_6H_LONG_PAID_SESSIONS>"
-export FLOP_FLOPSCAN_SHADOW_MAX_LOCKED_RATIO="<MAXIMUM_6H_LOCKED_RATIO_0_TO_1>"
+export FLOP_FLOPSCAN_SHADOW_MAX_STALE_LOCKED_RATIO="<MAXIMUM_6H_STALE_LOCKED_RATIO_0_TO_1>"
+export FLOP_FLOPSCAN_SHADOW_STALE_LOCKED_AGE_MINUTES="<STALE_LOCKED_AGE_MINUTES>"
+export FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES="<MAX_LAST_LONG_PAID_AGE_MINUTES_0_DISABLES>"
 export FLOP_FLOPSCAN_SHADOW_MAX_BAD_END_RATIO="<MAXIMUM_6H_DROPPED_PLUS_REFUNDED_RATIO_0_TO_1>"
 export FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER="<MINIMUM_6H_MEDIAN_PAID_VOUCHER>"
 ```
@@ -127,7 +131,7 @@ skips candidates without one; `force` (the default) probes for a signed offer
 first and falls back to a permissionless force-open. The legacy
 `FLOP_OFFER_ONLY=1` setting maps to `offer` when `FLOP_OPEN_MODE` is unset.
 
-Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and overall 6-hour on-chain paid/long-paid/dropped/refunded/locked/open counts with median paid voucher and duration are recorded for shortlisted miners, including would-skip reasons when a threshold above is crossed. Shadow results never change gate, ranking, or picks.
+Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and overall 6-hour on-chain paid/long-paid/dropped/refunded/fresh-locked/stale-locked/open counts, last long-paid age, and median paid voucher and duration are recorded for shortlisted miners, including would-skip reasons when a threshold above is crossed. Shadow results never change gate, ranking, or picks unless `FLOP_FLOPSCAN_GATE=1` is explicitly set: then shortlisted miners whose 6-hour summary crosses a threshold are filtered out before any spend spawns and cooled down, and if every candidate is rejected nothing spawns. Miners whose Flopscan record is unavailable are kept by default (fail-soft) and are rejected only with `FLOP_FLOPSCAN_GATE_FAIL_CLOSED=1`; unavailable miners are never cooled down.
 
 When a positive slot escrow target is configured, its duration and finish-tier settings are also required.
 

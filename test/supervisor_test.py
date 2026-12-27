@@ -1814,29 +1814,43 @@ class SupervisorStateTest(unittest.TestCase):
         parse = self.sup.parse_flopscan_shadow_env
         self.assertEqual(parse({}), {
             "enabled": True,
+            "gateEnabled": False,
+            "gateFailClosed": False,
             "baseUrl": "https://testnet.flopscan.io",
             "cacheSeconds": 600,
             "timeoutSeconds": 4,
             "minSample6h": 5,
             "minPaid6h": 5,
             "minLongPaid6h": 3,
-            "maxLockedRatio": 0.5,
+            "maxStaleLockedRatio": 0.34,
+            "staleLockedAgeMinutes": 90,
+            "maxLastLongPaidAgeMinutes": 120,
             "maxBadEndRatio": 0.34,
             "minMedianVoucher": 0.10,
         })
         custom = parse({
+            "FLOP_FLOPSCAN_GATE": "1",
+            "FLOP_FLOPSCAN_GATE_FAIL_CLOSED": "1",
             "FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H": "10",
-            "FLOP_FLOPSCAN_SHADOW_MAX_LOCKED_RATIO": "0.25",
+            "FLOP_FLOPSCAN_SHADOW_MAX_STALE_LOCKED_RATIO": "0.25",
+            "FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES": "0",
         })
+        self.assertTrue(custom["gateEnabled"])
+        self.assertTrue(custom["gateFailClosed"])
         self.assertEqual(custom["minPaid6h"], 10)
-        self.assertEqual(custom["maxLockedRatio"], 0.25)
+        self.assertEqual(custom["maxStaleLockedRatio"], 0.25)
+        self.assertEqual(custom["maxLastLongPaidAgeMinutes"], 0)
         self.assertFalse(parse({"FLOP_FLOPSCAN_SHADOW": "0"})["enabled"])
         for env in ({"FLOP_FLOPSCAN_SHADOW": "yes"},
+                    {"FLOP_FLOPSCAN_GATE": "yes"},
+                    {"FLOP_FLOPSCAN_GATE_FAIL_CLOSED": "2"},
                     {"FLOP_FLOPSCAN_URL": "ftp://example"},
                     {"FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS": "10"},
                     {"FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS": "99"},
                     {"FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H": "-1"},
-                    {"FLOP_FLOPSCAN_SHADOW_MAX_LOCKED_RATIO": "2"},
+                    {"FLOP_FLOPSCAN_SHADOW_MAX_STALE_LOCKED_RATIO": "2"},
+                    {"FLOP_FLOPSCAN_SHADOW_STALE_LOCKED_AGE_MINUTES": "999"},
+                    {"FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES": "-1"},
                     {"FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER": "x"}):
             with self.assertRaises(SystemExit, msg=str(env)):
                 parse(env)
@@ -1903,15 +1917,20 @@ class SupervisorStateTest(unittest.TestCase):
         ] + [("e", 1.2, 0, 10 + i, 0, "LOCKED", 14000)
              for i in range(31)])
         weak_stats = sup.flopscan_shadow_onchain_stats(
-            sup.flopscan_shadow_sessions(weak, now_ms=now))
+            sup.flopscan_shadow_sessions(weak, now_ms=now),
+            now_ms=now)
         self.assertEqual(
             (weak_stats["paid6h"], weak_stats["longPaid6h"],
              weak_stats["dropped6h"], weak_stats["refunded6h"],
              weak_stats["locked6h"], weak_stats["open6h"],
              weak_stats["total6h"]), (3, 2, 0, 1, 31, 31, 35))
         self.assertTrue(weak_stats["wouldSkipOnchain"])
+        self.assertEqual(
+            (weak_stats["freshLocked6h"],
+             weak_stats["staleLocked6h"]), (31, 0))
         self.assertEqual(weak_stats["wouldSkipReasons"], [
-            "low_paid_6h", "low_long_paid_6h", "high_locked_ratio"])
+            "low_paid_6h", "low_long_paid_6h",
+            "stale_last_long_paid"])
         self.assertAlmostEqual(weak_stats["medianVoucher"], 0.24)
         self.assertEqual(weak_stats["medianMinutes"], 70.0)
 
@@ -1923,7 +1942,8 @@ class SupervisorStateTest(unittest.TestCase):
         ] + [("z", 5.0, 0, 10 + i, 0, "LOCKED", 21000)
              for i in range(13)])
         strong_stats = sup.flopscan_shadow_onchain_stats(
-            sup.flopscan_shadow_sessions(strong, now_ms=now))
+            sup.flopscan_shadow_sessions(strong, now_ms=now),
+            now_ms=now)
         self.assertEqual(
             (strong_stats["paid6h"], strong_stats["longPaid6h"],
              strong_stats["refunded6h"], strong_stats["locked6h"]),
@@ -1937,14 +1957,187 @@ class SupervisorStateTest(unittest.TestCase):
         relaxed = sup.flopscan_shadow_onchain_stats(
             sup.flopscan_shadow_sessions(weak, now_ms=now),
             thresholds={"minPaid6h": 0, "minLongPaid6h": 0,
-                        "maxLockedRatio": 1.0})
+                        "maxStaleLockedRatio": 1.0,
+                        "maxLastLongPaidAgeMinutes": 0},
+            now_ms=now)
         self.assertFalse(relaxed["wouldSkipOnchain"])
         # Empty history is insufficient evidence, not a clean pass.
-        empty = sup.flopscan_shadow_onchain_stats([])
+        empty = sup.flopscan_shadow_onchain_stats([], now_ms=now)
         self.assertTrue(empty["wouldSkipOnchain"])
         self.assertIn("insufficient_sample_6h",
                       empty["wouldSkipReasons"])
         self.assertIsNone(empty["medianVoucher"])
+
+    def test_flopscan_shadow_onchain_stats_audit_regressions(self):
+        # Audit 2026-12-27 (b5881bd): recency, fresh-vs-stale
+        # locked, dropped double counting, threshold 0 disable.
+        sup = self.sup
+        now = 10_000_000_000
+
+        def stats(rows, thresholds=None):
+            return sup.flopscan_shadow_onchain_stats(
+                sup.flopscan_shadow_sessions(
+                    self._shadow_record(now, rows), now_ms=now),
+                thresholds=thresholds, now_ms=now)
+
+        # HIGH: paid all morning, dead for the last 2 hours. The
+        # 6h ratios still pass; only recency catches it.
+        recent_death = stats(
+            [(f"a{i}", 5.0, 15_000_000, 210 + i * 5, 30,
+              "PAID", 21000) for i in range(20)]
+            + [("z", 5.0, 0, 5 + i * 8, 0, "LOCKED", 21000)
+               for i in range(15)])
+        self.assertEqual(recent_death["lastLongPaidAgeMinutes"], 180.0)
+        self.assertTrue(recent_death["wouldSkipOnchain"])
+        self.assertEqual(recent_death["wouldSkipReasons"],
+                         ["stale_last_long_paid"])
+        # Recency threshold 0 disables the check.
+        self.assertFalse(stats(
+            [(f"a{i}", 5.0, 15_000_000, 210 + i * 5, 30,
+              "PAID", 21000) for i in range(20)]
+            + [("z", 5.0, 0, 5 + i * 8, 0, "LOCKED", 21000)
+               for i in range(15)],
+            thresholds={"maxLastLongPaidAgeMinutes": 0})
+            ["wouldSkipOnchain"])
+
+        # MEDIUM: busy healthy rig (surfai shape) with many fresh
+        # in-flight locked channels must not false-skip.
+        surfai = stats(
+            [(f"a{i}", 5.0, 15_000_000, 40 + i * 5, 30,
+              "PAID", 21000) for i in range(18)]
+            + [("d", 5.0, 0, 60, 0, "LOCKED", 0)]
+            + [("z", 5.0, 0, 5 + i, 0, "LOCKED", 21000)
+               for i in range(25)])
+        self.assertEqual(
+            (surfai["dropped6h"], surfai["locked6h"],
+             surfai["freshLocked6h"], surfai["staleLocked6h"],
+             surfai["total6h"]), (1, 25, 25, 0, 44))
+        self.assertFalse(surfai["wouldSkipOnchain"])
+
+        # MEDIUM: outcrop.vc shape; dropped rows are LOCKED on
+        # Flopscan and must not inflate locked, and only the 4
+        # stale locked count toward the zombie ratio.
+        outcrop = stats(
+            [(f"a{i}", 5.0, 15_000_000, 40 + i * 4, 30,
+              "PAID", 21000) for i in range(24)]
+            + [("d", 5.0, 0, 60 + i, 0, "LOCKED", 0)
+               for i in range(5)]
+            + [("s", 5.0, 0, 100 + i * 10, 0, "LOCKED", 21000)
+               for i in range(4)]
+            + [("z", 5.0, 0, 5 + i, 0, "LOCKED", 21000)
+               for i in range(16)])
+        self.assertEqual(
+            (outcrop["dropped6h"], outcrop["locked6h"],
+             outcrop["freshLocked6h"], outcrop["staleLocked6h"],
+             outcrop["total6h"]), (5, 20, 16, 4, 49))
+        self.assertAlmostEqual(outcrop["staleLockedRatio"], 0.0816)
+        self.assertFalse(outcrop["wouldSkipOnchain"])
+
+        # MEDIUM PoC: 5 paid + 4 dropped(cap=0, LOCKED) counts
+        # each session once.
+        double = stats(
+            [(f"a{i}", 5.0, 15_000_000, 40 + i * 5, 30,
+              "PAID", 21000) for i in range(5)]
+            + [("d", 5.0, 0, 30 + i, 0, "LOCKED", 0)
+               for i in range(4)])
+        self.assertEqual(
+            (double["paid6h"], double["dropped6h"],
+             double["locked6h"], double["total6h"]), (5, 4, 0, 9))
+
+        # Zombie shape (dtmvycmcsd): stale locked majority.
+        zombie = stats(
+            [("a", 1.3, 24_000_000, 300, 70, "PAID", 14000),
+             ("b", 1.2, 100_000, 290, 70, "PAID", 14000),
+             ("c", 0.8, 12_000_000, 280, 55, "PAID", 14000),
+             ("d", 1.1, 0, 270, 30, "REFUNDED", 14000)]
+            + [("s", 1.2, 0, 95 + i * 5, 0, "LOCKED", 14000)
+               for i in range(20)]
+            + [("z", 1.2, 0, 5 + i * 5, 0, "LOCKED", 14000)
+               for i in range(12)])
+        self.assertEqual(
+            (zombie["locked6h"], zombie["freshLocked6h"],
+             zombie["staleLocked6h"]), (32, 12, 20))
+        self.assertIn("high_stale_locked_ratio",
+                      zombie["wouldSkipReasons"])
+        self.assertIn("stale_last_long_paid",
+                      zombie["wouldSkipReasons"])
+
+        # LOW: every threshold disabled (0 / 1.0) on empty
+        # history is a clean pass, including median voucher 0.
+        disabled = sup.flopscan_shadow_onchain_stats(
+            [], thresholds={
+                "minSample6h": 0, "minPaid6h": 0,
+                "minLongPaid6h": 0, "maxStaleLockedRatio": 1.0,
+                "maxBadEndRatio": 1.0, "minMedianVoucher": 0,
+                "maxLastLongPaidAgeMinutes": 0}, now_ms=now)
+        self.assertFalse(disabled["wouldSkipOnchain"])
+        self.assertEqual(disabled["wouldSkipReasons"], [])
+
+    def test_flopscan_gate_filter_band(self):
+        # Optional hard gate: default off (log-only), fail-soft
+        # for unavailable evidence unless fail-closed opted in.
+        sup = self.sup
+        band = [{"miner": "clean-miner", "operator": "op-a"},
+                {"miner": "zombie-miner", "operator": "op-b"},
+                {"miner": "unknown-miner", "operator": "op-c"}]
+        summaries = [
+            {"miner": "clean-miner", "wouldSkipOnchain": False,
+             "wouldSkipReasons": []},
+            {"miner": "zombie-miner", "wouldSkipOnchain": True,
+             "wouldSkipReasons": ["high_stale_locked_ratio",
+                                  "stale_last_long_paid"]},
+            # unknown-miner: no summary = unavailable evidence.
+        ]
+        # Gate off: band untouched even with a would-skip miner.
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band, summaries, gate_enabled=False)
+        self.assertEqual(kept, band)
+        self.assertEqual(rejected, [])
+        # Gate on, fail-soft: zombie removed, unavailable kept.
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band, summaries, gate_enabled=True, fail_closed=False)
+        self.assertEqual([m["miner"] for m in kept],
+                         ["clean-miner", "unknown-miner"])
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["miner"], "zombie-miner")
+        self.assertFalse(rejected[0]["unavailable"])
+        self.assertIn("stale_last_long_paid", rejected[0]["reasons"])
+        # Gate on, fail-closed: unavailable also removed, flagged
+        # unavailable so the caller never cools it down.
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band, summaries, gate_enabled=True, fail_closed=True)
+        self.assertEqual([m["miner"] for m in kept], ["clean-miner"])
+        self.assertEqual(
+            [(r["miner"], r["unavailable"]) for r in rejected],
+            [("zombie-miner", False), ("unknown-miner", True)])
+        # All rejected: caller spawns nothing.
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band[:2], summaries[:1] + [
+                {"miner": "clean-miner", "wouldSkipOnchain": True,
+                 "wouldSkipReasons": ["low_paid_6h"]}],
+            gate_enabled=True, fail_closed=True)
+        self.assertEqual(kept, [])
+        self.assertEqual(len(rejected), 2)
+        # Defaults come from config: gate off unless opted in.
+        self.assertFalse(sup.FLOPSCAN_SHADOW["gateEnabled"])
+        self.assertFalse(sup.FLOPSCAN_SHADOW["gateFailClosed"])
+        kept, rejected = sup.filter_band_by_flopscan_gate(
+            band, summaries)
+        self.assertEqual(kept, band)
+        self.assertEqual(rejected, [])
+
+    def test_flopscan_gate_worker_wiring_before_spawn(self):
+        # Filter runs before pick/spawn; all-rejected spawns
+        # nothing; cooldown excludes unavailable miners.
+        import inspect
+        src = inspect.getsource(self.sup.worker)
+        self.assertLess(src.index("filter_band_by_flopscan_gate"),
+                        src.index("def run_spend"))
+        self.assertLess(src.index("filter_band_by_flopscan_gate"),
+                        src.index("pick = band[0]"))
+        self.assertIn("all candidates", src)
+        self.assertIn('if not r["unavailable"]', src)
+        self.assertIn('FLOPSCAN_SHADOW["gateEnabled"]', src)
 
     def test_flopscan_shadow_observe_is_log_only_cached_and_fail_soft(self):
         sup = self.sup
@@ -1985,6 +2178,8 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn("paid6h", summaries[0])
         self.assertIn("wouldSkipReasons", summaries[0])
         self.assertTrue(any("onchain6h paid=" in line
+                            and "staleLocked=" in line
+                            and "lastLongPaidAgeMin=" in line
                             and "reasons=" in line for line in logs))
         self.assertTrue(any("unavailable" in line for line in logs))
         self.assertTrue(all("pick unchanged" in line for line in logs))

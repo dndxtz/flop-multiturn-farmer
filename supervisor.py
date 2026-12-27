@@ -332,6 +332,17 @@ def parse_flopscan_shadow_env(env):
     if raw_enabled not in ("0", "1"):
         raise SystemExit(
             f"FLOP_FLOPSCAN_SHADOW must be 0 or 1, got: {raw_enabled!r}")
+    def _flag(name):
+        raw = str(env.get(name) or "0").strip()
+        if raw not in ("0", "1"):
+            raise SystemExit(f"{name} must be 0 or 1, got: {raw!r}")
+        return raw == "1"
+    # Optional hard gate on the shadow evidence. Default off:
+    # log-only, picks unchanged. Fail-closed (reject miners whose
+    # Flopscan record is unavailable) is a separate opt-in;
+    # default fail-soft keeps them.
+    gate_enabled = _flag("FLOP_FLOPSCAN_GATE")
+    gate_fail_closed = _flag("FLOP_FLOPSCAN_GATE_FAIL_CLOSED")
     base_url = str(env.get("FLOP_FLOPSCAN_URL")
                    or "https://testnet.flopscan.io").strip().rstrip("/")
     if not base_url.startswith(("https://", "http://")):
@@ -350,21 +361,30 @@ def parse_flopscan_shadow_env(env):
         return value
     return {
         "enabled": raw_enabled == "1",
+        "gateEnabled": gate_enabled,
+        "gateFailClosed": gate_fail_closed,
         "baseUrl": base_url,
         "cacheSeconds": _bounded(
             "FLOP_FLOPSCAN_SHADOW_CACHE_SECONDS", 600, 60, 1800),
         "timeoutSeconds": _bounded(
             "FLOP_FLOPSCAN_SHADOW_TIMEOUT_SECONDS", 4, 1, 10),
-        # On-chain 6h stats thresholds. Shadow only: crossing one
-        # logs a would-skip reason, it never changes the pick.
+        # On-chain 6h stats thresholds. Crossing one logs a
+        # would-skip reason; it changes the pick only when the
+        # optional hard gate above is explicitly enabled.
         "minSample6h": _bounded(
             "FLOP_FLOPSCAN_SHADOW_MIN_SAMPLE_6H", 5, 0, 500),
         "minPaid6h": _bounded(
             "FLOP_FLOPSCAN_SHADOW_MIN_PAID_6H", 5, 0, 500),
         "minLongPaid6h": _bounded(
             "FLOP_FLOPSCAN_SHADOW_MIN_LONG_PAID_6H", 3, 0, 500),
-        "maxLockedRatio": _bounded(
-            "FLOP_FLOPSCAN_SHADOW_MAX_LOCKED_RATIO", 0.5, 0, 1),
+        "maxStaleLockedRatio": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MAX_STALE_LOCKED_RATIO", 0.34, 0, 1),
+        "staleLockedAgeMinutes": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_STALE_LOCKED_AGE_MINUTES", 90, 0, 360),
+        # 0 disables the recency check.
+        "maxLastLongPaidAgeMinutes": _bounded(
+            "FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES",
+            120, 0, 360),
         "maxBadEndRatio": _bounded(
             "FLOP_FLOPSCAN_SHADOW_MAX_BAD_END_RATIO", 0.34, 0, 1),
         "minMedianVoucher": _bounded(
@@ -3125,7 +3145,8 @@ def _shadow_median(values):
     return (ordered[mid - 1] + ordered[mid]) / 2
 
 
-def flopscan_shadow_onchain_stats(sessions, thresholds=None):
+def flopscan_shadow_onchain_stats(sessions, thresholds=None,
+                                  now_ms=None):
     """Overall 6h on-chain stats for one miner (log only).
 
     Unlike the similar-escrow summary, this counts every recent
@@ -3140,10 +3161,23 @@ def flopscan_shadow_onchain_stats(sessions, thresholds=None):
     having no similar-escrow history (2026-12-27 dtmvycmcsd:
     sample 0 at escrow 5, but 3 paid / 32 locked in 6h), which is
     exactly the blind spot this evidence closes.
+
+    Locked channels are split by age and progress: a locked
+    channel with no Gn at or past the stale age (default 90
+    minutes, beyond any configured duration) is a zombie
+    candidate, while a younger locked channel is normal
+    in-flight work on a busy rig and must not count against the
+    miner (2026-12-27 surfai / outcrop.vc false skips). Dropped
+    sessions (cap 0) also carry paymentStatus LOCKED on Flopscan,
+    so they are excluded from locked to avoid double counting.
+    Recency matters as much as the 6h aggregate: a miner that
+    paid all morning and then died still passes every ratio, so
+    the age of the most recent long paid session is checked too.
     """
     cfg = dict(FLOPSCAN_SHADOW)
     if thresholds:
         cfg.update(thresholds)
+    now = time.time() * 1000 if now_ms is None else float(now_ms)
     rows = list(sessions or [])
     paid = [s for s in rows if s.get("paymentStatus") == "PAID"]
     long_paid = [s for s in paid
@@ -3151,11 +3185,30 @@ def flopscan_shadow_onchain_stats(sessions, thresholds=None):
                  >= FLOPSCAN_SHADOW_LONG_GN]
     dropped = sum(1 for s in rows if s.get("end") == "dropped")
     refunded = sum(1 for s in rows if s.get("end") == "refunded")
-    locked = sum(1 for s in rows
-                 if s.get("paymentStatus") == "LOCKED")
+    # Dropped (cap=0) rows are also LOCKED; count them once.
+    locked_rows = [s for s in rows
+                   if s.get("paymentStatus") == "LOCKED"
+                   and s.get("end") != "dropped"]
+    stale_locked = sum(
+        1 for s in locked_rows
+        if not (s.get("aggregateGn") or 0)
+        and (now - (s.get("openedAt") or now)) / 60_000
+        >= cfg["staleLockedAgeMinutes"])
+    fresh_locked = len(locked_rows) - stale_locked
     open_now = sum(1 for s in rows if s.get("status") == "open")
     total = len(rows)
     ends = len(paid) + dropped + refunded
+
+    def _last_paid_age_minutes(subset):
+        stamps = [max(s.get("updatedAt") or 0, s.get("openedAt") or 0)
+                  for s in subset]
+        stamps = [t for t in stamps if t > 0]
+        if not stamps:
+            return None
+        return max(0.0, (now - max(stamps)) / 60_000)
+
+    last_paid_age = _last_paid_age_minutes(paid)
+    last_long_paid_age = _last_paid_age_minutes(long_paid)
     vouchers = []
     minutes = []
     for s in paid:
@@ -3170,7 +3223,8 @@ def flopscan_shadow_onchain_stats(sessions, thresholds=None):
             minutes.append(span)
     median_voucher = _shadow_median(vouchers)
     median_minutes = _shadow_median(minutes)
-    locked_ratio = locked / total if total else 0.0
+    locked_ratio = len(locked_rows) / total if total else 0.0
+    stale_locked_ratio = stale_locked / total if total else 0.0
     bad_end_ratio = (dropped + refunded) / ends if ends else 0.0
     reasons = []
     if total < cfg["minSample6h"]:
@@ -3179,23 +3233,36 @@ def flopscan_shadow_onchain_stats(sessions, thresholds=None):
         reasons.append("low_paid_6h")
     if len(long_paid) < cfg["minLongPaid6h"]:
         reasons.append("low_long_paid_6h")
-    if locked_ratio > cfg["maxLockedRatio"]:
-        reasons.append("high_locked_ratio")
+    if stale_locked_ratio > cfg["maxStaleLockedRatio"]:
+        reasons.append("high_stale_locked_ratio")
     if bad_end_ratio > cfg["maxBadEndRatio"]:
         reasons.append("high_bad_end_ratio")
-    if median_voucher is None \
-            or median_voucher < cfg["minMedianVoucher"]:
+    if cfg["maxLastLongPaidAgeMinutes"] > 0 and (
+            last_long_paid_age is None
+            or last_long_paid_age > cfg["maxLastLongPaidAgeMinutes"]):
+        reasons.append("stale_last_long_paid")
+    if cfg["minMedianVoucher"] > 0 and (
+            median_voucher is None
+            or median_voucher < cfg["minMedianVoucher"]):
         reasons.append("low_median_voucher")
     return {
         "paid6h": len(paid),
         "longPaid6h": len(long_paid),
         "dropped6h": dropped,
         "refunded6h": refunded,
-        "locked6h": locked,
+        "locked6h": len(locked_rows),
+        "freshLocked6h": fresh_locked,
+        "staleLocked6h": stale_locked,
         "open6h": open_now,
         "total6h": total,
         "lockedRatio": round(locked_ratio, 4),
+        "staleLockedRatio": round(stale_locked_ratio, 4),
         "badEndRatio": round(bad_end_ratio, 4),
+        "lastPaidAgeMinutes": (round(last_paid_age, 1)
+                               if last_paid_age is not None else None),
+        "lastLongPaidAgeMinutes": (
+            round(last_long_paid_age, 1)
+            if last_long_paid_age is not None else None),
         "medianVoucher": (round(median_voucher, 6)
                           if median_voucher is not None else None),
         "medianMinutes": (round(median_minutes, 1)
@@ -3254,17 +3321,24 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
                             now_ms=None, fetcher=None,
                             log_fn=None, metric_fn=None,
                             escrow_target=0.0):
-    """Log shadow evidence for the shortlisted band; return summaries.
+    """Log shadow/gate evidence for the band; return summaries.
 
-    The caller ignores the return value for picking. Fetch set is the
-    band (already gate-passing, at most five) plus at most one
-    same-operator gate-passing peer per band operator, so operator
-    evidence is not just one miner. Every failure is fail-soft.
+    With the hard gate off (default) the caller ignores the
+    return value for picking. With it on, the caller filters the
+    band through filter_band_by_flopscan_gate before spawning.
+    Fetch set is the band (already gate-passing, at most five)
+    plus at most one same-operator gate-passing peer per band
+    operator, so operator evidence is not just one miner. Fetch
+    failures are fail-soft here; the gate policy decides what
+    missing evidence means.
     """
     log_fn = log_fn or log
     metric_fn = metric_fn or metric
-    if not FLOPSCAN_SHADOW["enabled"] or not band:
+    if not (FLOPSCAN_SHADOW["enabled"]
+            or FLOPSCAN_SHADOW["gateEnabled"]) or not band:
         return []
+    pick_note = ("gate evaluation" if FLOPSCAN_SHADOW["gateEnabled"]
+                 else "pick unchanged")
     now = time.time() * 1000 if now_ms is None else float(now_ms)
     outcomes = outcomes if outcomes is not None else load_miner_outcomes()
     band_rows = [dict(m) for m in band if isinstance(m, dict) and m.get("miner")]
@@ -3321,8 +3395,8 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
                     "sessions": sessions, "cached": cached,
                     "error": error}
     except Exception as e:
-        log_fn(f"[flopscan-shadow] w{slot} unavailable ({str(e)[:120]}); "
-               "pick unchanged")
+        log_fn(f"[flopscan-shadow] w{slot} unavailable "
+               f"({str(e)[:120]}); {pick_note}")
         return []
 
     served = {s["agent"] for item in loaded.values()
@@ -3349,11 +3423,12 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
             log_fn(f"[flopscan-shadow] w{slot} miner={miner} "
                    f"operator={row.get('operator')} "
                    f"plannedEscrow={planned} unavailable "
-                   f"({item.get('error') or 'no record'}); pick unchanged")
+                   f"({item.get('error') or 'no record'}); {pick_note}")
             continue
         summary = flopscan_shadow_summary(
             item["sessions"], planned, served)
-        onchain = flopscan_shadow_onchain_stats(item["sessions"])
+        onchain = flopscan_shadow_onchain_stats(
+            item["sessions"], now_ms=now)
         operator = str(row.get("operator") or miner).lower()
         operator_summary = _flopscan_shadow_operator_summary(
             by_operator.get(operator) or [], planned, served)
@@ -3393,20 +3468,80 @@ def flopscan_shadow_observe(slot, band, pool, tier, outcomes=None,
             f"dropped={onchain['dropped6h']} "
             f"refunded={onchain['refunded6h']} "
             f"locked={onchain['locked6h']} "
+            f"freshLocked={onchain['freshLocked6h']} "
+            f"staleLocked={onchain['staleLocked6h']} "
             f"open={onchain['open6h']} total={onchain['total6h']} "
             f"lockedRatio={onchain['lockedRatio']} "
+            f"staleLockedRatio={onchain['staleLockedRatio']} "
+            f"lastPaidAgeMin={onchain['lastPaidAgeMinutes']} "
+            f"lastLongPaidAgeMin={onchain['lastLongPaidAgeMinutes']} "
             f"badEndRatio={onchain['badEndRatio']} "
             f"medianVoucher={onchain['medianVoucher']} "
             f"medianMinutes={onchain['medianMinutes']} "
             f"wouldSkipOnchain="
             f"{str(onchain['wouldSkipOnchain']).lower()} "
             f"reasons={','.join(onchain['wouldSkipReasons']) or 'none'} "
-            f"cached={str(item['cached']).lower()}; pick unchanged")
+            f"cached={str(item['cached']).lower()}; {pick_note}")
         try:
             metric_fn(record)
         except Exception:
             pass
     return summaries
+
+
+def filter_band_by_flopscan_gate(band, summaries, gate_enabled=None,
+                                 fail_closed=None):
+    """Apply the optional Flopscan hard gate to a shortlisted band.
+
+    Returns (kept_rows, rejected) where rejected entries carry
+    miner/operator/reasons/unavailable. The gate is off by
+    default: shadow evidence stays log-only and the band is
+    returned unchanged. When enabled, a miner whose 6h on-chain
+    summary says wouldSkipOnchain is removed before any spend
+    process spawns. A miner with no summary (Flopscan fetch
+    failed or no record) is unavailable evidence, not a proven
+    zombie: it is kept under the default fail-soft policy and
+    removed only when fail_closed is explicitly enabled. The
+    caller cools down would-skip miners, never unavailable ones.
+    """
+    if gate_enabled is None:
+        gate_enabled = FLOPSCAN_SHADOW["gateEnabled"]
+    if fail_closed is None:
+        fail_closed = FLOPSCAN_SHADOW["gateFailClosed"]
+    rows = list(band or [])
+    if not gate_enabled:
+        return rows, []
+    by_miner = {}
+    for summary in summaries or []:
+        miner = str((summary or {}).get("miner") or "").lower()
+        if miner:
+            by_miner[miner] = summary
+    kept = []
+    rejected = []
+    for row in rows:
+        miner = str((row or {}).get("miner") or "")
+        summary = by_miner.get(miner.lower())
+        if summary is None:
+            if fail_closed:
+                rejected.append({
+                    "miner": miner,
+                    "operator": (row or {}).get("operator"),
+                    "reasons": ["flopscan_unavailable"],
+                    "unavailable": True,
+                })
+            else:
+                kept.append(row)
+        elif summary.get("wouldSkipOnchain"):
+            rejected.append({
+                "miner": miner,
+                "operator": (row or {}).get("operator"),
+                "reasons": list(summary.get("wouldSkipReasons") or []),
+                "unavailable": False,
+            })
+        else:
+            kept.append(row)
+    return kept, rejected
+
 
 def other_slot_open_pending(slot):
     """Slot whose open tx outcome is unproven (journal prepared/
@@ -4146,6 +4281,48 @@ def worker(slot):
                     log(f"w{slot} quality band exhausted / miners taken by other slots; "
                         f"rescan in {SCAN_INTERVAL_SECONDS}s")
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
+                # Flopscan evidence for the shortlisted band. With
+                # the hard gate off (default) this is log-only and
+                # the band/pick are untouched. With it on, would-
+                # skip miners are filtered out here, before any
+                # spend process spawns; unavailable evidence is
+                # kept unless fail-closed was explicitly enabled.
+                shadow_summaries = []
+                try:
+                    shadow_summaries = flopscan_shadow_observe(
+                        slot, band, pool, escrow,
+                        outcomes=load_miner_outcomes(),
+                        escrow_target=escrow_target)
+                except Exception as shadow_err:
+                    log(f"[flopscan-shadow] w{slot} unavailable "
+                        f"({str(shadow_err)[:120]}); "
+                        + ("gate evaluation"
+                           if FLOPSCAN_SHADOW["gateEnabled"]
+                           else "pick unchanged"))
+                if FLOPSCAN_SHADOW["gateEnabled"]:
+                    band, gate_rejected = \
+                        filter_band_by_flopscan_gate(
+                            band, shadow_summaries)
+                    if gate_rejected:
+                        cooled = record_strict_flap([
+                            r["miner"] for r in gate_rejected
+                            if not r["unavailable"]])
+                        log(f"[flopscan-gate] w{slot} rejected "
+                            + ", ".join(
+                                f"{r['miner'][:14]}"
+                                f"({','.join(r['reasons']) or 'would-skip'})"
+                                for r in gate_rejected)
+                            + f"; cooldown={len(cooled)} "
+                              f"kept={len(band)}")
+                    if not band:
+                        # Every candidate rejected: spawn nothing.
+                        # Would-skip miners are already cooled
+                        # down above; unavailable miners are not,
+                        # so the next scan can retry their fetch.
+                        log(f"[flopscan-gate] w{slot} all candidates "
+                            f"rejected; no spawn, rescan in "
+                            f"{SCAN_INTERVAL_SECONDS}s")
+                        time.sleep(SCAN_INTERVAL_SECONDS); continue
                 pick = band[0]
                 chosen_rows = [m for m in band if m.get("miner")]
                 chosen_candidates = [m.get("miner") for m in chosen_rows]
@@ -4182,17 +4359,6 @@ def worker(slot):
                     f"cycleNet={pick_expected.get('cycleNetEstimate', 0):.4f} "
                     f"sizedEscrow={pick_expected.get('sizedEscrow', 0):.2f} "
                     f"targetForced={pick_expected.get('targetForced', False)})")
-                # Log-only evidence for the shortlisted band. The
-                # result is deliberately ignored: shadow mode must
-                # not affect gate, ranking, band order, or the pick.
-                try:
-                    flopscan_shadow_observe(
-                        slot, band, pool, escrow,
-                        outcomes=pick_outcomes,
-                        escrow_target=escrow_target)
-                except Exception as shadow_err:
-                    log(f"[flopscan-shadow] w{slot} unavailable "
-                        f"({str(shadow_err)[:120]}); pick unchanged")
             except Exception as e:
                 # Fail closed: an unreadable directory/gate must not
                 # launch an unpinned spend that can land on another
