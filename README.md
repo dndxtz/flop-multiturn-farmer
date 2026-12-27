@@ -112,7 +112,13 @@ export FLOP_SKIP_SLOTS="<COMMA_SEPARATED_SLOTS_TO_SKIP>"
 export FLOP_ENDPOINT_BLACKLIST="<COMMA_SEPARATED_ENDPOINT_SUBSTRINGS>"
 export FLOP_ALLOW_UNKNOWN_HIGH_ESCROW="<0-or-1>"
 export FLOP_CLAIM_DISABLED="<0-or-1>"
+export FLOP_OPEN_MODE="<offer-or-force>"
 ```
+
+`FLOP_OPEN_MODE=offer` opens only against a live signed mailbox offer and
+skips candidates without one; `force` (the default) probes for a signed offer
+first and falls back to a permissionless force-open. The legacy
+`FLOP_OFFER_ONLY=1` setting maps to `offer` when `FLOP_OPEN_MODE` is unset.
 
 When a positive slot escrow target is configured, its duration and finish-tier settings are also required.
 

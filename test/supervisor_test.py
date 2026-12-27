@@ -499,6 +499,30 @@ class SupervisorStateTest(unittest.TestCase):
             {"FLOP_SLOT_ESCROW_TARGET_DURATION": "1800"},
             "FLOP_SLOT_ESCROW_TARGET_DURATION", 2400, 1800, 3600), 1800)
 
+    def test_offer_only_flag_and_repick_parse(self):
+        old_mode, old_only = self.sup.OPEN_MODE, self.sup.OFFER_ONLY
+        try:
+            self.sup.OPEN_MODE, self.sup.OFFER_ONLY = "offer", True
+            args = self.sup.spend_args(8.0)
+            self.assertEqual(args[args.index("--open-mode") + 1], "offer")
+            self.sup.OPEN_MODE, self.sup.OFFER_ONLY = "force", False
+            args = self.sup.spend_args(8.0)
+            self.assertEqual(args[args.index("--open-mode") + 1], "force")
+        finally:
+            self.sup.OPEN_MODE, self.sup.OFFER_ONLY = old_mode, old_only
+        self.assertEqual(self.sup.parse_open_mode_env({}), "force")
+        self.assertEqual(self.sup.parse_open_mode_env(
+            {"FLOP_OFFER_ONLY": "1"}), "offer")
+        self.assertEqual(self.sup.parse_open_mode_env(
+            {"FLOP_OPEN_MODE": "force", "FLOP_OFFER_ONLY": "1"}), "force")
+        with self.assertRaises(SystemExit):
+            self.sup.parse_open_mode_env({"FLOP_OPEN_MODE": "bogus"})
+        parsed = self.sup.parse_spend(
+            "offer-only: no matching live signed offer; no escrow opened\n"
+            "All candidate miners failed before opening a channel")
+        self.assertTrue(parsed["offerOnlyNoOffer"])
+        self.assertTrue(parsed["allMinersFailed"])
+
     def test_spend_args_carry_adaptive_turns_min_gate(self):
         args = self.sup.spend_args(0.69, max_turns=16, min_turns=8)
         self.assertEqual(args[args.index("--turns") + 1], "16")

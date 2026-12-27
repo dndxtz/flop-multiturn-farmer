@@ -499,6 +499,22 @@ MIN_CHANNEL_DURATION = MIN_DURATION
 UNKNOWN_MINER_MAX_ESCROW = float(os.environ.get("FLOP_UNKNOWN_MINER_MAX_ESCROW") or 0)
 ALLOW_UNKNOWN_HIGH_ESCROW = os.environ.get(
     "FLOP_ALLOW_UNKNOWN_HIGH_ESCROW", "").strip() == "1"
+def parse_open_mode_env(env):
+    """Native open mode: offer (signed offer only) or force
+    (offer-first with force-open fallback, the default). Legacy
+    FLOP_OFFER_ONLY=1 maps to offer when FLOP_OPEN_MODE is unset."""
+    raw = str(env.get("FLOP_OPEN_MODE") or "").strip().lower()
+    if raw:
+        aliases = {"offer": "offer", "offer-only": "offer",
+                   "signed": "offer", "force": "force",
+                   "force-open": "force", "fallback": "force"}
+        if raw not in aliases:
+            raise SystemExit(
+                f"FLOP_OPEN_MODE must be offer or force, got: {raw!r}")
+        return aliases[raw]
+    return "offer" if str(env.get("FLOP_OFFER_ONLY") or "").strip() == "1" else "force"
+OPEN_MODE = parse_open_mode_env(os.environ)
+OFFER_ONLY = OPEN_MODE == "offer"
 def _parse_bounded_int_env(env, name, default, low, high):
     raw = env.get(name)
     if raw is None or str(raw).strip() == "":
@@ -1042,6 +1058,7 @@ def parse_spend(text):
         "closeFailed": "Cooperative close" in text and "failed" in text.lower(),
         "allowanceImpossible": "cannot cover total_Gn" in text,
         "allMinersFailed": "All candidate miners failed" in text,
+        "offerOnlyNoOffer": "offer-only: no matching live signed offer" in text,
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
         "endpointUnreachable": "endpoint unreachable" in text.lower(),
@@ -2873,6 +2890,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             str(SLOT_ESCROW_TARGET_MIN_FINISH_TIER),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
+    args.extend(["--open-mode", OPEN_MODE])
     return args
 def journal_escrow(slot):
     """Escrow of a running/resumed channel from its own journal; the
@@ -2916,7 +2934,7 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
     best = pool[0]
     best_score = _job_efficiency(
         best, tier, outcomes, escrow_target=escrow_target)["score"]
-    band = [m for m in pool
+    band = list(pool) if OFFER_ONLY else [m for m in pool
             if best_score <= 0
             or _job_efficiency(
                 m, tier, outcomes,
@@ -2938,7 +2956,7 @@ def candidate_band_from_pool(pool, tier, slot, attempt, outcomes=None,
             continue
         seen_ops.add(op_key)
         deduped.append(m)
-    return deduped[:max(1, int(limit))]
+    return deduped[:max(1, int(limit if not OFFER_ONLY else max(limit, 8)))]
 
 def pick_from_pool(pool, tier, slot, attempt, outcomes=None, exclude=(),
                    exclude_operators=(), escrow_target=0.0):
@@ -4221,7 +4239,8 @@ def worker(slot):
             if r.get("strictMinerFailed") or (
                     r.get("allMinersFailed")
                     and (r.get("endpointUnreachable")
-                         or r.get("capacityFullyReserved"))):
+                         or r.get("capacityFullyReserved")
+                         or r.get("offerOnlyNoOffer"))):
                 # Pick flapped out of the gate, or its endpoint was
                 # unreachable, before any signature: no escrow moved,
                 # not a channel failure. But the directory still

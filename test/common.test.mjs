@@ -9,7 +9,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, isPinnedTestnetGenesis, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -782,6 +782,25 @@ test('liveOfferDecision defers force-open only inside probe budget', () => {
   assert.equal(liveOfferDecision({ probesUsed: 5, candidatesRemaining: 3 }), 'open-force');
   assert.equal(liveOfferDecision({ probesUsed: 0, candidatesRemaining: 0 }), 'open-force');
   assert.equal(liveOfferDecision({ strict: true, probesUsed: 0, candidatesRemaining: 3 }), 'open-force');
+  assert.equal(liveOfferDecision({ offerOnly: true, strict: true }), 'skip-no-offer');
+  assert.equal(liveOfferDecision({ offerOnly: true, hasSignedOffer: true }), 'open-signed');
+  assert.equal(parseSpendArgs(['--offer-only']).offerOnly, true);
+  assert.equal(parseSpendArgs([]).offerOnly, false);
+  assert.equal(parseSpendArgs([]).openMode, 'force');
+  assert.equal(parseSpendArgs(['--open-mode', 'offer']).openMode, 'offer');
+  assert.equal(parseSpendArgs(['--open-mode', 'offer']).offerOnly, true);
+  assert.equal(parseSpendArgs(['--open-mode', 'force']).offerOnly, false);
+  assert.equal(parseSpendArgs(['--force-open']).openMode, 'force');
+  assert.equal(parseSpendArgs(['--open-mode', 'bogus']).openMode, null);
+  assert.ok(missingSpendOptions(parseSpendArgs(['--open-mode', 'bogus']))
+    .includes('--open-mode <offer|force>'));
+  assert.equal(resolveOpenMode({}), 'force');
+  assert.equal(resolveOpenMode({ legacyOfferOnly: true }), 'offer');
+  assert.equal(resolveOpenMode({ envMode: 'force', legacyOfferOnly: true }), 'force');
+  assert.equal(resolveOpenMode({ cli: 'offer', envMode: 'force' }), 'offer');
+  assert.equal(resolveOpenMode({ envMode: 'bogus' }), null);
+  assert.equal(liveOfferDecision({ openMode: 'offer', strict: true }), 'skip-no-offer');
+  assert.equal(liveOfferDecision({ openMode: 'force', strict: true }), 'open-force');
 });
 
 test('learned allowance ratio: median ranking, conservative gate, operator fallback', () => {

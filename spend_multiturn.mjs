@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
-  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveOpenMode, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
@@ -460,6 +460,13 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   // No signed offer: cheap directory miners (offerOnly=false) publish
   // none; they are opened permissionlessly via forceOpen + miner
   // forceAck. offerOnly miners keep requiring a signed offer.
+  if (!signed && opts.offerOnly) {
+    console.log(`[offers] offer-only: skip miner=${target.miner} endpoint=${target.endpoint}; no matching live signed offer, no force-open, no escrow opened`);
+    const err = new Error('offer-only: no matching live signed offer; no escrow opened');
+    err.code = 'NO_SIGNED_OFFER';
+    err.channelOpened = false;
+    throw err;
+  }
   const forcePlan = signed ? null : forceOpenPlan(target, opts);
   if (!signed && !forcePlan) {
     throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.minTurns} min turns`);
@@ -475,6 +482,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     probesUsed: opts.offerProbesUsed || 0,
     candidatesRemaining: opts.offerCandidatesRemaining || 0,
     maxProbes: 5,
+    offerOnly: Boolean(opts.offerOnly), openMode: opts.openMode,
   });
   if (offerDecision === 'defer-force') {
     console.log(`[offers] defer force-open miner=${target.miner} endpoint=${target.endpoint}; probing next gated candidate for a live signed offer first (no escrow opened)`);
@@ -1582,8 +1590,14 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
 
 async function main() {
   const opts = parseSpendArgs(process.argv.slice(2));
+  opts.openMode = resolveOpenMode({
+    cli: opts.openModeExplicit ? opts.openMode : null,
+    envMode: process.env.FLOP_OPEN_MODE,
+    legacyOfferOnly: process.env.FLOP_OFFER_ONLY === '1',
+  });
+  opts.offerOnly = opts.openMode === 'offer';
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs --escrow <FLOP> --turns <N> --min-turns <N> --max-tokens <N> --max-fee <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural> [--miner SS58] [--dry-run]');
+    console.log('Usage: node spend_multiturn.mjs --escrow <FLOP> --turns <N> --min-turns <N> --max-tokens <N> --max-fee <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural> [--miner SS58] [--open-mode <offer|force>] [--dry-run]');
     process.exit(0);
   }
   const missingOptions = missingSpendOptions(opts);
@@ -1917,6 +1931,7 @@ async function main() {
         return { result: opened };
       } catch (e) {
         if (e?.code === 'FORCE_OPEN_DEFERRED') return { deferred: true };
+        if (e?.code === 'NO_SIGNED_OFFER') return { noOffer: true };
         const msg = String(e?.message || e);
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
         if (e?.channelOpened && isMinerSessionFailure(msg)) {
@@ -1935,7 +1950,7 @@ async function main() {
     };
     const candidateQueue = [...candidates];
     let signedPhaseAttempts = 0;
-    const offerProbeBudget = 5;
+    const offerProbeBudget = opts.openMode === 'offer' ? 8 : 5;
     while (!result && candidateQueue.length && offerProbesUsed < offerProbeBudget &&
            signedPhaseAttempts < 8) {
       const target = candidateQueue.shift();
@@ -1946,11 +1961,12 @@ async function main() {
       });
       if (outcome?.dryRun) return;
       if (outcome?.deferred) { deferredForce.push(target); continue; }
+      if (outcome?.noOffer) continue;
       if (outcome?.result) result = outcome.result;
     }
     // No live signed offer in the probe budget: force-open deferred
     // candidates in original gated order, then any unprobed remainder.
-    for (const target of [...deferredForce, ...candidateQueue]) {
+    for (const target of (opts.openMode === 'offer' ? [] : [...deferredForce, ...candidateQueue])) {
       if (result) break;
       const outcome = await tryCandidate(target, {
         allowForce: true, candidatesRemaining: 0,
