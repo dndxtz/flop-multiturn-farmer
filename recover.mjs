@@ -85,6 +85,7 @@ async function main() {
     const blockNow = (await api.query.system.number()).toNumber();
     console.log(`block now    : ${blockNow}`);
     let refunded = 0, skipped = 0, failed = 0, failClosed = 0;
+    let nextNonce = null;
 
     for (const c of chans) {
       const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
@@ -138,7 +139,9 @@ async function main() {
         let unsub;
         const finished = new Promise((r) => { done = r; });
         const finish = () => { if (!settled) { settled = true; try { unsub?.(); } catch (e) { debugLog('recover', e); } done(); } };
-        unsub = await tx.signAndSend(pair, { tip: BigInt(Math.round(TIP_FLOP * 1e18)), era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
+        if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
+        const nonce = nextNonce++;
+        unsub = await tx.signAndSend(pair, { nonce, tip: BigInt(Math.round(TIP_FLOP * 1e18)), era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
           if (settled) return;
           if (dispatchError) {
             const msg = dispatchError.isModule
