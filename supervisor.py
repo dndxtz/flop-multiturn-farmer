@@ -1030,6 +1030,15 @@ def parse_spend(text):
         "aggregateGnFromMint": int(verify.group(3)) if verify and verify.group(3) != "unknown" else None,
         "channelId": chan.group(1) if chan else None,
         "pendingStop": "open channels exceeds maxParallel" in text,
+        # Pre-open exits: no channel was opened and no escrow moved,
+        # so these must never count toward the channel circuit
+        # breaker (audit H12). The worker additionally requires the
+        # journal to be unchanged before treating them as pre-open.
+        "preflightStop": "STOP [preflight]" in text,
+        "feeCeilingStop": bool(re.search(
+            r"Fee multiplier [\d.]+x exceeds ceiling", text)),
+        "lowBalanceStop": bool(re.search(
+            r"Balance [\d.]+ FLOP is insufficient for", text)),
         "closeFailed": "Cooperative close" in text and "failed" in text.lower(),
         "allowanceImpossible": "cannot cover total_Gn" in text,
         "allMinersFailed": "All candidate miners failed" in text,
@@ -1243,10 +1252,137 @@ def settled_spend_total():
     return None
 
 
+def _claim_state_record():
+    """Persisted claim worker state, or None when unreadable."""
+    try:
+        with open(f"{FLOP_DIR}/claim-state.json") as f:
+            claim = json.load(f)
+        return claim if isinstance(claim, dict) else None
+    except Exception:
+        return None
+
+def _finite_nonnegative(value):
+    try:
+        number = float(value)
+    except Exception:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+def claim_baseline_after_success(startup_settled, live_settled,
+                                 previous_baseline=None):
+    """Settled-spend baseline after a paid claim (audit H2).
+
+    The claim segment log prints the settled total read at claim
+    startup, which can be hours stale by the time a background
+    claim pays while workers keep settling. Taking that stale
+    figure as the new baseline re-counts already-claimed settled
+    escrow and triggers a duplicate refill claim. The baseline is
+    therefore the maximum of every proven figure available; when
+    neither the log nor the live reader proves a total, the
+    previous baseline is kept rather than guessed.
+    """
+    candidates = [value for value in (
+        _finite_nonnegative(startup_settled),
+        _finite_nonnegative(live_settled)) if value is not None]
+    if not candidates:
+        return _finite_nonnegative(previous_baseline)
+    return max(candidates)
+
+def claim_rejected_pause_seconds(text):
+    """Supervisor pause for a definitive faucet REJECTED (audit M4).
+
+    A non-429 rejection is not transient: retrying every five
+    minutes only spams the faucet and risks a 429 budget pause.
+    Cooldown rejections pause for a day; other definitive
+    rejections pause for an hour before the next claim session.
+    """
+    text = str(text or "")
+    if "REJECTED" not in text:
+        return 0
+    if re.search(r"cooldown", text, re.I):
+        return 24 * 3600
+    return 3600
+
+def reconcile_finalized_claim(st):
+    """Record a claim that paid outside this supervisor (audit H1).
+
+    The claim worker persists finalized amount/settledSpend/nonce
+    metadata. An orphan or manual claim can pay while the
+    supervisor is restarting; without reconciliation the restarted
+    supervisor keeps the old baseline and claim history and starts
+    a duplicate claim for the same settled escrow. Deduplication
+    is by claim nonce (persisted in the history and as
+    lastClaimNonce); a finalized record at or before the last
+    recorded claim is the legacy already-recorded case and only
+    stamps its nonce. A record for another address, or with
+    unproven amount/settled figures, is never recorded.
+    """
+    claim = _claim_state_record()
+    if not claim or not claim.get("finalized"):
+        return st
+    if claim.get("address") and ADDR and claim["address"] != ADDR:
+        return st
+    nonce = claim.get("nonce")
+    nonce = None if nonce is None else str(nonce)
+    history = [c for c in st.get("claimHistory") or []
+               if isinstance(c, dict)]
+    if nonce is not None and (
+            str(st.get("lastClaimNonce")) == nonce
+            or any(str(c.get("nonce")) == nonce for c in history)):
+        return st
+    try:
+        updated = datetime.fromisoformat(
+            str(claim.get("updatedAt")).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        try:
+            updated = os.path.getmtime(f"{FLOP_DIR}/claim-state.json")
+        except Exception:
+            return st
+    if updated <= float(st.get("lastClaimAt") or 0) + 60:
+        # Already recorded by the normal completion path before
+        # nonce stamping existed; stamp the nonce so a later
+        # restart cannot record the same claim twice.
+        if nonce is not None and st.get("lastClaimNonce") is None:
+            st["lastClaimNonce"] = nonce
+            save_state(st)
+        return st
+    amount = _finite_nonnegative(claim.get("amount"))
+    settled = _finite_nonnegative(claim.get("settledSpend"))
+    live = settled_spend_total()
+    baseline = claim_baseline_after_success(
+        settled, live, st.get("settledTotalAtLastClaim"))
+    if amount is None or baseline is None:
+        return st
+    # The baseline never moves backwards: a stale settledSpend
+    # from claim startup must not re-open already-claimed escrow.
+    previous = _finite_nonnegative(st.get("settledTotalAtLastClaim"))
+    if previous is not None:
+        baseline = max(baseline, previous)
+    st["claimsOk"] = st.get("claimsOk", 0) + 1
+    st["claimRetry"] = False
+    st["lastClaimAt"] = updated
+    st["lastClaimAmount"] = amount
+    if nonce is not None:
+        st["lastClaimNonce"] = nonce
+    st["settledTotalAtLastClaim"] = baseline
+    hist = [c for c in history
+            if updated - float(c.get("at") or 0) < 86400]
+    if amount:
+        entry = {"at": updated, "amount": amount}
+        if nonce is not None:
+            entry["nonce"] = nonce
+        hist.append(entry)
+    st["claimHistory"] = hist
+    save_state(st)
+    log(f"claim reconciled after restart amount={amount} "
+        f"settledBaseline={baseline:.4f}")
+    return st
+
 def refill_state(st=None, now=None):
     """Expected refill from state baseline: settled total at last
     successful claim + claim amounts inside rolling 24h."""
     st = st if st is not None else load_state()
+    st = reconcile_finalized_claim(st)
     now = now if now is not None else time.time()
     total = settled_spend_total()
     baseline = st.get("settledTotalAtLastClaim")
@@ -1518,22 +1654,40 @@ def _claim_now_locked(reason, escrow=None):
             amount = float(m.group(1)) if m else 0
             st["lastClaimAt"] = time.time()
             st["lastClaimAmount"] = amount
+            claim_record = _claim_state_record() or {}
+            claim_nonce = claim_record.get("nonce") \
+                if claim_record.get("finalized") else None
+            if claim_nonce is not None:
+                st["lastClaimNonce"] = str(claim_nonce)
             hist = [c for c in st.get("claimHistory") or []
                     if time.time() - float(c.get("at") or 0) < 86400]
-            hist.append({"at": time.time(), "amount": amount})
+            entry = {"at": time.time(), "amount": amount}
+            if claim_nonce is not None:
+                entry["nonce"] = str(claim_nonce)
+            hist.append(entry)
             st["claimHistory"] = hist
+            # Baseline is max(startup log figure, live total): the
+            # log figure is read at claim startup and can be hours
+            # stale when a background claim finally pays (H2).
             sm = re.search(r"Spend settled\s+: ([\d.]+) FLOP", text)
-            if sm:
-                st["settledTotalAtLastClaim"] = float(sm.group(1))
-            else:
-                total = settled_spend_total()
-                if total is not None:
-                    st["settledTotalAtLastClaim"] = total
+            baseline = claim_baseline_after_success(
+                float(sm.group(1)) if sm else None,
+                settled_spend_total(),
+                st.get("settledTotalAtLastClaim"))
+            if baseline is not None:
+                st["settledTotalAtLastClaim"] = baseline
         elif claim_rate_limit_pause_seconds(text):
             pause_seconds = claim_rate_limit_pause_seconds(text)
             st["claimPauseUntil"] = time.time() + pause_seconds
             st["claimRetry"] = False
             log(f"claim rate limited: pause {pause_seconds}s")
+        elif claim_rejected_pause_seconds(text):
+            # Definitive non-429 rejection: pause instead of
+            # retrying every five minutes into a 429 (M4).
+            pause_seconds = claim_rejected_pause_seconds(text)
+            st["claimPauseUntil"] = time.time() + pause_seconds
+            st["claimRetry"] = False
+            log(f"claim rejected: pause {pause_seconds}s")
         else: st["claimRetry"] = True
         save_state(st)
     log(f"claim ({reason}) ok={ok}")
@@ -1952,7 +2106,8 @@ def _job_efficiency(m, tier, outcomes=None, ratio_mode="expected", now_ms=None,
     try:
         gn_turn = _gn_per_turn(m.get("model"))
         cap_est = allowance_cap_estimate(m, outcomes, ratio_mode)
-        eff_dur = min(int(m.get("maxDurationSeconds") or 0), 3600)
+        eff_dur = min(int(m.get("maxDurationSeconds") or 0),
+                      MAX_DURATION or 3600, 3600)
         if not gn_turn or cap_est <= 0 or eff_dur < MIN_CHANNEL_DURATION:
             return zero
         min_escrow = float(m.get("minEscrowFlop", 9))
@@ -2186,7 +2341,7 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
         # beats waiting for a perfect model that never appears.
         # Gate: at least 4 substantive turns of THIS model fit the
         # allowance window, or the old 16-turn Gn target passes.
-        eff_dur = min(max_dur, 3600)
+        eff_dur = min(max_dur, MAX_DURATION or 3600, 3600)
         # Allowance entry check at the configured base margin; _job_efficiency
         # replans with 1800 only when PLANNED escrow reaches 1.18.
         allowance_gn = allowance_cap_estimate(m, outcomes, "conservative") * max(
@@ -2684,7 +2839,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
         escrow = ESCROW_TIERS[0]
     max_turns = TURNS if max_turns is None else max_turns
     min_turns = MIN_TURNS if min_turns is None else min_turns
-    return ["--escrow", str(escrow), "--turns", str(max_turns),
+    args = ["--escrow", str(escrow), "--turns", str(max_turns),
             "--min-turns", str(min_turns), "--max-tokens", str(MAX_TOKENS),
             "--max-fee", str(MAX_FEE), "--safe-blocks", str(SAFE_BLOCKS),
             "--prompt-tokens", str(PROMPT_TOKENS), "--repeat-prompt",
@@ -2713,6 +2868,7 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             str(SLOT_ESCROW_TARGET_MIN_FINISH_TIER),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
+    return args
 def journal_escrow(slot):
     """Escrow of a running/resumed channel from its own journal; the
     adaptive tier applies only to NEW channels and never changes a
@@ -3187,6 +3343,56 @@ def write_open_intent(slot, candidates, escrow=None):
     os.replace(tmp, path)
     return path
 
+def narrow_open_intent(slot, journal=None):
+    """Shrink a slot intent to the one proven channel (audit H3).
+
+    The intent reserves every candidate operator while the open
+    outcome is unproven, which is required pre-journal: an orphan
+    spend may still open any candidate. Once the journal is
+    confirmed with a channelId, exactly one miner/operator is
+    proven, and keeping the other candidates reserved starves
+    parallel slots for the whole channel lifetime. Returns True
+    when the intent was narrowed (or already narrow).
+    """
+    journal = journal_record(slot) if journal is None else journal
+    if not journal or journal.get("state") != "confirmed" \
+            or not journal.get("channelId") or not journal.get("miner"):
+        return False
+    intent = read_open_intent(slot)
+    if not intent:
+        return True
+    miner = str(journal["miner"])
+    candidates = intent.get("candidates") or []
+    if len(candidates) == 1 and str(
+            candidates[0].get("miner") or "").lower() == miner.lower():
+        return True
+    match = next((c for c in candidates
+                  if str(c.get("miner") or "").lower() == miner.lower()),
+                 {})
+    intent["candidates"] = [{
+        "miner": miner,
+        "operator": journal.get("operator") or match.get("operator"),
+        "endpoint": journal.get("endpoint") or match.get("endpoint"),
+    }]
+    intent["channelId"] = journal.get("channelId")
+    intent["narrowedAt"] = time.time()
+    path = open_intent_path(slot)
+    tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
+    try:
+        os.makedirs(FLOP_DIR, exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump(intent, f, indent=1)
+            f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        return False
+    return True
+
 def clear_open_intent(slot):
     try:
         os.unlink(open_intent_path(slot))
@@ -3320,7 +3526,19 @@ def reserved_miners_operators(slot, rows=None, external=None):
                 s2 in external_slots
                 or _pid_alive(intent.get("supervisorPid"))
                 or journal_active)
-            if active:
+            if active and j and j.get("state") == "confirmed" \
+                    and j.get("channelId") and j.get("miner"):
+                # Proven channel: only its miner/operator stay
+                # reserved. The other intent candidates were never
+                # opened and must not starve parallel slots (H3);
+                # this also covers an orphan spend after a
+                # supervisor restart. Narrow the persisted intent
+                # so later readers see the same reservation.
+                narrow_open_intent(s2, j)
+                miners.add(str(j["miner"]).lower())
+                if j.get("operator"):
+                    operators.add(str(j["operator"]).lower())
+            elif active:
                 for c in intent.get("candidates") or []:
                     if c.get("miner"):
                         miners.add(str(c["miner"]).lower())
@@ -3335,6 +3553,15 @@ def reserved_miners_operators(slot, rows=None, external=None):
         if p.get("slot") == slot:
             continue
         proc_miners = [str(x).lower() for x in p.get("miners") or []]
+        ext_journal = journal_record(p.get("slot")) \
+            if p.get("slot") is not None else None
+        if ext_journal and ext_journal.get("state") == "confirmed" \
+                and ext_journal.get("channelId") \
+                and ext_journal.get("miner"):
+            # Orphan spend with a proven channel: its cmdline still
+            # lists every pre-open candidate, but only the proven
+            # miner/operator are actually taken (H3).
+            proc_miners = [str(ext_journal["miner"]).lower()]
         miners.update(proc_miners)
         known_ops = set()
         for miner in proc_miners:
@@ -3376,6 +3603,24 @@ def reserved_miners_operators(slot, rows=None, external=None):
                 f"external spend pid={p.get('pid')} slot={p.get('slot')} "
                 "miner unknown")
     return miners, operators, blockers
+
+def pre_open_exit_decision(parsed, journal_before, journal_after):
+    """True for a spend exit that provably opened nothing (H12).
+
+    Preflight, fee-ceiling, and low-balance exits happen before
+    any signature: no channel, no escrow, no miner failure
+    evidence. They require a short retry sleep, never a channel
+    failure count toward the one-hour circuit breaker. The
+    journal must be unchanged from before launch; a changed
+    journal means value may have moved and the normal terminal
+    handling applies.
+    """
+    if not parsed or not (parsed.get("preflightStop")
+                          or parsed.get("feeCeilingStop")
+                          or parsed.get("lowBalanceStop")):
+        return False
+    return tuple(journal_before or (None, None)) == \
+        tuple(journal_after or (None, None))
 
 def failure_class(reason):
     """Normalize terminal channel failures for the adaptive
@@ -3537,6 +3782,7 @@ def worker(slot):
     while True:
         attempt += 1
         spend_thread = None
+        journal_before_open = (None, None)
         try:
             st = load_state()
             if slot >= int(st.get("maxParallel", 1)):
@@ -3864,6 +4110,7 @@ def worker(slot):
                     # restart after this point leaves an orphan spend
                     # whose miner/operator reservation survives even
                     # before its journal is written.
+                    journal_before_open = journal_state(slot)
                     write_open_intent(
                         slot,
                         chosen_rows or [{"miner": chosen_miner}],
@@ -3907,6 +4154,7 @@ def worker(slot):
                             with open(journal_path(slot)) as jf: j = json.load(jf)
                             if j.get("state") == "confirmed" and j.get("channelId"):
                                 clear_strict_flap(j.get("miner"))
+                                narrow_open_intent(slot, j)
                                 log(f"w{slot} channel open {j['channelId']} miner={j.get('endpoint')} "
                                     f"escrow={j.get('escrow')} balance={bal:.4f}")
                                 metric({"kind": "channel-open", "slot": slot,
@@ -3978,6 +4226,15 @@ def worker(slot):
                     log(f"w{slot} pre-open failed (offer/miner) escrow={escrow}; "
                         f"retry in 30s from tier {ESCROW_TIERS[tier_offset]}")
                 time.sleep(30); continue
+            if pre_open_exit_decision(
+                    r, journal_before_open, journal_state(slot)):
+                # Preflight/fee/balance exit with an unchanged
+                # journal: nothing opened, no escrow moved. Short
+                # retry only; two such exits must not trip the
+                # one-hour global breaker (H12).
+                log(f"w{slot} pre-open exit (preflight/fee/balance), "
+                    f"no channel opened; retry {SCAN_INTERVAL_SECONDS}s")
+                time.sleep(SCAN_INTERVAL_SECONDS); continue
             if journal_pending(slot):
                 log(f"w{slot} spend failed with journal pending: resume loop"); continue
             record_channel_failure(slot, "spend terminal failure",

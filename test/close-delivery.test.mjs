@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { closeReadinessDecision, createCloseDelivery } from '../lib/close-delivery.mjs';
+import { closePollDecision, closeReadinessDecision, createCloseDelivery } from '../lib/close-delivery.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -144,4 +144,59 @@ test('watchdog: caller-noted in-progress escalation shares the cap', async () =>
   await tick();
   closed = true;
   assert.deepEqual(await pending, { txHash: '(settled-by-miner)' });
+});
+
+
+test('close poll decision stops at critical remaining, not wall clock (H5)', () => {
+  const expiryBlock = 10000n;
+  assert.deepEqual(
+    closePollDecision({ block: 9000, expiryBlock, channelState: 'Open', stopAtRemainingBlocks: 600n }),
+    { action: 'continue', remainingBlocks: 1000n });
+  assert.deepEqual(
+    closePollDecision({ block: 9400, expiryBlock, channelState: 'Open', stopAtRemainingBlocks: 600n }),
+    { action: 'critical', remainingBlocks: 600n });
+  // Crossing straight past the no-resubmit zone is still critical,
+  // so the caller rechecks remaining lifetime before resubmitting.
+  assert.equal(closePollDecision({
+    block: 9950, expiryBlock, channelState: 'Open', stopAtRemainingBlocks: 600n,
+  }).action, 'critical');
+  assert.equal(closePollDecision({
+    block: 10091, expiryBlock, channelState: 'Open', stopAtRemainingBlocks: 600n,
+  }).action, 'expired');
+  assert.equal(closePollDecision({
+    block: 9400, expiryBlock, channelState: 'Closed', stopAtRemainingBlocks: 600n,
+  }).action, 'closed');
+  assert.equal(closePollDecision({
+    block: null, expiryBlock, channelState: 'Open', stopAtRemainingBlocks: 600n,
+  }).action, 'continue');
+});
+
+test('close delivery stops terminal past expiry after watchdog cap (H6)', async () => {
+  let now = 0;
+  let expired = false;
+  const sleep = async (ms) => { now += ms; await tick(); };
+  const submit = createCloseDelivery({
+    closeFn: () => new Promise(() => {}), // hung SDK leg
+    pollClosed: async () => false, // expired channel stays Open
+    isExpired: async () => expired,
+    pollMs: 1000, watchdogMs: 1000, maxWatchdogEscalations: 1,
+    sleep, now: () => now,
+  });
+  await assert.rejects(submit(), (err) => err.code === 'CLOSE_DELIVERY_TIMEOUT');
+  expired = true;
+  await assert.rejects(submit(), (err) => err.code === 'CLOSE_EXPIRED');
+});
+
+test('close delivery maximum wait is a terminal bound (H6)', async () => {
+  let now = 0;
+  const sleep = async (ms) => { now += ms; await tick(); };
+  const submit = createCloseDelivery({
+    closeFn: () => new Promise(() => {}),
+    pollClosed: async () => false,
+    maxWaitMs: 5000,
+    pollMs: 1000, watchdogMs: 1000, maxWatchdogEscalations: 1,
+    sleep, now: () => now,
+  });
+  await assert.rejects(submit(), (err) => err.code === 'CLOSE_DELIVERY_TIMEOUT');
+  await assert.rejects(submit(), (err) => err.code === 'CLOSE_EXPIRED');
 });

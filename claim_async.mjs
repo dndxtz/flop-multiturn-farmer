@@ -460,7 +460,21 @@ async function main() {
       // Mark finalized instead of deleting: a later run must take a fresh
       // nonce, never reuse one the faucet already paid (SDK nonce is
       // per-claim; same-nonce retry is only for unknown outcomes).
-      saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, finalized: true, amount: Number(r.json.amount) || 0, settledSpend: spend ? Number(toRawBigInt(spend.totalSpentRaw || 0)) / 1e18 : null });
+      // Refetch settled spend at payment time (audit H2): the
+      // startup figure can be hours stale while workers kept
+      // settling during a long background claim, and persisting it
+      // as the baseline re-counts already-claimed escrow. Keep the
+      // maximum proven figure; a failed refetch falls back to the
+      // startup figure rather than guessing.
+      let settledSpend = spend ? Number(toRawBigInt(spend.totalSpentRaw || 0)) / 1e18 : null;
+      try {
+        const freshSpend = await readerGet(`/api/accounts/${address}/inference-spend`, READERS);
+        if (freshSpend) {
+          const fresh = Number(toRawBigInt(freshSpend.totalSpentRaw || 0)) / 1e18;
+          settledSpend = settledSpend === null ? fresh : Math.max(settledSpend, fresh);
+        }
+      } catch { /* startup figure remains the proven fallback */ }
+      saveClaimState(opts.state, { address, nonce, attempts: totalAttempts, finalized: true, amount: Number(r.json.amount) || 0, settledSpend });
       const elapsedMin = ((Date.now() - startedAt) / 60000).toFixed(1);
       console.log(`\nCLAIM SUCCEEDED! +${r.json.amount} FLOP  tx=${r.json.txHash}`);
       await sleep(8000);

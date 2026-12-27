@@ -29,7 +29,7 @@ import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
-import { closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
+import { closePollDecision, closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
@@ -1302,16 +1302,26 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   };
   // Poll finalized chain state without resubmitting close delivery.
   // Returns closed / expired (past expiry + 90-block grace) / timeout.
-  const pollCloseState = async ({ maxPollMs, label }) => {
+  const pollCloseState = async ({ maxPollMs, label, stopAtRemainingBlocks = null }) => {
     const started = Date.now();
     let lastSnap = null;
     for (;;) {
       const snap = await freshCloseSnapshot();
       if (snap) {
         lastSnap = snap;
-        if (snap.channel && snap.channel.state !== 'Open') return { closed: true, snap };
-        if (snap.block !== undefined && BigInt(snap.block) > expiryBlock + 90n) {
-          return { expired: true, snap };
+        // Block-based stop (audit H5): polling to the critical
+        // window ends at the target remaining lifetime even when
+        // blocks arrive faster than the wall-clock budget assumed.
+        const decision = closePollDecision({
+          block: snap.block,
+          expiryBlock,
+          channelState: snap.channel?.state,
+          stopAtRemainingBlocks,
+        });
+        if (decision.action === 'closed') return { closed: true, snap };
+        if (decision.action === 'expired') return { expired: true, snap };
+        if (decision.action === 'critical') {
+          return { critical: true, snap, remainingBlocks: decision.remainingBlocks };
         }
       }
       if (Date.now() - started >= maxPollMs) return { timeout: true, snap: lastSnap };
@@ -1378,6 +1388,15 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       const snap = await freshCloseSnapshot();
       return !!(snap?.channel && snap.channel.state !== 'Open');
     },
+    // Terminal bound for a hung delivery (audit H6): past expiry
+    // plus the 90-block grace the delivery stops as CLOSE_EXPIRED
+    // instead of polling an expired Open channel forever.
+    isExpired: async () => {
+      const snap = await freshCloseSnapshot();
+      return !!(snap?.block !== undefined &&
+        BigInt(snap.block) > expiryBlock + 90n &&
+        snap.channel?.state === 'Open');
+    },
     pollMs: 30_000,
     watchdogMs: 180_000,
     maxWatchdogEscalations: 2,
@@ -1418,6 +1437,13 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         });
         banMiner(target.miner, 24 * 60);
         throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
+      }
+      if (coopErr.code === 'CLOSE_EXPIRED') {
+        recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+          channelId: u8aToHex(channelId), turns: turnsOk,
+        });
+        markCloseUnknown(`close delivery expired; ${decision.text.slice(0, 240)}`, snap);
+        throw new Error('Cooperative close delivery past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
       const remainingBlocks = snap?.block !== undefined ? expiryBlock - BigInt(snap.block) : null;
       const deliveryBudget = closeDeliveryBudget(remainingBlocks);
@@ -1463,6 +1489,8 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         : 30_000;
       const polled = await pollCloseState({
         maxPollMs: escalationPollMs,
+        stopAtRemainingBlocks: escalation.action === 'poll-to-critical'
+          ? (escalation.targetRemainingBlocks ?? 600n) : null,
         label: escalation.action === 'poll-to-critical'
           ? 'miner close in progress, polling to critical window before bounded resubmit'
           : 'close escalation, brief poll before resubmit',
@@ -1477,6 +1505,30 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           channelId: u8aToHex(channelId),
         });
         markCloseUnknown(`close escalation past expiry+grace; ${decision.text.slice(0, 240)}`, polled.snap);
+        throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
+      }
+      // Recheck lifetime after polling (audit H5): the snapshot
+      // may have crossed from the critical window into the
+      // no-resubmit zone while polling. Resubmitting there only
+      // spams a miner whose settle cannot land before expiry.
+      const remainingAfterPoll = polled.snap?.block !== undefined
+        ? expiryBlock - BigInt(polled.snap.block) : null;
+      if (remainingAfterPoll !== null && remainingAfterPoll <= 120n) {
+        const label = 'close outcome unknown near expiry / delivery budget exhausted';
+        const pollBudgetMs = remainingAfterPoll > 0n
+          ? Math.min(2 * 60 * 60 * 1000, Number(remainingAfterPoll) * 2500 + 5 * 60 * 1000)
+          : 30 * 60 * 1000;
+        console.log(`   [close] remaining ${remainingAfterPoll} blocks after poll; polling expiry+grace, no resubmit...`);
+        const expiryPolled = await pollCloseState({ maxPollMs: pollBudgetMs, label });
+        if (expiryPolled.closed) {
+          console.log(`   Channel is already ${expiryPolled.snap.channel.state} on-chain!`);
+          settlement = { txHash: '(settled-by-miner)' };
+          break;
+        }
+        recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+          channelId: u8aToHex(channelId), turns: turnsOk,
+        });
+        markCloseUnknown(`${label}; category=${decision.category}; remainingAfterPoll=${remainingAfterPoll}; ${decision.text.slice(0, 240)}`, expiryPolled.snap || polled.snap);
         throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
       if (escalation.countEscalation) submitClose.noteEscalation();

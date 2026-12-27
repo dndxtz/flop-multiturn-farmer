@@ -1966,6 +1966,116 @@ class SupervisorStateTest(unittest.TestCase):
             finally:
                 sup.SEG, sup.METRICS, sup.LOG = old_seg, old_metrics, old_log
 
+    def test_intent_narrows_once_journal_confirmed(self):
+        # Audit H3: five candidate operators stayed reserved for
+        # the whole channel after one channel was proven open.
+        import json as _json
+        rows = []
+        for i in range(5):
+            row = self._miner(f"band{i}", 1.0)
+            row["operator"] = f"op{i}"
+            rows.append(row)
+        self.sup.write_open_intent(0, rows, escrow=3.0)
+        # Pre-journal: every candidate may still open, all reserved.
+        miners, ops, _ = self.sup.reserved_miners_operators(
+            1, rows=rows, external=[])
+        self.assertEqual(ops, {f"op{i}" for i in range(5)})
+        # Confirmed journal: only the proven operator stays taken,
+        # including for an orphan spend seen after a restart.
+        with open(self.sup.journal_path(0), "w") as f:
+            _json.dump({"state": "confirmed",
+                        "channelId": "0x" + "aa" * 32,
+                        "miner": rows[0]["miner"],
+                        "operator": "op0",
+                        "endpoint": rows[0]["endpoint"]}, f)
+        miners, ops, blockers = self.sup.reserved_miners_operators(
+            1, rows=rows,
+            external=[{"pid": 4246, "ppid": 1, "slot": 0,
+                       "journal": self.sup.journal_path(0),
+                       "miners": [r["miner"] for r in rows]}])
+        self.assertEqual(ops, {"op0"})
+        self.assertEqual(miners, {rows[0]["miner"].lower()})
+        self.assertEqual(blockers, [])
+        # Persisted intent was narrowed to the proven candidate.
+        intent = self.sup.read_open_intent(0)
+        self.assertEqual(len(intent["candidates"]), 1)
+        self.assertEqual(intent["candidates"][0]["operator"], "op0")
+
+    def test_reconcile_finalized_claim_orphan_dedup_and_address(self):
+        # Audit H1: finalized claim-state was never reconciled, so
+        # an orphan claim paying during a restart was claimed again.
+        import json as _json, time as _time
+        sup = self.sup
+        sup.settled_spend_total = lambda: 20.0
+        now = _time.time()
+        claim = {"address": sup.ADDR, "nonce": "7", "finalized": True,
+                 "amount": 22, "settledSpend": 20.0,
+                 "updatedAt": _time.strftime(
+                     "%Y-%m-%dT%H:%M:%SZ", _time.gmtime(now))}
+        with open(os.path.join(self.tmp, "claim-state.json"), "w") as f:
+            _json.dump(claim, f)
+        st = {"settledTotalAtLastClaim": 10.0, "claimHistory": [],
+              "claimsOk": 0}
+        out = sup.reconcile_finalized_claim(dict(st))
+        self.assertEqual(out["settledTotalAtLastClaim"], 20.0)
+        self.assertEqual(out["claimHistory"][0]["amount"], 22)
+        self.assertEqual(out["claimHistory"][0]["nonce"], "7")
+        self.assertEqual(out["lastClaimNonce"], "7")
+        # Same nonce again: no double record.
+        out2 = sup.reconcile_finalized_claim(dict(out))
+        self.assertEqual(out2["claimsOk"], out["claimsOk"])
+        self.assertEqual(len(out2["claimHistory"]), 1)
+        # Another address: never recorded.
+        claim["address"] = "5" + "B" * 47
+        claim["nonce"] = "8"
+        with open(os.path.join(self.tmp, "claim-state.json"), "w") as f:
+            _json.dump(claim, f)
+        out3 = sup.reconcile_finalized_claim(dict(st))
+        self.assertEqual(out3["settledTotalAtLastClaim"], 10.0)
+        self.assertEqual(out3["claimHistory"], [])
+
+    def test_claim_baseline_max_and_rejected_pause(self):
+        # Audit H2/M4: stale startup baseline, REJECTED spam retry.
+        baseline = self.sup.claim_baseline_after_success
+        self.assertEqual(baseline(10.0, 20.0, 5.0), 20.0)
+        self.assertEqual(baseline(20.0, 10.0, 5.0), 20.0)
+        self.assertEqual(baseline(None, None, 5.0), 5.0)
+        self.assertIsNone(baseline(None, None, None))
+        pause = self.sup.claim_rejected_pause_seconds
+        self.assertEqual(pause("REJECTED (HTTP 403): cooldown"), 24 * 3600)
+        self.assertEqual(pause("REJECTED (HTTP 400): bad request"), 3600)
+        self.assertEqual(pause("503 faucet_busy"), 0)
+
+    def test_max_duration_caps_job_plan_and_gate(self):
+        # Audit H11: supervisor planned with 3600 while spend was
+        # configured for a shorter maximum duration.
+        row = self._miner("dur", 0.5, cap=650000, max_dur=3600)
+        self.sup.MAX_DURATION = 3600
+        long_job = self.sup._job_efficiency(row, 1.18)
+        self.sup.MAX_DURATION = 2400
+        short_job = self.sup._job_efficiency(row, 1.18)
+        self.assertLess(short_job["turns"], long_job["turns"])
+        self.assertLess(short_job["voucher"], long_job["voucher"])
+
+    def test_pre_open_exit_never_trips_breaker(self):
+        # Audit H12: preflight/fee/balance exits counted as channel
+        # failures and two of them paused all opens for an hour.
+        for text in ("STOP [preflight]: reader down",
+                     "Fee multiplier 200.00x exceeds ceiling 105x",
+                     "Balance 1.0000 FLOP is insufficient for "
+                     "3 FLOP escrow + fee buffer."):
+            parsed = self.sup.parse_spend(text)
+            self.assertTrue(self.sup.pre_open_exit_decision(
+                parsed, (None, None), (None, None)), text)
+            # A changed journal means value may have moved: the
+            # pre-open shortcut must not apply.
+            self.assertFalse(self.sup.pre_open_exit_decision(
+                parsed, (None, None), ("confirmed", "0xabc")), text)
+        parsed = self.sup.parse_spend("Cooperative close failed")
+        self.assertFalse(self.sup.pre_open_exit_decision(
+            parsed, (None, None), (None, None)))
+
+
 
 if __name__ == "__main__":
     unittest.main()

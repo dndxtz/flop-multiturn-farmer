@@ -177,3 +177,25 @@ test('journal: resume carries ackDeadline from evidence, journal fallback', () =
     channelState: 'open' });
   assert.equal(none.ackDeadline, null);
 });
+
+test('journal: confirmed/prepared on a closed channel -> closed-unverified (M1)', () => {
+  // Process died after the on-chain close, before writing a
+  // terminal journal state: unknown looped the slot forever.
+  for (const state of ['confirmed', 'prepared', 'close-unverified']) {
+    const d = journalDecision({
+      journal: { state, channelId: '0xcc' },
+      channelId: '0xcc', channelState: 'closed',
+    });
+    assert.equal(d.outcome, 'closed-unverified', state);
+    assert.equal(d.channelId, '0xcc');
+  }
+  // No proven channel id, or a mismatched one, stays unknown.
+  assert.equal(journalDecision({
+    journal: { state: 'confirmed', channelId: null },
+    channelId: null, channelState: 'closed',
+  }).outcome, 'unknown');
+  assert.equal(journalDecision({
+    journal: { state: 'confirmed', channelId: '0xaa' },
+    channelId: '0xcc', channelState: 'closed',
+  }).outcome, 'unknown');
+});
