@@ -2030,8 +2030,34 @@ class SupervisorStateTest(unittest.TestCase):
             (outcrop["dropped6h"], outcrop["locked6h"],
              outcrop["freshLocked6h"], outcrop["staleLocked6h"],
              outcrop["total6h"]), (5, 20, 16, 4, 49))
-        self.assertAlmostEqual(outcrop["staleLockedRatio"], 0.0816)
+        self.assertAlmostEqual(outcrop["staleLockedRatio"], 0.1212)
         self.assertFalse(outcrop["wouldSkipOnchain"])
+
+        # Fresh locked channels must not dilute the stale
+        # ratio: 10 paid (finished 90m ago) + 14 stale locked
+        # + 26 fresh locked is 14/24 = 0.583 among settled-age
+        # sessions, not 14/50 = 0.28 over the raw total.
+        diluted = stats(
+            [(f"a{i}", 5.0, 15_000_000, 120, 30,
+              "PAID", 21000) for i in range(10)]
+            + [("s", 5.0, 0, 100 + i, 0, "LOCKED", 21000)
+               for i in range(14)]
+            + [("z", 5.0, 0, 5 + i, 0, "LOCKED", 21000)
+               for i in range(26)])
+        self.assertEqual(
+            (diluted["paid6h"], diluted["freshLocked6h"],
+             diluted["staleLocked6h"], diluted["total6h"]),
+            (10, 26, 14, 50))
+        self.assertAlmostEqual(diluted["staleLockedRatio"], 0.5833)
+        self.assertTrue(diluted["wouldSkipOnchain"])
+        self.assertEqual(diluted["wouldSkipReasons"],
+                         ["high_stale_locked_ratio"])
+        # Denominator guard: fresh-only history has ratio 0,
+        # not a division by zero.
+        fresh_only = stats(
+            [("z", 5.0, 0, 5 + i, 0, "LOCKED", 21000)
+             for i in range(26)])
+        self.assertEqual(fresh_only["staleLockedRatio"], 0.0)
 
         # MEDIUM PoC: 5 paid + 4 dropped(cap=0, LOCKED) counts
         # each session once.

@@ -3224,7 +3224,14 @@ def flopscan_shadow_onchain_stats(sessions, thresholds=None,
     median_voucher = _shadow_median(vouchers)
     median_minutes = _shadow_median(minutes)
     locked_ratio = len(locked_rows) / total if total else 0.0
-    stale_locked_ratio = stale_locked / total if total else 0.0
+    # Fresh in-flight channels are not evidence either way,
+    # so they must not dilute the stale ratio: a busy rig
+    # opening many new channels would otherwise mask a
+    # stale majority among settled-age sessions (audit PoC
+    # 2026-12-27: 10 paid + 14 stale + 26 fresh reported
+    # 0.28 instead of 14/24 = 0.583).
+    stale_locked_ratio = stale_locked / max(
+        1, total - fresh_locked)
     bad_end_ratio = (dropped + refunded) / ends if ends else 0.0
     reasons = []
     if total < cfg["minSample6h"]:
