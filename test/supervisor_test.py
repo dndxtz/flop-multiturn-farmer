@@ -401,6 +401,23 @@ class SupervisorStateTest(unittest.TestCase):
         pricey["cap_gflops"] = None
         rows = [pricey]
         self.assertIs(self.sup._enrich_miner_caps(rows), rows)
+        candidate = self._miner("mCandidate", 0.45, cap=648699, max_dur=3600)
+        rows = [candidate]
+        original_run = self.sup.subprocess.run
+        logs = []
+        original_log = self.sup.log
+        class Failed:
+            returncode = 1
+            stdout = ""
+            stderr = "boom"
+        try:
+            self.sup.subprocess.run = lambda *a, **k: Failed()
+            self.sup.log = logs.append
+            self.assertIs(self.sup._enrich_miner_caps(rows), rows)
+        finally:
+            self.sup.subprocess.run = original_run
+            self.sup.log = original_log
+        self.assertTrue(any("[miner-caps] warning" in x for x in logs))
 
     def test_offer_failure_tier_escalation(self):
         nxt = self.sup.next_tier_offset
@@ -845,6 +862,64 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertTrue(r["strictMinerFailed"])
         self.assertFalse(self.sup.parse_spend("miner ack timed out")
                          ["strictMinerFailed"])
+        self.assertTrue(self.sup.parse_spend(
+            "tx dispatch failed on chain")["openTxDispatchFailed"])
+        self.assertFalse(self.sup.parse_spend(
+            "nonce unconsumed past era expiry")["openTxDispatchFailed"])
+        import inspect
+        worker_src = inspect.getsource(self.sup.worker)
+        self.assertIn("open_tx_dispatch_cooldown_miner(", worker_src)
+        self.assertIn("min_cooldown_seconds=1800", worker_src)
+
+    def test_dispatch_cooldown_only_terminal_all_candidates_dead(self):
+        decide = self.sup.open_tx_dispatch_cooldown_miner
+        miner_a = "5" + "A" * 47
+        miner_b = "5" + "B" * 47
+        dead_a = {"state": "dead", "miner": miner_a}
+        # Single candidate dispatch-dead, nothing pending: cooldown.
+        self.assertEqual(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": True},
+            dead_a, None), miner_a)
+        # Multi-candidate: minerA dispatch-failed, minerB then opened
+        # and failed a channel (allMinersFailed False, journal names
+        # minerB). Must NOT shortcut: worker falls through to
+        # journal_pending / record_channel_failure + stop-loss, and
+        # minerB is not wrongly cooled as the dispatch failure.
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": False},
+            {"state": "close-unknown", "miner": miner_b}, None))
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": False},
+            dead_a, None))
+        # Startup reconcile printed dispatch-dead, then another
+        # candidate ran: same fall-through requirement.
+        r = self.sup.parse_spend(
+            "[journal] outcome=dead (tx dispatch failed on chain)\n"
+            "channel opened then cooperative close failed")
+        self.assertTrue(r["openTxDispatchFailed"])
+        self.assertFalse(r["allMinersFailed"])
+        self.assertIsNone(decide(r, dead_a, None))
+        # Pending journal (unproven open) never shortcuts.
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": True},
+            dead_a, "/tmp/journal-w0.json"))
+        # Journal not dead: miner identity is not the failed one.
+        for state in ("prepared", "confirmed", "settled", "close-unknown"):
+            self.assertIsNone(decide(
+                {"openTxDispatchFailed": True, "allMinersFailed": True},
+                {"state": state, "miner": miner_b}, None))
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": True, "allMinersFailed": True},
+            None, None))
+        self.assertIsNone(decide(
+            {"openTxDispatchFailed": False, "allMinersFailed": True},
+            dead_a, None))
+        # Worker ordering: dispatch shortcut is evaluated with the
+        # guard, and record_channel_failure remains reachable after it.
+        import inspect
+        worker_src = inspect.getsource(self.sup.worker)
+        self.assertLess(worker_src.index("open_tx_dispatch_cooldown_miner("),
+                        worker_src.rindex("record_channel_failure("))
 
     def test_strict_flap_cooldown_skips_miner_then_expires(self):
         # Live 2026-12-25: directory pick kept flapping out of
@@ -861,7 +936,10 @@ class SupervisorStateTest(unittest.TestCase):
         other["operator"] = "other-op"
         tiers = (0.8, 0.96, 1.18)
         t0 = 1_000_000.0
-        recorded = sup.record_strict_flap([flap["miner"]], now_ts=t0)
+        recorded = sup.record_strict_flap(
+            [flap["miner"]], now_ts=t0, min_cooldown_seconds=1800)
+        self.assertIn(flap["miner"].lower(),
+                      sup.strict_flap_cooldown_miners(now_ts=t0 + 1799))
         self.assertEqual(recorded, [flap["miner"].lower()])
         cooling = sup.strict_flap_cooldown_miners(now_ts=t0 + 25)
         self.assertIn(flap["miner"].lower(), cooling)
@@ -880,9 +958,9 @@ class SupervisorStateTest(unittest.TestCase):
         # Still cooling one second before expiry...
         self.assertIn(flap["miner"].lower(),
                       sup.strict_flap_cooldown_miners(
-                          now_ts=t0 + 599))
+                          now_ts=t0 + 1799))
         # ...and pickable again once the 10 minutes are up.
-        expired = sup.strict_flap_cooldown_miners(now_ts=t0 + 601)
+        expired = sup.strict_flap_cooldown_miners(now_ts=t0 + 1801)
         self.assertNotIn(flap["miner"].lower(), expired)
         tier, pool, _, floor = sup.select_escrow_tier(
             [flap], tiers, banned=expired)
@@ -1466,10 +1544,17 @@ class SupervisorStateTest(unittest.TestCase):
             self.sup.parse_skip_slots_env({"FLOP_SKIP_SLOTS": "0,1,2"}, 3)
         with self.assertRaises(SystemExit):
             self.sup.parse_skip_slots_env({"FLOP_SKIP_SLOTS": "3"}, 3)
+        pricey_uncal = self._miner("priceyUncal", 5.0, cap=648699, max_dur=3600)
+        pricey_uncal["calibrationActive"] = False
+        short_uncal = self._miner("shortUncal", 0.10, cap=648699, max_dur=600)
+        short_uncal["calibrationActive"] = False
         breakdown = self.sup.gate_rejection_breakdown(
-            [queued, uncal], (0.8, 0.96, 1.18), outcomes={"miners": {}, "operators": {}})
+            [queued, uncal, pricey_uncal, short_uncal],
+            (0.8, 0.96, 1.18), outcomes={"miners": {}, "operators": {}})
         self.assertEqual(breakdown.get("queue"), 1)
         self.assertEqual(breakdown.get("calibration"), 1)
+        self.assertEqual(breakdown.get("escrow"), 1)
+        self.assertEqual(breakdown.get("duration_turns"), 1)
 
     def test_operator_reservation_intent_and_external_spend(self):
         # Parallel3 2026-12-25 regression: orphan W2 spend was
@@ -2280,6 +2365,12 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(calls[0][0], "curl")
         self.assertIn(
             "https://example.invalid/api/miners/miner-a", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--retry") + 1], "2")
+        self.assertEqual(
+            calls[0][calls[0].index("--retry-delay") + 1], "1")
+        import inspect
+        self.assertIn("max_workers=min(2, len(fetch_rows))",
+                      inspect.getsource(sup.flopscan_shadow_observe))
 
     def test_close_expiry_parity_timestamp_only(self):
         sup = self.sup

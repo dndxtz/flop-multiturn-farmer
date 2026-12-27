@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
-  adaptiveTurnPlan, dedupeSignedOffers, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
+  adaptiveTurnPlan, mergeSignedOffersBySource, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
@@ -486,9 +486,9 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     fetchDirectOffer(),
   ]);
   const indexerOffers = indexerGroups.flat();
-  const discoveredOffers = dedupeSignedOffers([
-    ...mailboxOffers, ...indexerOffers, ...directOffers,
-  ]);
+  const discoveredOffers = mergeSignedOffersBySource({
+    direct: directOffers, mailbox: mailboxOffers, indexer: indexerOffers,
+  });
   console.log(`[offers] sources mailbox=${mailboxOffers.length} indexers=${indexerOffers.length} direct=${directOffers.length} deduped=${discoveredOffers.length}`);
   let headBlock = null;
   try {
@@ -523,8 +523,8 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     }
     console.log(`[offers] discovered=${discoveredOffers.length} thisMiner=${mine.length} matching=0 rejected=${JSON.stringify(why)} wantDuration>=${rt.maxDuration} escrow=${opts.escrow} minTurns=${opts.minTurns} directorySignedOffer=${target.signed_offer === true}`);
   }
-  // Prefer newest offers (highest expiry) and check usedOfferNonces on-chain (free, 0 gas)
-  offers.sort((a, b) => (b.offer.expiry > a.offer.expiry ? 1 : b.offer.expiry < a.offer.expiry ? -1 : 0));
+  // Direct quotes stay ahead of public offers (merge order above);
+  // check usedOfferNonces on-chain (free, 0 gas).
   let signed = null;
   for (const cand of offers) {
     let used = false;
@@ -571,7 +571,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     throw err;
   }
   if (signed) {
-    console.log(`[offers] live signed offer miner=${target.miner} maxTurns=${signed.offer.maxTurns} maxDuration=${signed.offer.maxDuration} minEscrow=${signed.offer.minEscrow}`);
+    console.log(`[offers] live signed offer miner=${target.miner} source=${signed.source || '?'} maxTurns=${signed.offer.maxTurns} maxDuration=${signed.offer.maxDuration} minEscrow=${signed.offer.minEscrow}`);
   }
   const forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
   if (forcePlan) {
@@ -674,6 +674,14 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     if (result.outcome === 'dead') {
       const j = readJsonSafe(JOURNAL_PATH) || {};
       atomicWriteJson(JOURNAL_PATH, { ...j, state: 'dead' });
+      if (result.reason === 'tx dispatch failed on chain') {
+        // Fee burned on-chain (e.g. OfferNonceUsed on a raced public
+        // offer). Ban the exact miner that failed dispatch now, even
+        // if the candidate loop continues to another miner: the
+        // supervisor only sees the final journal, which by then may
+        // name a different miner.
+        banMiner(target.miner, 30);
+      }
       throw new Error(`open tx provably dead (${result.reason}, tx ${prepared.txHash}, broadcasts=${result.broadcasts}); no escrow opened`);
     }
     if (result.outcome !== 'opened') {

@@ -123,12 +123,15 @@ export FLOP_FLOPSCAN_SHADOW_STALE_LOCKED_AGE_MINUTES="<STALE_LOCKED_AGE_MINUTES>
 export FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES="<MAX_LAST_LONG_PAID_AGE_MINUTES_0_DISABLES>"
 export FLOP_FLOPSCAN_SHADOW_MAX_BAD_END_RATIO="<MAXIMUM_6H_DROPPED_PLUS_REFUNDED_RATIO_0_TO_1>"
 export FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER="<MINIMUM_6H_MEDIAN_PAID_VOUCHER>"
+export FLOP_OPEN_MODE="<offer-or-force>"
 export FLOP_OFFER_INDEXER_URLS="<COMMA_SEPARATED_HTTPS_OFFER_INDEXERS>"
 export FLOP_AUTO_RECOVER="<0-or-1>"
 export FLOP_AUTO_RECOVER_INTERVAL_SECONDS="<AUTO_RECOVER_INTERVAL_60_TO_3600>"
 ```
 
 Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and overall 6-hour on-chain paid/long-paid/dropped/refunded/fresh-locked/stale-locked/open counts, last long-paid age, and median paid voucher and duration are recorded for shortlisted miners, including would-skip reasons when a threshold above is crossed. The stale-locked ratio excludes fresh in-flight locked channels from its denominator, so opening many new channels cannot dilute a stale majority among settled-age sessions. Shadow results never change gate, ranking, or picks unless `FLOP_FLOPSCAN_GATE=1` is explicitly set: then shortlisted miners whose 6-hour summary crosses a threshold are filtered out before any spend spawns and cooled down, and if every candidate is rejected nothing spawns. Miners whose Flopscan record is unavailable are kept by default (fail-soft) and are rejected only with `FLOP_FLOPSCAN_GATE_FAIL_CLOSED=1`; unavailable miners are never cooled down.
+
+`FLOP_OPEN_MODE` selects how a fresh channel may open and defaults to `force`: `offer` requires a live signed offer and skips or re-picks a miner when none is available, while `force` probes for signed offers first and then permits a force-open fallback. The `--open-mode <offer|force>` command-line option overrides the environment setting, and invalid values fail closed.
 
 Fresh opens merge signed offers from the runtime mailbox, `FLOP_OFFER_INDEXER_URLS` (default `https://mailbox.testnet.flop.network,https://flopmesh.com,https://hayesfloptribe.com`; `--offer-indexer-urls` overrides), and a direct `POST <endpoint>/session/offer` quote when the endpoint passes the public-HTTPS safety check. Discovery is fail-soft per source, deduplicated by miner and nonce, and every offer still passes the signed-term, expiry, and used-nonce filters. Before any journal write or open signature, a fresh open also requires `requestSessionInfoProof` to report ready with a matching model hash; resume is never blocked by this proof check.
 
