@@ -2352,6 +2352,8 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
             return False
         floor = MIN_VOUCHER_EST if min_voucher_est is None \
             else float(min_voucher_est)
+        if not math.isfinite(floor):
+            return False
         job = _job_efficiency(m, tier, outcomes, ratio_mode="conservative",
                               escrow_target=escrow_target)
         if floor > 0 and job.get("disproportionateMinEscrow") and not job.get("evGateOk"):
@@ -2376,9 +2378,12 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
             # it when the shrunken job is still substantive; a
             # 2400-window 8-turn/0.18 job at escrow1.18 is exactly
             # the bad bet that expired unsettled on 2026-12-25.
+            # The configured floor still binds when it is stricter
+            # than the short-window minimum: this early return must
+            # not admit a job below a floor above 0.30.
             return (job["turns"] >= HIGH_ESCROW_SHORT_DURATION_MIN_TURNS
-                    and job["voucher"]
-                    >= HIGH_ESCROW_SHORT_DURATION_MIN_VOUCHER)
+                    and job["voucher"] >= max(
+                        HIGH_ESCROW_SHORT_DURATION_MIN_VOUCHER, floor))
         return job["turns"] >= 4 and job["voucher"] >= floor
     except Exception:
         return False
@@ -3268,8 +3273,11 @@ def other_slot_open_pending(slot):
     open_lock is in-process only, so a supervisor restart orphaning
     a spend loses the stagger and the next slot can prepare with
     the same nonce (2026-12-24 w1 nonce78 prepared, w0 launched).
-    Confirmed channels do not block: stagger releases at proof."""
-    for s2 in range(8):
+    Confirmed channels do not block: stagger releases at proof.
+    Scan every configured slot (MAX_PARALLEL may exceed the
+    historical eight) and keep covering the first eight slots, so
+    an orphan from a wider earlier configuration stays visible."""
+    for s2 in range(max(8, MAX_PARALLEL)):
         if s2 == slot:
             continue
         state, channel_id = journal_state(s2)
@@ -3510,7 +3518,9 @@ def reserved_miners_operators(slot, rows=None, external=None):
             row_by_miner[str(m["miner"]).lower()] = m
     external = external_spend_processes() if external is None else external
     external_slots = {p.get("slot") for p in external}
-    for s2 in range(8):
+    # Same coverage as other_slot_open_pending: every configured
+    # slot, plus the first eight for orphans from a wider config.
+    for s2 in range(max(8, MAX_PARALLEL)):
         if s2 == slot:
             continue
         j = journal_record(s2)
@@ -4051,6 +4061,8 @@ def worker(slot):
                     f"not opening, rescan in {SCAN_INTERVAL_SECONDS}s")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
             # Reserve gate + stagger open
+            balance_unknown = False
+            need_claim = False
             with open_lock:
                 # Race recheck: both slots can pick the same miner
                 # or operator before either journal is written
@@ -4095,75 +4107,83 @@ def worker(slot):
                     raise RepickMiner("other-slot-open-pending")
                 bal = balance()
                 if bal is None:
-                    time.sleep(120); continue
-                # Reserve/intent accounting at the largest PLANNED
-                # escrow in the band, not the tier ceiling: spend
-                # locks job-sized escrow per candidate.
-                cost = channel_cost(planned_max)
-                if bal - cost < RESERVE:
-                    log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (planned escrow {planned_max}, ceiling {escrow}); claim first")
-                    need_claim = True
+                    # No open is in flight and no intent has been
+                    # written yet, so the retry wait must not hold
+                    # open_lock and starve the other workers.
+                    balance_unknown = True
                 else:
-                    need_claim = False
-                    log(f"w{slot} open channel balance={bal:.4f} reserve={RESERVE}")
-                    # Intent first, process second: a supervisor
-                    # restart after this point leaves an orphan spend
-                    # whose miner/operator reservation survives even
-                    # before its journal is written.
-                    journal_before_open = journal_state(slot)
-                    write_open_intent(
-                        slot,
-                        chosen_rows or [{"miner": chosen_miner}],
-                        escrow=planned_max)
-                    # Run spend on this thread but release open_lock once
-                    # the monitor thread detects a confirmed journal.
-                    proc_holder = {}
-                    def run_spend():
-                        proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow,
-                                          candidates=chosen_candidates,
-                                          min_voucher_est=gate_floor,
-                                          escrow_target=escrow_target), timeout=5400)
-                    t = threading.Thread(target=run_spend, daemon=True)
-                    spend_thread = t
-                    t.start()
-                    # Wait for a confirmed journal or process exit before
-                    # the next open, with no time bound: releasing the
-                    # lock while the open outcome is unproven would
-                    # violate the nonce invariant
-                    # (observed 2026-12-22, open unknown >240s).
-                    lock_wait_start = time.time(); lock_wait_logged = 0
-                    while True:
-                        if not t.is_alive(): break
-                        # Heartbeat while holding open_lock: a hung
-                        # spend pre-confirm (evidence RPC hang,
-                        # 2026-12-24) starves every other worker
-                        # silently. Log state every 5 min; lock is
-                        # still held (nonce invariant), but the
-                        # stall is visible instead of silent.
-                        waited = time.time() - lock_wait_start
-                        if waited >= 300 and waited - lock_wait_logged >= 300:
-                            lock_wait_logged = waited
+                    # Reserve/intent accounting at the largest PLANNED
+                    # escrow in the band, not the tier ceiling: spend
+                    # locks job-sized escrow per candidate.
+                    cost = channel_cost(planned_max)
+                    if bal - cost < RESERVE:
+                        log(f"w{slot} reserve gate: balance={bal:.4f} < reserve {RESERVE}+cost {cost:.2f} (planned escrow {planned_max}, ceiling {escrow}); claim first")
+                        need_claim = True
+                    else:
+                        need_claim = False
+                        log(f"w{slot} open channel balance={bal:.4f} reserve={RESERVE}")
+                        # Intent first, process second: a supervisor
+                        # restart after this point leaves an orphan spend
+                        # whose miner/operator reservation survives even
+                        # before its journal is written.
+                        journal_before_open = journal_state(slot)
+                        write_open_intent(
+                            slot,
+                            chosen_rows or [{"miner": chosen_miner}],
+                            escrow=planned_max)
+                        # Run spend on this thread but release open_lock once
+                        # the monitor thread detects a confirmed journal.
+                        proc_holder = {}
+                        def run_spend():
+                            proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow,
+                                              candidates=chosen_candidates,
+                                              min_voucher_est=gate_floor,
+                                              escrow_target=escrow_target), timeout=5400)
+                        t = threading.Thread(target=run_spend, daemon=True)
+                        spend_thread = t
+                        t.start()
+                        # Wait for a confirmed journal or process exit before
+                        # the next open, with no time bound: releasing the
+                        # lock while the open outcome is unproven would
+                        # violate the nonce invariant
+                        # (observed 2026-12-22, open unknown >240s).
+                        lock_wait_start = time.time(); lock_wait_logged = 0
+                        while True:
+                            if not t.is_alive(): break
+                            # Heartbeat while holding open_lock: a hung
+                            # spend pre-confirm (evidence RPC hang,
+                            # 2026-12-24) starves every other worker
+                            # silently. Log state every 5 min; lock is
+                            # still held (nonce invariant), but the
+                            # stall is visible instead of silent.
+                            waited = time.time() - lock_wait_start
+                            if waited >= 300 and waited - lock_wait_logged >= 300:
+                                lock_wait_logged = waited
+                                try:
+                                    with open(journal_path(slot)) as jf: jj = json.load(jf)
+                                    jstate = jj.get("state")
+                                except Exception:
+                                    jstate = "unreadable"
+                                log(f"w{slot} open_lock held {int(waited)}s journalState={jstate}; "
+                                    f"open outcome unproven, other workers queued")
                             try:
-                                with open(journal_path(slot)) as jf: jj = json.load(jf)
-                                jstate = jj.get("state")
-                            except Exception:
-                                jstate = "unreadable"
-                            log(f"w{slot} open_lock held {int(waited)}s journalState={jstate}; "
-                                f"open outcome unproven, other workers queued")
-                        try:
-                            with open(journal_path(slot)) as jf: j = json.load(jf)
-                            if j.get("state") == "confirmed" and j.get("channelId"):
-                                clear_strict_flap(j.get("miner"))
-                                narrow_open_intent(slot, j)
-                                log(f"w{slot} channel open {j['channelId']} miner={j.get('endpoint')} "
-                                    f"escrow={j.get('escrow')} balance={bal:.4f}")
-                                metric({"kind": "channel-open", "slot": slot,
-                                        "channelId": j["channelId"], "miner": j.get("miner"),
-                                        "endpoint": j.get("endpoint"), "escrow": j.get("escrow"),
-                                        "balance": round(bal, 4)})
-                                break
-                        except Exception: pass
-                        time.sleep(5)
+                                with open(journal_path(slot)) as jf: j = json.load(jf)
+                                if j.get("state") == "confirmed" and j.get("channelId"):
+                                    clear_strict_flap(j.get("miner"))
+                                    narrow_open_intent(slot, j)
+                                    log(f"w{slot} channel open {j['channelId']} miner={j.get('endpoint')} "
+                                        f"escrow={j.get('escrow')} balance={bal:.4f}")
+                                    metric({"kind": "channel-open", "slot": slot,
+                                            "channelId": j["channelId"], "miner": j.get("miner"),
+                                            "endpoint": j.get("endpoint"), "escrow": j.get("escrow"),
+                                            "balance": round(bal, 4)})
+                                    break
+                            except Exception: pass
+                            time.sleep(5)
+            if balance_unknown:
+                log(f"w{slot} balance unknown; retrying in 120s "
+                    "without holding open_lock")
+                time.sleep(120); continue
             if need_claim:
                 if not claim_now("reserve", escrow=planned_max):
                     time.sleep(300)
@@ -4325,7 +4345,11 @@ def validate_strategy_config(env=None):
         except (TypeError, ValueError):
             invalid.append(name); continue
         parsed[name] = value
-        if value < minimum or (name == "FLOP_MAX_FEE" and value <= 0):
+        # NaN comparisons are always false, so a bounds check alone
+        # would admit FLOP_RESERVE=nan and silently disable the
+        # reserve gate; non-finite values are never valid strategy.
+        if not math.isfinite(value) or value < minimum or \
+                (name == "FLOP_MAX_FEE" and value <= 0):
             invalid.append(name)
     if str(env.get("FLOP_PROMPT_MODE") or "").strip() not in ("repeat", "natural"):
         invalid.append("FLOP_PROMPT_MODE")
@@ -4335,7 +4359,8 @@ def validate_strategy_config(env=None):
                  if part.strip()]
     except ValueError:
         tiers = []
-    if not tiers or any(tier <= 0 for tier in tiers):
+    if not tiers or any(not math.isfinite(tier) or tier <= 0
+                        for tier in tiers):
         invalid.append("FLOP_ESCROW_TIERS")
     if parsed.get("FLOP_MIN_TURNS", 0) > parsed.get("FLOP_TURNS", 0):
         invalid.append("FLOP_MIN_TURNS")

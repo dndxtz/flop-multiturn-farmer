@@ -13,7 +13,7 @@ import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady } from '@polkadot/util-crypto';
 import {
   debugLog, expandHome, formatFlop, getConfig, getFlagValue, getPassphrase,
-  recoverDecision, toRawBigInt,
+  parseFlopToRaw, recoverDecision, strictFiniteNumber, toRawBigInt,
   splitList,
 } from './lib/common.mjs';
 import { connectVerifiedRpc } from './lib/rpc.mjs';
@@ -22,14 +22,46 @@ const argv = process.argv.slice(2);
 const config = getConfig();
 const RPCS = splitList(getFlagValue(argv, '--rpc') || config.rpcs.join(','));
 const READERS = splitList(getFlagValue(argv, '--reader') || (config.readers || [config.reader]).join(',')).map((u) => u.replace(/\/$/, ''));
-const TIP_FLOP = Number(getFlagValue(argv, '--tip') || process.env.FLOP_OPEN_TIP_FLOP || 0.07);
-const ERA_PERIOD = Number(getFlagValue(argv, '--era') || 64);
+// Validate fee inputs before any network or signing work: a
+// non-numeric tip used to reach BigInt(Math.round(NaN * 1e18)) and
+// throw mid-run, and a negative tip silently inverted the
+// anti-loss guard (fee + tip below the real cost).
+function parseTipRaw() {
+  const flag = getFlagValue(argv, '--tip');
+  if (argv.includes('--tip') && flag === null) {
+    console.error('Invalid --tip: missing value (expected a non-negative FLOP amount).');
+    process.exit(1);
+  }
+  const raw = flag ?? (process.env.FLOP_OPEN_TIP_FLOP || '0.07');
+  try {
+    const tipRaw = parseFlopToRaw(String(raw).trim());
+    if (tipRaw < 0n) throw new Error('negative tip');
+    return tipRaw;
+  } catch {
+    console.error(`Invalid --tip ${JSON.stringify(raw)}: expected a non-negative FLOP amount.`);
+    process.exit(1);
+  }
+}
+const TIP_RAW = parseTipRaw();
+const ERA_PERIOD = (() => {
+  const flag = getFlagValue(argv, '--era');
+  if (argv.includes('--era') && flag === null) {
+    console.error('Invalid --era: missing value (expected a positive integer).');
+    process.exit(1);
+  }
+  const era = Number(flag ?? 64);
+  if (!Number.isSafeInteger(era) || era <= 0 || era > 65_536) {
+    console.error(`Invalid --era ${JSON.stringify(flag)}: expected an integer in 1..65536.`);
+    process.exit(1);
+  }
+  return era;
+})();
 const KEYSTORE = expandHome(getFlagValue(argv, '--keystore') || path.join(os.homedir(), '.flop', 'keystore.json'));
 const STATUS_ONLY = argv.includes('--status');
 const FORCE = argv.includes('--force');
 const AGENT = getFlagValue(argv, '--agent');
 if (argv.includes('-h') || argv.includes('--help')) {
-  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--reader URL] [--force]');
+  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--reader URL] [--tip FLOP] [--era BLOCKS] [--force]');
   process.exit(0);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -91,7 +123,11 @@ async function main() {
       const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
       if (!ch) { skipped++; continue; }
       const escrowRaw = toRawBigInt(ch.escrow);
-      const age = blockNow - ch.openedAt;
+      // strictFiniteNumber: a null openedAt must yield an unproven
+      // (NaN) age for recoverDecision to fail closed on, not
+      // blockNow - 0, which reads as long expired.
+      const openedAt = strictFiniteNumber(ch.openedAt);
+      const age = Number.isFinite(openedAt) ? blockNow - openedAt : NaN;
       const maxDur = ch.sla?.maxDuration; // missing stays undefined: fail-closed
       const isOpen = Boolean(ch.state && Object.prototype.hasOwnProperty.call(ch.state, 'open'));
       const isPendingAck = Boolean(ch.state && (Object.prototype.hasOwnProperty.call(ch.state, 'pendingAck') || Object.prototype.hasOwnProperty.call(ch.state, 'pending_ack')));
@@ -108,20 +144,20 @@ async function main() {
       }
 
       const decision = recoverDecision({
-        isOpen: isOpen || isPendingAck, age, maxDur, escrowRaw, feeRaw: estFee + toRawBigInt(Math.round(TIP_FLOP * 1e18)), force: FORCE,
+        isOpen: isOpen || isPendingAck, age, maxDur, escrowRaw, feeRaw: estFee + TIP_RAW, force: FORCE,
         statusOnly: STATUS_ONLY, paymentInfoOk,
       });
       if (decision.failClosed) failClosed++;
       if (decision.action === 'skip') {
         console.log(`  skip: ${decision.reason}` +
           (decision.reason.includes('anti-loss')
-            ? ` (fee ~${formatFlop(estFee)} FLOP >= escrow ${formatFlop(escrowRaw)} FLOP) — wait for lower fees or pass --force`
+            ? ` (fee+tip ~${formatFlop(estFee + TIP_RAW)} FLOP >= escrow ${formatFlop(escrowRaw)} FLOP) — wait for lower fees or pass --force`
             : ''));
         skipped++;
         continue;
       }
       if (decision.action === 'eligible') {
-        const net = estFee > 0n ? ` | est fee ~${formatFlop(estFee)} FLOP (net +${formatFlop(escrowRaw - estFee)} FLOP)` : '';
+        const net = estFee > 0n ? ` | est fee+tip ~${formatFlop(estFee + TIP_RAW)} FLOP (net +${formatFlop(escrowRaw - estFee - TIP_RAW)} FLOP)` : '';
         console.log(`  ELIGIBLE for ${formatFlop(escrowRaw)} FLOP refund${net}`);
         continue;
       }
@@ -129,8 +165,8 @@ async function main() {
       try {
         const acct = await api.query.system.account(pair.address);
         const freeBal = toRawBigInt(acct.data.free.toString());
-        if (estFee > 0n && freeBal <= estFee) {
-          console.log(`  skip: free balance (${formatFlop(freeBal)} FLOP) too low for timeout fee (~${formatFlop(estFee)} FLOP)`);
+        if (freeBal <= estFee + TIP_RAW) {
+          console.log(`  skip: free balance (${formatFlop(freeBal)} FLOP) too low for timeout fee+tip (~${formatFlop(estFee + TIP_RAW)} FLOP)`);
           skipped++;
           continue;
         }
@@ -140,8 +176,8 @@ async function main() {
         const finished = new Promise((r) => { done = r; });
         const finish = () => { if (!settled) { settled = true; try { unsub?.(); } catch (e) { debugLog('recover', e); } done(); } };
         if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
-        const nonce = nextNonce++;
-        unsub = await tx.signAndSend(pair, { nonce, tip: BigInt(Math.round(TIP_FLOP * 1e18)), era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
+        const nonce = nextNonce;
+        unsub = await tx.signAndSend(pair, { nonce, tip: TIP_RAW, era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
           if (settled) return;
           if (dispatchError) {
             const msg = dispatchError.isModule
@@ -154,21 +190,34 @@ async function main() {
             refunded++; finish();
           }
         });
+        // Advance only once submission succeeded: incrementing
+        // before signAndSend left a nonce gap that blocked every
+        // later refund in the run when submission threw.
+        nextNonce = nonce + 1;
         await Promise.race([finished, sleep(90_000)]);
-        if (!settled) { try { unsub?.(); } catch (e) { debugLog('recover', e); } }
+        if (!settled) {
+          settled = true;
+          try { unsub?.(); } catch (e) { debugLog('recover', e); }
+          console.log('  TIMEOUT: no in-block/finalized status within 90s; outcome unknown, verify on-chain before retrying');
+          failed++;
+        }
       } catch (e) {
+        // Submission may or may not have reached the pool; refetch
+        // accountNextIndex for the next channel instead of guessing
+        // whether this nonce was consumed.
+        nextNonce = null;
         console.log(`  ERROR: ${String(e.message).slice(0, 140)}`);
         failed++;
       }
     }
     console.log(`\nsummary: refunded ${refunded} · skipped ${skipped} · failed ${failed} · fail-closed ${failClosed}`);
     if (failClosed > 0) {
-      console.error(`FAIL-CLOSED: ${failClosed} channel(s) not refunded because fee/maxDuration could not be verified. Investigate before retrying.`);
-      process.exitCode = 1;
+      console.error(`FAIL-CLOSED: ${failClosed} channel(s) not refunded because age/fee/maxDuration could not be verified. Investigate before retrying.`);
     }
+    if (failClosed > 0 || failed > 0) process.exitCode = 1;
   } finally {
     await Promise.race([api.disconnect().catch((e) => debugLog('recover', e)), sleep(3000)]);
   }
 }
 
-main().then(() => process.exit(0)).catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });
+main().then(() => process.exit(process.exitCode || 0)).catch((e) => { console.error('ERROR:', e?.message || e); process.exit(1); });

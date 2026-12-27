@@ -17,7 +17,7 @@ import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
-  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveSessionTimeoutMs, splitList, toRawBigInt,
+  adaptiveTurnPlan, forceOpenPlan, getPassphrase, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, splitList, toRawBigInt,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
@@ -374,7 +374,15 @@ async function getFreeBalanceRaw(api, address) {
 
 async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const stage = makeStage(opts.sessionTimeoutMs);
-  const maxFlop = parseFlopToRaw(String(opts.escrow));
+  // On resume the locked escrow is the journal's, not the CLI
+  // ceiling: a checkpoint payable above the locked escrow is
+  // rejected at close. Fresh opens keep the planned/CLI value.
+  const maxFlop = resume?.channelId
+    ? resolveChannelEscrowRaw({ journalEscrow: resume.escrow, cliEscrow: opts.escrow })
+    : parseFlopToRaw(String(opts.escrow));
+  if (!(maxFlop > 0n)) {
+    throw new Error(`no usable channel escrow (journal=${resume?.escrow ?? 'n/a'}, cli=${opts.escrow}); refusing to sign`);
+  }
   const maxFeeRaw = parseFlopToRaw(String(opts.maxFee));
 
   let liveApi = api;
@@ -659,7 +667,11 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
 
 async function continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi = api, wireVersion = 'flop.chat-turn.v1', rendered = false, resumeCheckpoint = null) {
   const stage = makeStage(opts.sessionTimeoutMs);
-  const maxFlop = parseFlopToRaw(String(opts.escrow));
+  // Journal escrow first, CLI ceiling last; the on-chain snapshot
+  // below overrides both before any checkpoint/session signing.
+  let maxFlop = resolveChannelEscrowRaw({
+    journalEscrow: readJsonSafe(JOURNAL_PATH)?.escrow, cliEscrow: opts.escrow,
+  });
   try {
 
   let opened;
@@ -740,6 +752,25 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     if (!j.snapshotCap) atomicWriteJson(JOURNAL_PATH, { ...j, snapshotCap: String(opened.snapshotCap) });
   }
   const journalAtOpen = readJsonSafe(JOURNAL_PATH) || {};
+  // The on-chain escrow is the absolute truth for what this channel
+  // locked; the journaled escrow is next. The CLI --escrow is only
+  // a fresh-open ceiling and must never become a resumed checkpoint
+  // payable above the locked escrow.
+  const channelEscrowRaw = resolveChannelEscrowRaw({
+    onChainEscrowRaw: opened.escrow,
+    journalEscrow: journalAtOpen.escrow,
+    cliEscrow: opts.escrow,
+  });
+  if (!(channelEscrowRaw > 0n)) {
+    const err = new Error('channel escrow unproven from chain, journal, and CLI; refusing to sign a checkpoint payable');
+    err.channelOpened = true;
+    throw err;
+  }
+  if (channelEscrowRaw !== maxFlop) {
+    console.log(`[escrow] channel escrow ${formatFlop(channelEscrowRaw)} FLOP overrides CLI --escrow ${opts.escrow} for checkpoint/session payable`);
+  }
+  maxFlop = channelEscrowRaw;
+  const escrowLabel = formatFlop(maxFlop, 18).replace(/0+$/, '').replace(/\.$/, '');
   const outcomeTarget = {
     ...target, operator: target.operator || journalAtOpen.operator || null,
   };
@@ -860,7 +891,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     const d = retiredCap0Decision({
       snapshotCap: opened.snapshotCap, journalSnapshotCap: journalAtOpen.snapshotCap, sessionOpenError: String(e?.message || e),
       turnsOk: 0, hasCheckpoint: false, channelId: u8aToHex(channelId),
-      escrow: String(opts.escrow), openedAt: opened.openedAt, maxDuration: opened.maxDuration,
+      escrow: escrowLabel, openedAt: opened.openedAt, maxDuration: opened.maxDuration,
     });
     if (d.retire) {
       const j = readJsonSafe(JOURNAL_PATH) || {};
@@ -879,7 +910,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     const sd = retiredSessionDecision({
       sessionOpenError: String(e?.message || e), turnsOk: 0, hasCheckpoint: false,
       priorAttempts: journalAtOpen.retirement409Attempts || 0,
-      channelId: u8aToHex(channelId), escrow: String(opts.escrow),
+      channelId: u8aToHex(channelId), escrow: escrowLabel,
       openedAt: opened.openedAt, maxDuration: opened.maxDuration,
     });
     if (sd.attempts > (journalAtOpen.retirement409Attempts || 0)) {
@@ -1016,7 +1047,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         receipt = await session.chatTurn(req, (turn) => {
           const nextPayable = forceSettlePayable(rt.basePerTurn, turnsOk + 1, totalGn + turn.gN, opened.pricePerGn);
           if (nextPayable > maxFlop) {
-            throw new Error(`TARIFF_LIMIT: payable ${formatFlop(nextPayable)} > escrow ${opts.escrow}`);
+            throw new Error(`TARIFF_LIMIT: payable ${formatFlop(nextPayable)} > escrow ${escrowLabel}`);
           }
           if (rendered) renderDirectChat(turn, req);
         }, (receipt, checkpoint) => {
@@ -1132,7 +1163,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     lastTurnTokens = Math.ceil(Number(receipt.gN || 0) / 30);
     const payable = forceSettlePayable(rt.basePerTurn, turnsOk, totalGn, opened.pricePerGn);
     const pct = Number((payable * 100n) / maxFlop);
-    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${effectiveMaxTurns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${formatFlop(payable)}/${opts.escrow} FLOP (${pct}%)`);
+    console.log(`  Turn ${String(turnsOk).padStart(2, ' ')}/${effectiveMaxTurns} OK | turn_Gn=${receipt.gN} | total_Gn=${totalGn} | tariff=${formatFlop(payable)}/${escrowLabel} FLOP (${pct}%)`);
 
     if (pct >= 75) {
       console.log('  -> Cumulative tariff reached ~75%+ of escrow — proceeding to settle!');
@@ -1635,7 +1666,7 @@ async function main() {
         channelId: jd.channelId,
         ...(jd.ackDeadline || ev.ackDeadline
           ? { ackDeadline: String(jd.ackDeadline || ev.ackDeadline) } : {}) });
-      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, operator: journal.operator || null, model: journal.model, endpoint: journal.endpoint, checkpoint: cp.mode === 'allowance_close' ? cp : null };
+      resume = { channelId: jd.channelId, seed: journal.seed, miner: journal.miner, operator: journal.operator || null, model: journal.model, endpoint: journal.endpoint, escrow: journal.escrow ?? null, checkpoint: cp.mode === 'allowance_close' ? cp : null };
       console.log(`Channel ${jd.channelId} proven open — will resume ${resume.checkpoint ? (resume.checkpoint.turnRecords ? 'turns from checkpoint records, prefix claim fallback (no session-open)' : 'allowance/close from checkpoint (no session-open)') : 'turns from journal seed'}.`);
     } else {
       console.error(`STOP [unknown]: previous open outcome unproven. Journal preserved at ${JOURNAL_PATH}; no new channel.`);
@@ -1747,13 +1778,17 @@ async function main() {
     let result = null;
     if (resume) {
       const target = { miner: resume.miner, operator: resume.operator || null, model: resume.model, endpoint: resume.endpoint };
-      // Resume --escrow is the journal's locked escrow (supervisor
-      // passes journal_escrow): a >=1.10 channel keeps its 1800
-      // close buffer even though fresh opens now start at 1200 and
-      // upgrade only when the planned escrow reaches 1.10.
-      const resumeOpts = opts.escrow >= 1.10 && !opts.escrowTarget
-        ? { ...opts, closeMarginBlocks: Math.max(opts.closeMarginBlocks, 1800) }
-        : opts;
+      // Resume escrow is the journal's locked escrow, never the
+      // CLI ceiling (the supervisor may pass a fresh-open tier):
+      // a >=1.10 channel keeps its 1800 close buffer even though
+      // fresh opens now start at 1200 and upgrade only when the
+      // planned escrow reaches 1.10.
+      const resumeEscrow = Number(resume.escrow) > 0
+        ? Number(resume.escrow) : opts.escrow;
+      const resumeOpts = resumeEscrow >= 1.10 && !opts.escrowTarget
+        ? { ...opts, escrow: resumeEscrow,
+            closeMarginBlocks: Math.max(opts.closeMarginBlocks, 1800) }
+        : { ...opts, escrow: resumeEscrow };
       result = await runMultiTurnChannel(api, pair, target, resumeOpts, resume);
     }
     const miners = result ? [] : await discoverMiners(opts, api, address);
@@ -1900,7 +1935,8 @@ async function main() {
     };
     const candidateQueue = [...candidates];
     let signedPhaseAttempts = 0;
-    while (!result && candidateQueue.length && offerProbesUsed < 5 &&
+    const offerProbeBudget = 5;
+    while (!result && candidateQueue.length && offerProbesUsed < offerProbeBudget &&
            signedPhaseAttempts < 8) {
       const target = candidateQueue.shift();
       signedPhaseAttempts++;

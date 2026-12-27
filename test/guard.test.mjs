@@ -390,6 +390,12 @@ test('tx scan range follows journal era, not only last 90 blocks', () => {
   assert.ok(r.to - r.from <= 160, 'scan stays bounded');
   const recent = txScanRange({ headNum: 1000 });
   assert.deepEqual(recent, { from: 911, to: 1000 });
+  // Era periods above the old 512 clamp are legitimate mortal
+  // eras; the scan must cover the whole era (bounded at 4096).
+  const era1024 = txScanRange({ headNum: 10000, eraBirth: 1000, eraPeriod: 1024 });
+  assert.equal(era1024.to, 1000 + 1024 + 30);
+  const era8192 = txScanRange({ headNum: 100000, eraBirth: 1000, eraPeriod: 8192 });
+  assert.equal(era8192.to, 1000 + 4096 + 30);
 });
 
 test('allowance decision estimates snapshotCap=currentCap/32 when snapshot is 0 and no journal fallback', () => {
@@ -723,4 +729,15 @@ test('scanTxHttps parallel fallback: errors make unknown, all checked makes not_
   assert.equal(complete.status, 'not_found');
   assert.equal(complete.checkedBlocks, 16);
   assert.equal(complete.totalBlocks, 16);
+
+  // An empty scan range (journal era birth ahead of head) proves
+  // nothing: unknown, never a completed-scan not_found.
+  const empty = await scanTxHttps(txHash, {
+    eraBirth: 1000, eraPeriod: 64,
+    connectApi: async () => makeApi(new Set()),
+  });
+  assert.equal(empty.status, 'unknown');
+  assert.equal(empty.totalBlocks, 0);
+  assert.equal(empty.checkedBlocks, 0);
+  assert.match(empty.error, /empty scan range/);
 });

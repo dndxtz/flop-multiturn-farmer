@@ -28,7 +28,9 @@
 //   * Long-running background mode (--max-duration-sec) keeps one
 //     claim session alive through exact Retry-After busy waits and
 //     receipt-poll cycles until success, a definitive stop, or the
-//     duration budget expires. It never parallelizes claim POSTs.
+//     duration budget expires. The budget covers the whole session,
+//     including any low_balance wait before the first POST. It never
+//     parallelizes claim POSTs.
 //   * Stops immediately on Cloudflare 429 / ip_cooldown / agent_spend_missing to avoid throttling.
 //   * Displays before/after balance and retry summary.
 
@@ -154,6 +156,12 @@ function parseArgs(argv) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  // The duration budget covers the whole session, including any
+  // low_balance wait before the first POST (audit M7): computing
+  // the deadline after that wait let a non-open faucet hold this
+  // process past --max-duration-sec indefinitely.
+  const claimDeadline = opts.maxDurationSec > 0
+    ? Date.now() + opts.maxDurationSec * 1000 : null;
   const config = getConfig();
   const FAUCET = opts.faucet || config.faucet;
   const READERS = opts.readers || config.readers;
@@ -235,14 +243,30 @@ async function main() {
     return;
   }
 
-  // If faucet is low_balance / not open, poll GET /limits every 60s (safe, no POST spam)
+  // If the faucet is low_balance / not open, poll GET /limits
+  // every 60s (safe, no POST spam), but never past the session
+  // duration budget: cap each wait at the remaining budget and
+  // stop at the deadline with no POST sent and saved state intact.
   let waitLow = 0;
   let curStatus = f.status;
+  const exitAtLowBalanceDeadline = () => {
+    console.error(`Reached max claim duration ${opts.maxDurationSec}s while faucet status is ${curStatus}; no claim POST was sent in this session and any saved claim state in ${opts.state} was left untouched. Rerunning resumes it automatically.`);
+    process.exit(1);
+  };
   while (curStatus && curStatus !== 'open') {
+    if (claimDeadline && Date.now() >= claimDeadline) {
+      exitAtLowBalanceDeadline();
+    }
     waitLow++;
+    const waitMs = claimDeadline
+      ? Math.min(60_000, Math.max(0, claimDeadline - Date.now()))
+      : 60_000;
     const nowStr = new Date().toLocaleTimeString('id-ID', { hour12: false });
-    console.log(`[${nowStr}] Faucet is ${curStatus} (waiting for refill, check #${waitLow}) — re-checking /limits in 60s...`);
-    await sleep(60_000);
+    console.log(`[${nowStr}] Faucet is ${curStatus} (waiting for refill, check #${waitLow}) — re-checking /limits in ${Math.ceil(waitMs / 1000)}s...`);
+    await sleep(waitMs);
+    if (claimDeadline && Date.now() >= claimDeadline) {
+      exitAtLowBalanceDeadline();
+    }
     const l2 = await httpJson(`${FAUCET}/limits`);
     curStatus = l2.json?.faucet?.status || curStatus;
   }
@@ -327,8 +351,10 @@ async function main() {
   };
   // Persist before the first POST so a killed process resumes the same nonce.
   persist();
-  const claimDeadline = opts.maxDurationSec > 0
-    ? Date.now() + opts.maxDurationSec * 1000 : null;
+  if (claimDeadline && Date.now() >= claimDeadline) {
+    console.error(`Reached max claim duration ${opts.maxDurationSec}s before the first claim attempt. Claim state saved in ${opts.state}; rerunning resumes it automatically.`);
+    process.exit(1);
+  }
 
   const useAsync = chainRes.json.asyncClaims === true;
   const buildPayload = (forceAsync = false) => {
