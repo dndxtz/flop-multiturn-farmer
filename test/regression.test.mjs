@@ -51,3 +51,35 @@ test('bug6: empty close reply errors, never implicit forceSettle', async () => {
   assert.deepEqual(await guardedCloseSubmit(async () => ({ txHash: '0x1' }))(), { txHash: '0x1' });
   assert.match(spend, /guardedCloseSubmit/);
 });
+
+const claim = fs.readFileSync(new URL('../claim_async.mjs', import.meta.url), 'utf8');
+const recover = fs.readFileSync(new URL('../recover.mjs', import.meta.url), 'utf8');
+
+test('audit1: stale-receipt poll exit gated on rotation opt-in', () => {
+  assert.match(claim, /FLOP_CLAIM_STALE_RECEIPT_ROTATE === '1' && staleReceiptPollExit\(/);
+});
+
+test('audit2: confirmed journal persists channel window strings', () => {
+  assert.match(spend, /openedAt: String\(opened\.openedAt\)/);
+  assert.match(spend, /maxDuration: String\(opened\.maxDuration\)/);
+  assert.match(spend, /expiryBlock: String\(BigInt\(opened\.openedAt\) \+ BigInt\(opened\.maxDuration\)\)/);
+});
+
+test('audit3: hung-leg exhausted path may force-settle, chain Open rechecked', async () => {
+  assert.match(spend, /hungLegExhausted: true/);
+  assert.match(spend, /closeInFlight: hungLegExhausted \? false/);
+  const { forceSettleDecision } = await import('../lib/force-settle.mjs');
+  const base = { enabled: true, hasClaim: true, evidencePresent: true, escrowRaw: 100n, feeRaw: 1n };
+  assert.equal(forceSettleDecision({ ...base, stateName: 'open', closeInFlight: false }).action, 'force-settle');
+  assert.equal(forceSettleDecision({ ...base, stateName: 'settling', closeInFlight: false }).action, 'skip');
+  assert.equal(forceSettleDecision({ ...base, stateName: 'open', closeInFlight: true }).action, 'skip');
+});
+
+test('audit4: finalize skips cleanly when free balance cannot cover fee', () => {
+  assert.match(recover, /freeBal <= fFee/);
+  assert.match(recover, /too low for finalize fee\+tip/);
+});
+
+test('audit5: direct offer log shows verified/total', () => {
+  assert.match(spend, /direct=\$\{verifiedDirect\.length\}\/\$\{directOffers\.length\}/);
+});

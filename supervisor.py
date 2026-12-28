@@ -1163,7 +1163,7 @@ def parse_spend(text):
         "freshPlanBelowFloor": "(fresh canonical job plan below floor:" in text,
         "capacityFullyReserved": bool(re.search(
                 r"capacity reservation (?:fully_reserved|no_cap|too_many_reservations|does not fit)", text)),
-        "openTxDispatchFailed": "tx dispatch failed on chain" in text.lower(),
+        "openTxDispatchFailed": bool(re.search(r"tx dispatch failed (?:on chain|in finalized block)", text, re.I)),
         "noMiners": "No ready miners" in text,
         # Expired-resume park evidence (2026-12-25 w0/w1: Open past
         # openedAt+maxDuration, /session/info 401 every 60s for

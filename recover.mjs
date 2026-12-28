@@ -150,6 +150,13 @@ async function main() {
         }
         if (STATUS_ONLY) { console.log('  ELIGIBLE for finalize (miner payout)'); continue; }
         try {
+          const acct = await api.query.system.account(pair.address);
+          const freeBal = toRawBigInt(acct.data.free.toString());
+          if (freeBal <= fFee) {
+            console.log(`  skip: free balance (${formatFlop(freeBal)} FLOP) too low for finalize fee+tip (~${formatFlop(fFee)} FLOP)`);
+            skipped++;
+            continue;
+          }
           if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
           const nonce = nextNonce;
           let fdone; let fsettled = false; let funsub;

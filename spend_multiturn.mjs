@@ -500,7 +500,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const discoveredOffers = mergeSignedOffersBySource({
     direct: verifiedDirect, mailbox: mailboxOffers, indexer: indexerOffers,
   });
-  console.log(`[offers] sources mailbox=${mailboxOffers.length} indexers=${indexerOffers.length} direct=${directOffers.length} deduped=${discoveredOffers.length}`);
+  console.log(`[offers] sources mailbox=${mailboxOffers.length} indexers=${indexerOffers.length} direct=${verifiedDirect.length}/${directOffers.length} deduped=${discoveredOffers.length}`);
   let headBlock = null;
   try {
     const header = await api.rpc.chain.getHeader();
@@ -854,9 +854,18 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   }
   if (!opened) throw new Error('Channel did not reach Open state at finalized head');
   console.log(formatChannelWindow({ phase: resumeCheckpoint ? 'resume-open' : 'open', block: openedBlock, channel: opened }));
-  if (positiveCap(opened.snapshotCap) > 0n) {
+  {
+    // Persist the on-chain channel window in the confirmed journal so
+    // the supervisor can prove expiry for inactive-slot journals
+    // (reserved operator release) instead of blocking forever.
     const j = readJsonSafe(JOURNAL_PATH) || {};
-    if (!j.snapshotCap) atomicWriteJson(JOURNAL_PATH, { ...j, snapshotCap: String(opened.snapshotCap) });
+    atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed',
+      channelId: u8aToHex(channelId),
+      ...(positiveCap(opened.snapshotCap) > 0n && !j.snapshotCap
+        ? { snapshotCap: String(opened.snapshotCap) } : {}),
+      openedAt: String(opened.openedAt),
+      maxDuration: String(opened.maxDuration),
+      expiryBlock: String(BigInt(opened.openedAt) + BigInt(opened.maxDuration)) });
   }
   const journalAtOpen = readJsonSafe(JOURNAL_PATH) || {};
   // The on-chain escrow is the absolute truth for what this channel
@@ -1474,14 +1483,20 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // (journal already close-unknown with the evidence); false = skipped
   // or failed and the caller continues with the existing behaviour.
   let submitCloseRef = null;
-  const forceSettleFallback = async (why, snap) => {
+  const forceSettleFallback = async (why, snap, { hungLegExhausted = false } = {}) => {
     if (!forceSettleFallbackEnabled(process.env)) return false;
     try {
       if (!httpsRt || !httpsApi) await connectHttpsRt();
       const res = await attemptForceSettle({
         api: httpsApi, chain: httpsRt.chain, channelId,
         claim: checkpointClaim || (session ? session.forceSettlement() : null),
-        address: pair.address, closeInFlight: !!submitCloseRef?.isInFlight?.(),
+        address: pair.address,
+        // Decision: after the watchdog escalation cap is exhausted on a
+        // hung SDK leg, force-settle may proceed despite the leg still
+        // being pending (it cannot be cancelled; waiting only loses the
+        // channel to expiry). attemptForceSettle still re-reads chain
+        // state and requires state === 'open' before submitting.
+        closeInFlight: hungLegExhausted ? false : !!submitCloseRef?.isInFlight?.(),
         log: (m) => console.log(`   ${m}`),
       });
       if (!res.posted) return false;
@@ -1620,10 +1635,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
       }
       if (coopErr.code === 'CLOSE_ESCALATION_EXHAUSTED' && forceSettleFallbackEnabled(process.env)) {
         // Hung SDK leg, watchdog cap exhausted, still far from expiry.
-        // The leg cannot be cancelled, so the in-flight guard normally
-        // skips; if it settled meanwhile the fallback may post.
+        // The leg cannot be cancelled; by explicit decision the
+        // fallback proceeds past the in-flight guard on this path only,
+        // after re-reading on-chain state === 'open'.
         console.log('   [force-settle] early trigger: hung close delivery exhausted watchdog escalations, channel still Open far from expiry');
-        if (await forceSettleFallback('hung close delivery, watchdog escalations exhausted', snap)) {
+        if (await forceSettleFallback('hung close delivery, watchdog escalations exhausted', snap, { hungLegExhausted: true })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
         // Not posted: keep the original behaviour (poll expiry+grace).

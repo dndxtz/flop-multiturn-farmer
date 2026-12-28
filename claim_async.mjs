@@ -394,7 +394,10 @@ async function main() {
       const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims/status`, undefined, 30_000,
         { authorization: `Bearer ${receipt}` });
       noteClaimOutcome(r);
-      if (staleReceiptPollExit({
+      // Rotation is opt-in (FLOP_CLAIM_STALE_RECEIPT_ROTATE=1); without
+      // it, exiting the poll early would make the main loop re-POST
+      // every ~30s and trigger a 429 ban. Keep polling the receipt.
+      if (process.env.FLOP_CLAIM_STALE_RECEIPT_ROTATE === '1' && staleReceiptPollExit({
         status: r.status, receiptCreatedAt, nonJson502Count,
         staleEscapeUsed, minAgeMs: claimStaleReceiptMinAgeMs(),
       })) {
