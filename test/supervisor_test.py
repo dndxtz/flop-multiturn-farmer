@@ -108,10 +108,16 @@ class SupervisorStateTest(unittest.TestCase):
             pause("STOP [429] reason=rate_limited "
                   "retry_after_seconds=28800: do not retry"),
             28800)
+        # Short Retry-After still pauses an hour: the faucet
+        # repeats 60s while effectively banning the caller.
+        self.assertEqual(
+            pause("STOP [429] reason=faucet_rate_limited "
+                  "retry_after_seconds=60: do not retry"),
+            3600)
         self.assertEqual(
             pause("STOP [429] reason=rate_limited "
                   "retry_after_seconds=60: do not retry"),
-            60)
+            3600)
         self.assertEqual(pause("503 faucet_busy busy_queue"), 0)
 
 

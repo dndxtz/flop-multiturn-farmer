@@ -1615,8 +1615,10 @@ def claim_rate_limit_pause_seconds(text):
     faucet reason and Retry-After value. Older segments only contain
     the generic STOP [429] text, so both forms are recognised. A
     IP-budget and unknown-duration limits retain a six-hour
-    minimum. A transient rate limit with an explicit Retry-After
-    pauses for that server-provided duration.
+    minimum. A transient rate limit pauses for at least one hour:
+    the faucet repeats a 60-second Retry-After while effectively
+    banning the caller, so honouring 60 seconds only re-triggers
+    the limit (live 2026-12-28, dozens of 429s in a row).
     """
     text = str(text or "")
     if "ip_daily_budget" not in text and "STOP [429]" not in text:
@@ -1627,7 +1629,7 @@ def claim_rate_limit_pause_seconds(text):
     retry_after = int(match.group(1)) if match else 0
     if "ip_daily_budget" in text or "reason=" not in text or retry_after <= 0:
         return max(6 * 3600, retry_after)
-    return retry_after
+    return max(3600, retry_after)
 
 
 def claim_now(reason, escrow=None):
