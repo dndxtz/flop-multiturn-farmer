@@ -32,8 +32,8 @@ test('journal: nonce consumed but no channel found -> unknown, never retry', () 
   assert.equal(d.outcome, 'unknown');
 });
 
-test('journal: tx failed on chain -> dead', () => {
-  const d = journalDecision({ journal: J, txStatus: 'failed', channelId: null, channelState: null, accountNonceNow: 8, finalizedBlock: 120 });
+test('journal: tx failed in finalized block -> dead', () => {
+  const d = journalDecision({ journal: J, txStatus: 'failed', txBlock: 120, channelId: null, channelState: null, accountNonceNow: 8, finalizedBlock: 120 });
   assert.equal(d.outcome, 'dead');
 });
 

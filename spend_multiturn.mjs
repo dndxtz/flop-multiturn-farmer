@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Keyring } from '@polkadot/keyring';
-import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
+import { cryptoWaitReady, decodeAddress, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
@@ -30,15 +30,16 @@ import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
 import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision } from './lib/force-settle.mjs';
-import { closePollDecision, closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
+import { closePollDecision, closeReadinessDecision, createCloseDelivery, guardedCloseSubmit, requireSettledClose } from './lib/close-delivery.mjs';
+import { verifySignedOffers } from './lib/offer-verify.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
 // loaded through the pinned-version adapter in lib/sdk.mjs.
 const cc = await loadSdkInternal();
 const { sameSessionAccount } = cc.directSession;
-const { SessionKey, ready: cryptoReady } = cc.crypto;
-const { signOfferAcceptance } = cc.offers;
+const { SessionKey, ready: cryptoReady, verify: verifySignature } = cc.crypto;
+const { signOfferAcceptance, sessionOfferMessage } = cc.offers;
 const { ChannelSession } = cc.session;
 const { STRUCTURED_CHAT_TURN_VERSION, encodeChatTurnEnvelope, evaluateReceiptTiming, u8aEq } = cc.protocol;
 const { decodeTextTurnOutput } = cc.transportHttp;
@@ -486,9 +487,18 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     Promise.all((OFFER_INDEXER_URLS || []).map(fetchIndexerOffers)),
     fetchDirectOffer(),
   ]);
-  const indexerOffers = indexerGroups.flat();
+  // Indexer and direct-quote rows are only decoded by offerFromRow;
+  // verify miner signatures exactly like SDK verifiedDirectOffers
+  // and drop forged rows before selection (bugfix 5). Mailbox rows
+  // come from the SDK runtime offer path.
+  const offerVerifyOpts = {
+    genesisHash: api.genesisHash.toU8a(), sessionOfferMessage,
+    verify: verifySignature, decodeAddress,
+  };
+  const indexerOffers = verifySignedOffers(indexerGroups.flat(), offerVerifyOpts);
+  const verifiedDirect = verifySignedOffers(directOffers, offerVerifyOpts);
   const discoveredOffers = mergeSignedOffersBySource({
-    direct: directOffers, mailbox: mailboxOffers, indexer: indexerOffers,
+    direct: verifiedDirect, mailbox: mailboxOffers, indexer: indexerOffers,
   });
   console.log(`[offers] sources mailbox=${mailboxOffers.length} indexers=${indexerOffers.length} direct=${directOffers.length} deduped=${discoveredOffers.length}`);
   let headBlock = null;
@@ -829,6 +839,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         banMiner(target.miner, 6 * 60);
         const ackErr = new Error(`miner ack timed out (PendingAck past ackDeadline ${ackDeadline}, block ${block}); escrow locked until expireForceOpen — journal expired-open, no futile resume`);
         ackErr.channelOpened = true; ackErr.ackTimeout = true;
+        ackErr.outcomeRecorded = true; ackErr.channelId = u8aToHex(channelId);
         throw ackErr;
       }
       if (w % 30 === 0) console.log(`[force-ack] PendingAck block=${block} ackDeadline=${ackDeadline || 'unknown'}; waiting miner ack...`);
@@ -1536,9 +1547,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   console.log('Closing & settling channel (cooperative close)...');
   let settlement;
   const submitClose = createCloseDelivery({
+    // Empty miner close reply must error, never fall through to
+    // SDK implicit forceSettle (bugfix 6).
     closeFn: () => checkpointClaim
-      ? closeRt.close(checkpointClaim, key, scanFrom)
-      : session.closeCooperative((claim) => closeRt.close(claim, key, scanFrom)),
+      ? guardedCloseSubmit((claim) => closeRt.close(claim, key, scanFrom))(checkpointClaim)
+      : session.closeCooperative(guardedCloseSubmit((claim) => closeRt.close(claim, key, scanFrom))),
     pollClosed: async () => {
       const snap = await freshCloseSnapshot();
       return !!(snap?.channel && snap.channel.state !== 'Open');
@@ -1819,13 +1832,18 @@ async function main() {
   let resume = null;
   const restoredTerminalState = journal?.address === address
     ? terminalJournalRestoreState(journal) : null;
-  if (journal?.txHash && restoredTerminalState && journal.state !== restoredTerminalState) {
+  if (journal?.txHash && restoredTerminalState && journal.state !== restoredTerminalState && !(opts.dryRun && !opts.clearPending)) {
     // Self-heal a clobbered/mislabelled retired state (evidence preserved).
     atomicWriteJson(JOURNAL_PATH, { ...journal, state: restoredTerminalState });
     journal.state = restoredTerminalState;
     console.log(`Journal ${restoredTerminalState} evidence restored (state was clobbered) — slot free.`);
   }
-  if (journal?.txHash && journal.address === address && !isTerminalJournal(journal) && !opts.clearPending) {
+  if (opts.dryRun && !opts.clearPending && journal?.txHash && !isTerminalJournal(journal)) {
+    // Dry-run validates candidates only: never resume a channel,
+    // never send a signed close, never write the journal (bugfix 3).
+    // --clear-pending --dry-run keeps its explicit clear flow below.
+    console.log('[dry-run] Open journal present; resume skipped, journal untouched.');
+  } else if (journal?.txHash && journal.address === address && !isTerminalJournal(journal) && !opts.clearPending) {
     console.log(`Open journal found (state=${journal.state}, tx ${journal.txHash}) — reconciling from chain...`);
     const ev = await gatherJournalEvidence(journal, address, READERS, RPCS);
     const jd = journalDecision({ journal, ...ev });
@@ -1865,7 +1883,7 @@ async function main() {
 
   // Pending unreconciled open from a previous run: reconcile first.
   const savedPending = readJsonSafe(PENDING_OPEN_PATH);
-  if (savedPending?.txHash && savedPending.address === address && !opts.clearPending) {
+  if (savedPending?.txHash && savedPending.address === address && !opts.clearPending && !opts.dryRun) {
     console.log(`Pending unreconciled open found (tx ${savedPending.txHash}, miner ${savedPending.miner}) — reconciling...`);
     const rec = await reconcileOpen({
       txHash: savedPending.txHash, beforeIds: null, address, readers: READERS, rpcs: RPCS,
@@ -1962,6 +1980,7 @@ async function main() {
       }
     }
     let result = null;
+    if (resume && opts.dryRun) { console.log('[dry-run] Resume suppressed; no channel action taken.'); resume = null; }
     if (resume) {
       const target = { miner: resume.miner, operator: resume.operator || null, model: resume.model, endpoint: resume.endpoint };
       // Resume escrow is the journal's locked escrow, never the
@@ -2117,11 +2136,13 @@ async function main() {
         }
         const msg = String(e?.message || e);
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
-        if (e?.channelOpened && isMinerSessionFailure(msg)) {
+        if (e?.channelOpened && isMinerSessionFailure(msg) && !e?.outcomeRecorded) {
           // Escrow opened, miner then failed to serve/sign: record
           // it so ranking stops picking accept-only miners. Our own
-          // RPC/machine failures are excluded above.
-          recordMinerOutcome(target, 'session-fail');
+          // RPC/machine failures are excluded above. One channel,
+          // one record: ack timeout already recorded at the throw
+          // site with its channelId (bugfix 2).
+          recordMinerOutcome(target, 'session-fail', 0, { channelId: e?.channelId || null });
           banMiner(target.miner, 6 * 60);
         }
         if (e?.channelOpened || (e?.channelOpened !== false && /Channel dibuka|not ready|tidak kunjung/i.test(msg))) {

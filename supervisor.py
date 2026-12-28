@@ -3851,7 +3851,80 @@ def external_spend_processes():
             continue
     return out
 
-def reserved_miners_operators(slot, rows=None, external=None):
+
+def _journal_channel_expiry_block(j):
+    """Proven channel expiry block from journal fields, or None."""
+    if not isinstance(j, dict):
+        return None
+    for key in ("expiryBlock", "expiresAtBlock"):
+        try:
+            if j.get(key):
+                return int(j[key])
+        except Exception:
+            pass
+    retired = j.get("retired") or {}
+    try:
+        if retired.get("expiryBlock"):
+            return int(retired["expiryBlock"])
+    except Exception:
+        pass
+    try:
+        opened = j.get("openedAt")
+        duration = j.get("maxDuration")
+        if opened and duration:
+            return int(opened) + int(duration)
+    except Exception:
+        pass
+    return None
+
+def _journal_channel_expired(j, current_block):
+    """True only with primary evidence: current block past expiry.
+
+    A confirmed journal whose channel is proven past
+    openedAt+maxDuration (or its recorded expiryBlock) can never
+    serve again, so it must not reserve its miner/operator
+    forever. The journal itself is never deleted here; escrow
+    recovery stays exact-channel and fee-checked (bugfix 1).
+    """
+    expiry = _journal_channel_expiry_block(j)
+    if expiry is None or current_block is None:
+        return False
+    try:
+        return int(current_block) > expiry
+    except Exception:
+        return False
+
+_finalized_block_cache = {"at": 0.0, "block": None}
+
+def finalized_block_number():
+    """Finalized head number, cached 25s; None when unreadable."""
+    now = time.time()
+    if now - _finalized_block_cache["at"] < 25:
+        return _finalized_block_cache["block"]
+    def rpc(url, method, params=None):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                             "params": params or []}).encode(),
+            headers={"content-type": "application/json",
+                     "user-agent": "flop-supervisor/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)["result"]
+    block = None
+    for url in HTTPS_RPC_URLS:
+        try:
+            genesis = rpc(url, "chain_getBlockHash", [0])
+            if str(genesis).lower() != TESTNET_GENESIS:
+                continue
+            fin = rpc(url, "chain_getFinalizedHead")
+            block = int(rpc(url, "chain_getHeader", [fin])["number"], 16)
+            break
+        except Exception:
+            continue
+    _finalized_block_cache.update(at=now, block=block)
+    return block
+
+def reserved_miners_operators(slot, rows=None, external=None, current_block=None):
     """Miners/operators other slots already own.
 
     Sources, strongest first: nonterminal journals, persisted
@@ -3875,6 +3948,17 @@ def reserved_miners_operators(slot, rows=None, external=None):
         if s2 == slot:
             continue
         j = journal_record(s2)
+        # Inactive slot (outside MAX_PARALLEL) with a channel proven
+        # past expiry: no longer blocks its miner/operator. Journal
+        # is preserved; only the reservation ends (bugfix 1).
+        expired_inactive = bool(
+            s2 >= MAX_PARALLEL and j
+            and j.get("state") == "confirmed"
+            and _journal_channel_expired(
+                j, current_block if current_block is not None
+                else finalized_block_number()))
+        if expired_inactive:
+            continue
         if j and not _journal_is_terminal(j):
             if j.get("miner"):
                 miners.add(str(j["miner"]).lower())
