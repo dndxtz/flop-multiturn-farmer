@@ -881,6 +881,26 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertFalse(self.sup.parse_spend(
             "capacity reservation read failed")["capacityFullyReserved"])
 
+    def test_parse_spend_preopen_skip_cooldown_reasons(self):
+        for text, key in (
+            ("Skip miner 5abc (endpoint HTTP 502)", "endpointUnreachable"),
+            ("Skip miner 5abc (endpoint HTTP 503)", "endpointUnreachable"),
+            ("Skip miner 5abc (endpoint HTTP 504)", "endpointUnreachable"),
+            ("Skip miner 5abc (endpoint unreachable: timeout)",
+             "endpointUnreachable"),
+            ("Skip miner 5abc https://x (pre-sign serving gate: queue); "
+             "no escrow opened", "preSignGateSkip"),
+            ("Skip miner 5abc (fresh canonical job plan below floor: "
+             "gateTurns=8); no escrow opened", "freshPlanBelowFloor"),
+        ):
+            self.assertTrue(self.sup.parse_spend(text)[key], text)
+        self.assertFalse(self.sup.parse_spend(
+            "Skip miner 5abc (endpoint HTTP 404)")["endpointUnreachable"])
+        import inspect
+        worker_src = inspect.getsource(self.sup.worker)
+        self.assertIn('r.get("preSignGateSkip")', worker_src)
+        self.assertIn('r.get("freshPlanBelowFloor")', worker_src)
+
     def test_dispatch_cooldown_only_terminal_all_candidates_dead(self):
         decide = self.sup.open_tx_dispatch_cooldown_miner
         miner_a = "5" + "A" * 47

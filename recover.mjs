@@ -49,9 +49,9 @@ const ERA_PERIOD = (() => {
     console.error('Invalid --era: missing value (expected a positive integer).');
     process.exit(1);
   }
-  const era = Number(flag ?? 64);
+  const era = Number(flag ?? (process.env.FLOP_RECOVER_ERA_PERIOD || 128));
   if (!Number.isSafeInteger(era) || era <= 0 || era > 65_536) {
-    console.error(`Invalid --era ${JSON.stringify(flag)}: expected an integer in 1..65536.`);
+    console.error(`Invalid --era ${JSON.stringify(flag ?? process.env.FLOP_RECOVER_ERA_PERIOD)}: expected an integer in 1..65536.`);
     process.exit(1);
   }
   return era;

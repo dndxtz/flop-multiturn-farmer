@@ -1157,7 +1157,10 @@ def parse_spend(text):
             "[session-info-proof] skip miner=" in text,
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
-        "endpointUnreachable": "endpoint unreachable" in text.lower(),
+        "endpointUnreachable": bool(re.search(
+                r"endpoint (?:unreachable|http 50[234])", text, re.I)),
+        "preSignGateSkip": "(pre-sign serving gate:" in text,
+        "freshPlanBelowFloor": "(fresh canonical job plan below floor:" in text,
         "capacityFullyReserved": bool(re.search(
                 r"capacity reservation (?:fully_reserved|no_cap|too_many_reservations|does not fit)", text)),
         "openTxDispatchFailed": "tx dispatch failed on chain" in text.lower(),
@@ -4696,6 +4699,8 @@ def worker(slot):
                     and (r.get("endpointUnreachable")
                          or r.get("capacityFullyReserved")
                          or r.get("offerOnlyNoOffer")
+                         or r.get("preSignGateSkip")
+                         or r.get("freshPlanBelowFloor")
                          or r.get("sessionInfoProofRejected"))):
                 # Pick flapped out of the gate, or its endpoint was
                 # unreachable, before any signature: no escrow moved,

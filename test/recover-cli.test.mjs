@@ -48,6 +48,16 @@ test('recover tip ignores FLOP_OPEN_TIP_FLOP; flag beats env', () => {
   assert.equal(flagWins.status, 0, flagWins.stderr);
 });
 
+test('recover era env default/override; flag beats env', () => {
+  const bad = runRecover(['--status', '--agent', '5Agent'],
+    { FLOP_RECOVER_ERA_PERIOD: 'nope' });
+  assert.equal(bad.status, 1, bad.stderr);
+  assert.match(bad.stderr, /Invalid --era/);
+  const flagWins = runRecover(['--era', '128', '--help'],
+    { FLOP_RECOVER_ERA_PERIOD: 'nope' });
+  assert.equal(flagWins.status, 0, flagWins.stderr);
+});
+
 test('recover accepts a valid --tip/--era (help exits cleanly)', () => {
   const out = runRecover(['--tip', '0.07', '--era', '256', '--help']);
   assert.equal(out.status, 0, out.stderr);
