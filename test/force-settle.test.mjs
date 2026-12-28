@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  attemptForceSettle, channelStateName, finalizeDecision, forceSettleDecision,
+  attemptForceSettle, channelStateName, submitForceSettle, finalizeDecision, forceSettleDecision,
   forceSettleFallbackEnabled, isToplocMissingError, settlingChallengeEnd,
 } from '../lib/force-settle.mjs';
 
@@ -183,4 +183,51 @@ test('attemptForceSettle submits under nonce lock and skips negative tip fee', a
   });
   assert.equal(bad.posted, false);
   assert.equal(calls, 1);
+});
+
+// HttpProvider regression: signAndSend with a subscription callback
+// throws on HttpProvider, so the pair path must sign offline,
+// submitExtrinsic the hex, and poll channel state to Settling.
+test('submitForceSettle with pair signs offline and polls to Settling', async () => {
+  const calls = [];
+  let polls = 0;
+  const claim = { channelId: '0x01', finalRoot: 'r', aggregateGn: 1n,
+    claimedMeasuredRoot: 'm', agentReceiptSig: 's', transcriptRef: null };
+  const api = {
+    tx: { computeChannel: { forceSettle: (...args) => {
+      calls.push(['forceSettle', args.length]);
+      return {
+        signAsync: async (pair, opts) => { calls.push(['signAsync', pair.address, opts]); },
+        signAndSend: () => { throw new Error('Subscriptions are not supported with the HttpProvider'); },
+        toHex: () => '0xdeadbeef',
+      };
+    } } },
+    rpc: {
+      system: { accountNextIndex: async (addr) => { calls.push(['nonce', addr]); return 7; } },
+      author: { submitExtrinsic: async (hex) => {
+        calls.push(['submitExtrinsic', hex]);
+        return { toHex: () => '0xtxhash' };
+      } },
+    },
+    query: { computeChannel: { channels: async (id) => {
+      calls.push(['channels', id]);
+      polls++;
+      return { toJSON: () => (polls < 2
+        ? { state: { open: null } }
+        : { state: { settling: { challengeEnd: 4242 } } }) };
+    } } },
+  };
+  const res = await submitForceSettle({
+    api, chain: null, claim, pair: { address: '5Pair' }, channelId: '0x01',
+    env: {}, pollMs: 1, timeoutMs: 5_000,
+  });
+  assert.equal(res.txHash, '0xtxhash');
+  assert.equal(res.challengeEnd, 4242n);
+  const sign = calls.find((c) => c[0] === 'signAsync');
+  assert.equal(sign[1], '5Pair');
+  assert.equal(sign[2].nonce, 7);
+  assert.equal(sign[2].era, 128);
+  assert.ok(sign[2].tip > 0n);
+  assert.deepEqual(calls.find((c) => c[0] === 'submitExtrinsic'), ['submitExtrinsic', '0xdeadbeef']);
+  assert.equal(polls, 2);
 });
