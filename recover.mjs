@@ -17,6 +17,7 @@ import {
   splitList,
 } from './lib/common.mjs';
 import { connectVerifiedRpc } from './lib/rpc.mjs';
+import { channelStateName, finalizeDecision, settlingChallengeEnd } from './lib/force-settle.mjs';
 
 const argv = process.argv.slice(2);
 const config = getConfig();
@@ -73,7 +74,7 @@ async function openChannels(agent) {
       const r = await fetch(`${reader}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' }, signal: AbortSignal.timeout(20_000) });
       const j = await r.json();
       if (!Array.isArray(j.data)) throw new Error('unexpected reader response');
-      return j.data.filter((c) => ['open', 'pending_ack', 'pendingAck'].includes(c.status));
+      return j.data.filter((c) => ['open', 'pending_ack', 'pendingAck', 'settling', 'Settling'].includes(c.status));
     } catch (e) {
       console.log(`   reader ${i}/5 failed (${String(e.message).slice(0, 60)})...`);
       await sleep(5000);
@@ -123,6 +124,65 @@ async function main() {
       const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
       if (!ch) { skipped++; continue; }
       const escrowRaw = toRawBigInt(ch.escrow);
+      // Force-settled channel: pay the miner via finalize once the
+      // challenge window has elapsed. Never touches Open channels.
+      if (channelStateName(ch) === 'settling') {
+        const challengeEnd = settlingChallengeEnd(ch);
+        console.log(`\n${c.channelId.slice(0, 16)}…  SETTLING escrow ${formatFlop(escrowRaw)} FLOP | challengeEnd ${challengeEnd}`);
+        const ftx = api.tx.computeChannel.finalize(c.channelId);
+        let fFee = 0n;
+        let fInfoOk = true;
+        try {
+          fFee = toRawBigInt((await ftx.paymentInfo(agent)).partialFee.toString()) + TIP_RAW;
+        } catch (e) {
+          fInfoOk = false;
+          console.log(`  paymentInfo failed (${String(e?.message || e).slice(0, 100)}) — fail-closed`);
+        }
+        const fd = finalizeDecision({
+          stateName: 'settling', block: blockNow, challengeEnd,
+          escrowRaw, feeRaw: fFee, paymentInfoOk: fInfoOk, force: FORCE,
+        });
+        if (fd.failClosed) failClosed++;
+        if (fd.action !== 'finalize') {
+          console.log(`  ${fd.action}: ${fd.reason}`);
+          skipped++;
+          continue;
+        }
+        if (STATUS_ONLY) { console.log('  ELIGIBLE for finalize (miner payout)'); continue; }
+        try {
+          if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
+          const nonce = nextNonce;
+          let fdone; let fsettled = false; let funsub;
+          const ffinished = new Promise((r) => { fdone = r; });
+          const ffinish = () => { if (!fsettled) { fsettled = true; try { funsub?.(); } catch (e) { debugLog('recover', e); } fdone(); } };
+          funsub = await ftx.signAndSend(pair, { nonce, tip: TIP_RAW, era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
+            if (fsettled) return;
+            if (dispatchError) {
+              const msg = dispatchError.isModule
+                ? (() => { const m = api.registry.findMetaError(dispatchError.asModule); return `${m.section}.${m.method}`; })()
+                : dispatchError.toString();
+              console.log(`  REJECTED ${msg}`);
+              failed++; ffinish();
+            } else if (status.isInBlock || status.isFinalized) {
+              console.log(`  FINALIZED tx ${txHash.toHex()}`);
+              refunded++; ffinish();
+            }
+          });
+          nextNonce = nonce + 1;
+          await Promise.race([ffinished, sleep(90_000)]);
+          if (!fsettled) {
+            fsettled = true;
+            try { funsub?.(); } catch (e) { debugLog('recover', e); }
+            console.log('  TIMEOUT: no in-block/finalized status within 90s; outcome unknown, verify on-chain before retrying');
+            failed++;
+          }
+        } catch (e) {
+          nextNonce = null;
+          console.log(`  ERROR: ${String(e.message).slice(0, 140)}`);
+          failed++;
+        }
+        continue;
+      }
       // strictFiniteNumber: a null openedAt must yield an unproven
       // (NaN) age for recoverDecision to fail closed on, not
       // blockNow - 0, which reads as long expired.

@@ -29,6 +29,7 @@ import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
+import { attemptForceSettle, forceSettleFallbackEnabled } from './lib/force-settle.mjs';
 import { closePollDecision, closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
@@ -1456,6 +1457,34 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
   };
 
+  // Opt-in force-settle fallback (FLOP_FORCE_SETTLE_FALLBACK=1, default
+  // off). Called only on terminal cooperative-close paths where the
+  // channel is still Open. Returns true when force_settle was posted
+  // (journal already close-unknown with the evidence); false = skipped
+  // or failed and the caller continues with the existing behaviour.
+  let submitCloseRef = null;
+  const forceSettleFallback = async (why, snap) => {
+    if (!forceSettleFallbackEnabled(process.env)) return false;
+    try {
+      if (!httpsRt || !httpsApi) await connectHttpsRt();
+      const res = await attemptForceSettle({
+        api: httpsApi, chain: httpsRt.chain, channelId,
+        claim: checkpointClaim || (session ? session.forceSettlement() : null),
+        address: pair.address, closeInFlight: !!submitCloseRef?.isInFlight?.(),
+        log: (m) => console.log(`   ${m}`),
+      });
+      if (!res.posted) return false;
+      markCloseUnknown(`force-settle posted (${why}); finalize after challengeEnd ${res.challengeEnd} via recover.mjs; tx ${res.txHash}`, snap);
+      const j = readJsonSafe(JOURNAL_PATH) || {};
+      atomicWriteJson(JOURNAL_PATH, { ...j, forceSettle: {
+        txHash: res.txHash, challengeEnd: String(res.challengeEnd), at: new Date().toISOString() } });
+      return true;
+    } catch (e) {
+      console.log(`   [force-settle] fallback error (${String(e?.message || e).slice(0, 100)}); continuing without it`);
+      return false;
+    }
+  };
+
   const preCloseSnap = await freshCloseSnapshot();
   if (preCloseSnap?.channel && preCloseSnap.channel.state !== 'Open') {
     console.log(`   Channel already ${preCloseSnap.channel.state} on-chain before close — mint verification in main decides settle attribution.`);
@@ -1528,6 +1557,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     maxWatchdogEscalations: 2,
     log: (msg) => console.log(`   ${msg}`),
   });
+  submitCloseRef = submitClose;
   // Close delivery/reconciliation policy (batch slot2, 2026-12-24):
   // SDK 0.19 bounds close() by remainingBlocks x 1s expectedBlockTime
   // + 60s, so RECONCILIATION_UNKNOWN can arrive well before real
@@ -1568,6 +1598,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId), turns: turnsOk,
         });
+        if (await forceSettleFallback('close delivery expired', snap)) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
         markCloseUnknown(`close delivery expired; ${decision.text.slice(0, 240)}`, snap);
         throw new Error('Cooperative close delivery past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
@@ -1605,6 +1638,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
             channelId: u8aToHex(channelId), turns: turnsOk,
           });
         }
+        if (await forceSettleFallback(label, finalSnap)) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
         markCloseUnknown(`${label}; category=${decision.category}; ${escalation.reason}; ${decision.text.slice(0, 240)}`, finalSnap);
         throw new Error(`Cooperative close outcome unknown [${decision.category}] past expiry+grace or poll budget — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)`);
       }
@@ -1630,6 +1666,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId),
         });
+        if (await forceSettleFallback('close escalation past expiry+grace', polled.snap)) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
         markCloseUnknown(`close escalation past expiry+grace; ${decision.text.slice(0, 240)}`, polled.snap);
         throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
@@ -1654,6 +1693,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId), turns: turnsOk,
         });
+        if (await forceSettleFallback(label, expiryPolled.snap || polled.snap)) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
         markCloseUnknown(`${label}; category=${decision.category}; remainingAfterPoll=${remainingAfterPoll}; ${decision.text.slice(0, 240)}`, expiryPolled.snap || polled.snap);
         throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
