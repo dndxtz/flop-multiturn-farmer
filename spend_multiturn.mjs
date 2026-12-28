@@ -515,7 +515,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     minDurationSeconds: rt.maxDuration,
     minTurns: opts.minTurns,
     headBlock,
-    expiryBufferBlocks: 32n,
+    expiryBufferBlocks: 64n,
   }));
   // Directory signed_offer is an announcement (boarders12
   // advertised one, no live matching offer, force-opened
