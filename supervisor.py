@@ -1157,9 +1157,13 @@ def parse_spend(text):
             "[session-info-proof] skip miner=" in text,
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
-        "endpointUnreachable": "endpoint unreachable" in text.lower(),
-        "capacityFullyReserved": "capacity reservation fully_reserved" in text,
-        "openTxDispatchFailed": "tx dispatch failed on chain" in text.lower(),
+        "endpointUnreachable": bool(re.search(
+                r"endpoint (?:unreachable|http 50[234])", text, re.I)),
+        "preSignGateSkip": "(pre-sign serving gate:" in text,
+        "freshPlanBelowFloor": "(fresh canonical job plan below floor:" in text,
+        "capacityFullyReserved": bool(re.search(
+                r"capacity reservation (?:fully_reserved|no_cap|too_many_reservations|does not fit)", text)),
+        "openTxDispatchFailed": bool(re.search(r"tx dispatch failed (?:on chain|in finalized block)", text, re.I)),
         "noMiners": "No ready miners" in text,
         # Expired-resume park evidence (2026-12-25 w0/w1: Open past
         # openedAt+maxDuration, /session/info 401 every 60s for
@@ -1611,8 +1615,10 @@ def claim_rate_limit_pause_seconds(text):
     faucet reason and Retry-After value. Older segments only contain
     the generic STOP [429] text, so both forms are recognised. A
     IP-budget and unknown-duration limits retain a six-hour
-    minimum. A transient rate limit with an explicit Retry-After
-    pauses for that server-provided duration.
+    minimum. A transient rate limit pauses for at least one hour:
+    the faucet repeats a 60-second Retry-After while effectively
+    banning the caller, so honouring 60 seconds only re-triggers
+    the limit (live 2026-12-28, dozens of 429s in a row).
     """
     text = str(text or "")
     if "ip_daily_budget" not in text and "STOP [429]" not in text:
@@ -1623,7 +1629,7 @@ def claim_rate_limit_pause_seconds(text):
     retry_after = int(match.group(1)) if match else 0
     if "ip_daily_budget" in text or "reason=" not in text or retry_after <= 0:
         return max(6 * 3600, retry_after)
-    return retry_after
+    return max(3600, retry_after)
 
 
 def claim_now(reason, escrow=None):
@@ -3845,7 +3851,80 @@ def external_spend_processes():
             continue
     return out
 
-def reserved_miners_operators(slot, rows=None, external=None):
+
+def _journal_channel_expiry_block(j):
+    """Proven channel expiry block from journal fields, or None."""
+    if not isinstance(j, dict):
+        return None
+    for key in ("expiryBlock", "expiresAtBlock"):
+        try:
+            if j.get(key):
+                return int(j[key])
+        except Exception:
+            pass
+    retired = j.get("retired") or {}
+    try:
+        if retired.get("expiryBlock"):
+            return int(retired["expiryBlock"])
+    except Exception:
+        pass
+    try:
+        opened = j.get("openedAt")
+        duration = j.get("maxDuration")
+        if opened and duration:
+            return int(opened) + int(duration)
+    except Exception:
+        pass
+    return None
+
+def _journal_channel_expired(j, current_block):
+    """True only with primary evidence: current block past expiry.
+
+    A confirmed journal whose channel is proven past
+    openedAt+maxDuration (or its recorded expiryBlock) can never
+    serve again, so it must not reserve its miner/operator
+    forever. The journal itself is never deleted here; escrow
+    recovery stays exact-channel and fee-checked (bugfix 1).
+    """
+    expiry = _journal_channel_expiry_block(j)
+    if expiry is None or current_block is None:
+        return False
+    try:
+        return int(current_block) > expiry
+    except Exception:
+        return False
+
+_finalized_block_cache = {"at": 0.0, "block": None}
+
+def finalized_block_number():
+    """Finalized head number, cached 25s; None when unreadable."""
+    now = time.time()
+    if now - _finalized_block_cache["at"] < 25:
+        return _finalized_block_cache["block"]
+    def rpc(url, method, params=None):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                             "params": params or []}).encode(),
+            headers={"content-type": "application/json",
+                     "user-agent": "flop-supervisor/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)["result"]
+    block = None
+    for url in HTTPS_RPC_URLS:
+        try:
+            genesis = rpc(url, "chain_getBlockHash", [0])
+            if str(genesis).lower() != TESTNET_GENESIS:
+                continue
+            fin = rpc(url, "chain_getFinalizedHead")
+            block = int(rpc(url, "chain_getHeader", [fin])["number"], 16)
+            break
+        except Exception:
+            continue
+    _finalized_block_cache.update(at=now, block=block)
+    return block
+
+def reserved_miners_operators(slot, rows=None, external=None, current_block=None):
     """Miners/operators other slots already own.
 
     Sources, strongest first: nonterminal journals, persisted
@@ -3869,6 +3948,17 @@ def reserved_miners_operators(slot, rows=None, external=None):
         if s2 == slot:
             continue
         j = journal_record(s2)
+        # Inactive slot (outside MAX_PARALLEL) with a channel proven
+        # past expiry: no longer blocks its miner/operator. Journal
+        # is preserved; only the reservation ends (bugfix 1).
+        expired_inactive = bool(
+            s2 >= MAX_PARALLEL and j
+            and j.get("state") == "confirmed"
+            and _journal_channel_expired(
+                j, current_block if current_block is not None
+                else finalized_block_number()))
+        if expired_inactive:
+            continue
         if j and not _journal_is_terminal(j):
             if j.get("miner"):
                 miners.add(str(j["miner"]).lower())
@@ -4695,6 +4785,8 @@ def worker(slot):
                     and (r.get("endpointUnreachable")
                          or r.get("capacityFullyReserved")
                          or r.get("offerOnlyNoOffer")
+                         or r.get("preSignGateSkip")
+                         or r.get("freshPlanBelowFloor")
                          or r.get("sessionInfoProofRejected"))):
                 # Pick flapped out of the gate, or its endpoint was
                 # unreachable, before any signature: no escrow moved,

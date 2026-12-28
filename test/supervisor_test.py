@@ -108,10 +108,16 @@ class SupervisorStateTest(unittest.TestCase):
             pause("STOP [429] reason=rate_limited "
                   "retry_after_seconds=28800: do not retry"),
             28800)
+        # Short Retry-After still pauses an hour: the faucet
+        # repeats 60s while effectively banning the caller.
+        self.assertEqual(
+            pause("STOP [429] reason=faucet_rate_limited "
+                  "retry_after_seconds=60: do not retry"),
+            3600)
         self.assertEqual(
             pause("STOP [429] reason=rate_limited "
                   "retry_after_seconds=60: do not retry"),
-            60)
+            3600)
         self.assertEqual(pause("503 faucet_busy busy_queue"), 0)
 
 
@@ -870,6 +876,36 @@ class SupervisorStateTest(unittest.TestCase):
         worker_src = inspect.getsource(self.sup.worker)
         self.assertIn("open_tx_dispatch_cooldown_miner(", worker_src)
         self.assertIn("min_cooldown_seconds=1800", worker_src)
+
+    def test_parse_spend_capacity_reservation_reasons(self):
+        for reason in ("fully_reserved", "no_cap",
+                       "too_many_reservations", "does not fit"):
+            r = self.sup.parse_spend(
+                f"Skip miner 5abc (capacity reservation {reason}: "
+                "cap=1 reserved=1); no escrow opened")
+            self.assertTrue(r["capacityFullyReserved"], reason)
+        self.assertFalse(self.sup.parse_spend(
+            "capacity reservation read failed")["capacityFullyReserved"])
+
+    def test_parse_spend_preopen_skip_cooldown_reasons(self):
+        for text, key in (
+            ("Skip miner 5abc (endpoint HTTP 502)", "endpointUnreachable"),
+            ("Skip miner 5abc (endpoint HTTP 503)", "endpointUnreachable"),
+            ("Skip miner 5abc (endpoint HTTP 504)", "endpointUnreachable"),
+            ("Skip miner 5abc (endpoint unreachable: timeout)",
+             "endpointUnreachable"),
+            ("Skip miner 5abc https://x (pre-sign serving gate: queue); "
+             "no escrow opened", "preSignGateSkip"),
+            ("Skip miner 5abc (fresh canonical job plan below floor: "
+             "gateTurns=8); no escrow opened", "freshPlanBelowFloor"),
+        ):
+            self.assertTrue(self.sup.parse_spend(text)[key], text)
+        self.assertFalse(self.sup.parse_spend(
+            "Skip miner 5abc (endpoint HTTP 404)")["endpointUnreachable"])
+        import inspect
+        worker_src = inspect.getsource(self.sup.worker)
+        self.assertIn('r.get("preSignGateSkip")', worker_src)
+        self.assertIn('r.get("freshPlanBelowFloor")', worker_src)
 
     def test_dispatch_cooldown_only_terminal_all_candidates_dead(self):
         decide = self.sup.open_tx_dispatch_cooldown_miner

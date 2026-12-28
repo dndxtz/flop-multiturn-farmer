@@ -135,7 +135,7 @@ Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and 
 
 Fresh opens merge signed offers from the runtime mailbox, `FLOP_OFFER_INDEXER_URLS` (default `https://mailbox.testnet.flop.network,https://flopmesh.com,https://hayesfloptribe.com`; `--offer-indexer-urls` overrides), and a direct `POST <endpoint>/session/offer` quote when the endpoint passes the public-HTTPS safety check. Discovery is fail-soft per source, deduplicated by miner and nonce, and every offer still passes the signed-term, expiry, and used-nonce filters. Before any journal write or open signature, a fresh open also requires `requestSessionInfoProof` to report ready with a matching model hash; resume is never blocked by this proof check.
 
-`FLOP_AUTO_RECOVER=1` opt-in enables periodic fee-checked `node recover.mjs` sweeps every `FLOP_AUTO_RECOVER_INTERVAL_SECONDS` (default 300, bounded 60..3600). It is off by default, never passes `--force`, feeds the passphrase through stdin, and skips a tick while the open lock is busy or another open outcome is unproven so recovery cannot race open/close nonces.
+Recovery tip defaults to 0.07 FLOP, settable via `--tip` or `FLOP_RECOVER_TIP_FLOP` (independent of the open tip); recovery era defaults to 128 blocks, settable via `--era` or `FLOP_RECOVER_ERA_PERIOD`. `FLOP_AUTO_RECOVER=1` opt-in enables periodic fee-checked `node recover.mjs` sweeps every `FLOP_AUTO_RECOVER_INTERVAL_SECONDS` (default 300, bounded 60..3600). It is off by default, never passes `--force`, feeds the passphrase through stdin, and skips a tick while the open lock is busy or another open outcome is unproven so recovery cannot race open/close nonces.
 
 When a positive slot escrow target is configured, its duration and finish-tier settings are also required.
 
@@ -224,8 +224,9 @@ Neither mode is selected for you. Compare Gn per turn, latency, session success,
 - An unproven open outcome stops new escrow until chain evidence resolves it.
 - Parallel slots use separate journals and must not stack channels on one operator.
 - Directory announcements are not serving proof; calibration, queue, endpoint, capacity, and fresh pre-sign checks still apply.
-- Force-settle is not used.
-- Settlement requires cooperative close plus positive on-chain mint delta.
+- Force-settle is off by default. With `FLOP_FORCE_SETTLE_FALLBACK=1` it runs only as a last resort, after bounded cooperative close delivery is exhausted while the channel is still Open on-chain. The trigger is early: as soon as close escalation switches to polling through expiry+grace (delivery budget or watchdog escalation cap exhausted) while more than 120 blocks remain before expiry, instead of waiting for expiry. It first re-reads chain state and skips (with a log line) unless the channel is Open, TOPLOC evidence exists (otherwise the chain rejects with `RequiredToplocEvidenceMissing`), no cooperative close delivery is in flight (a hung SDK leg whose watchdog escalation cap is exhausted counts as exhausted, including mixed 409/`CLOSE_EXPIRED` endings), and force-settle fee + tip stays below escrow. The extrinsic is signed directly with the recover tip (`FLOP_RECOVER_TIP_FLOP`, default 0.07, negative values rejected) and mortal era (`FLOP_RECOVER_ERA_PERIOD`, default 128), because the SDK `chain.forceSettle` path signs with tip 0. Open, force-settle, and recover submits share a cross-process account-nonce file lock (`~/.flop/nonce-submit.lock`, override `FLOP_NONCE_LOCK_PATH`) so parallel slots cannot reuse one nonce.
+- A force-settled channel is paid only after its challenge window: `recover.mjs` calls `finalize` once the chain state is Settling and block >= challengeEnd (fee-checked, no `--force` needed). Cooperative close remains the primary path and the only one that counts as settled in-process.
+- Settlement requires cooperative close (or a finalized force-settle) plus positive on-chain mint delta.
 - Claim receipts and nonces are persisted and reconciled without parallel submission.
 - Recovery is exact-channel and fee-checked.
 - Passphrases are supplied through a hidden prompt, local file, or stdin pipe, never committed to the repository.

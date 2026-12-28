@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Keyring } from '@polkadot/keyring';
-import { cryptoWaitReady, randomAsU8a } from '@polkadot/util-crypto';
+import { cryptoWaitReady, decodeAddress, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
@@ -29,15 +29,18 @@ import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
-import { closePollDecision, closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
+import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision, hungLegExhaustedDecision } from './lib/force-settle.mjs';
+import { acquireNonceLock } from './lib/nonce-lock.mjs';
+import { closePollDecision, closeReadinessDecision, createCloseDelivery, guardedCloseSubmit, requireSettledClose } from './lib/close-delivery.mjs';
+import { verifySignedOffers } from './lib/offer-verify.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
 // Internal compute-channel modules are not public SDK exports; they are
 // loaded through the pinned-version adapter in lib/sdk.mjs.
 const cc = await loadSdkInternal();
 const { sameSessionAccount } = cc.directSession;
-const { SessionKey, ready: cryptoReady } = cc.crypto;
-const { signOfferAcceptance } = cc.offers;
+const { SessionKey, ready: cryptoReady, verify: verifySignature } = cc.crypto;
+const { signOfferAcceptance, sessionOfferMessage } = cc.offers;
 const { ChannelSession } = cc.session;
 const { STRUCTURED_CHAT_TURN_VERSION, encodeChatTurnEnvelope, evaluateReceiptTiming, u8aEq } = cc.protocol;
 const { decodeTextTurnOutput } = cc.transportHttp;
@@ -485,11 +488,20 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     Promise.all((OFFER_INDEXER_URLS || []).map(fetchIndexerOffers)),
     fetchDirectOffer(),
   ]);
-  const indexerOffers = indexerGroups.flat();
+  // Indexer and direct-quote rows are only decoded by offerFromRow;
+  // verify miner signatures exactly like SDK verifiedDirectOffers
+  // and drop forged rows before selection (bugfix 5). Mailbox rows
+  // come from the SDK runtime offer path.
+  const offerVerifyOpts = {
+    genesisHash: api.genesisHash.toU8a(), sessionOfferMessage,
+    verify: verifySignature, decodeAddress,
+  };
+  const indexerOffers = verifySignedOffers(indexerGroups.flat(), offerVerifyOpts);
+  const verifiedDirect = verifySignedOffers(directOffers, offerVerifyOpts);
   const discoveredOffers = mergeSignedOffersBySource({
-    direct: directOffers, mailbox: mailboxOffers, indexer: indexerOffers,
+    direct: verifiedDirect, mailbox: mailboxOffers, indexer: indexerOffers,
   });
-  console.log(`[offers] sources mailbox=${mailboxOffers.length} indexers=${indexerOffers.length} direct=${directOffers.length} deduped=${discoveredOffers.length}`);
+  console.log(`[offers] sources mailbox=${mailboxOffers.length} indexers=${indexerOffers.length} direct=${verifiedDirect.length}/${directOffers.length} deduped=${discoveredOffers.length}`);
   let headBlock = null;
   try {
     const header = await api.rpc.chain.getHeader();
@@ -503,7 +515,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     minDurationSeconds: rt.maxDuration,
     minTurns: opts.minTurns,
     headBlock,
-    expiryBufferBlocks: 32n,
+    expiryBufferBlocks: 64n,
   }));
   // Directory signed_offer is an announcement (boarders12
   // advertised one, no live matching offer, force-opened
@@ -621,6 +633,10 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   console.log(`Opening 1 compute channel on-chain (journaled mortal-era prepare era=${opts.openEraPeriod || 64} tip=${opts.openTipFlop || 0} FLOP, HTTPS+main rebroadcast)...`);
   let openedTx;
   let openHttpsApi = null;
+  // Account-nonce lock shared with force-settle/recover submits:
+  // held from signing (nonce assignment) until open outcome is
+  // proven, so no other process can reuse this nonce meanwhile.
+  const releaseNonceLock = await acquireNonceLock();
   try {
     // Open transport (2026-12-24): five consecutive one-shot WSS
     // broadcasts timed out and died unincluded. Prepare mirrors SDK
@@ -754,6 +770,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     // release the HTTPS open API; channel work continues on the
     // main api/runtime, never on openHttpsApi.
     if (openHttpsApi) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
+    await releaseNonceLock();
   }
   const channelId = openedTx.channelId;
   console.log(`Channel opened : ${u8aToHex(channelId)}`);
@@ -828,6 +845,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         banMiner(target.miner, 6 * 60);
         const ackErr = new Error(`miner ack timed out (PendingAck past ackDeadline ${ackDeadline}, block ${block}); escrow locked until expireForceOpen — journal expired-open, no futile resume`);
         ackErr.channelOpened = true; ackErr.ackTimeout = true;
+        ackErr.outcomeRecorded = true; ackErr.channelId = u8aToHex(channelId);
         throw ackErr;
       }
       if (w % 30 === 0) console.log(`[force-ack] PendingAck block=${block} ackDeadline=${ackDeadline || 'unknown'}; waiting miner ack...`);
@@ -842,9 +860,18 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   }
   if (!opened) throw new Error('Channel did not reach Open state at finalized head');
   console.log(formatChannelWindow({ phase: resumeCheckpoint ? 'resume-open' : 'open', block: openedBlock, channel: opened }));
-  if (positiveCap(opened.snapshotCap) > 0n) {
+  {
+    // Persist the on-chain channel window in the confirmed journal so
+    // the supervisor can prove expiry for inactive-slot journals
+    // (reserved operator release) instead of blocking forever.
     const j = readJsonSafe(JOURNAL_PATH) || {};
-    if (!j.snapshotCap) atomicWriteJson(JOURNAL_PATH, { ...j, snapshotCap: String(opened.snapshotCap) });
+    atomicWriteJson(JOURNAL_PATH, { ...j, state: 'confirmed',
+      channelId: u8aToHex(channelId),
+      ...(positiveCap(opened.snapshotCap) > 0n && !j.snapshotCap
+        ? { snapshotCap: String(opened.snapshotCap) } : {}),
+      openedAt: String(opened.openedAt),
+      maxDuration: String(opened.maxDuration),
+      expiryBlock: String(BigInt(opened.openedAt) + BigInt(opened.maxDuration)) });
   }
   const journalAtOpen = readJsonSafe(JOURNAL_PATH) || {};
   // The on-chain escrow is the absolute truth for what this channel
@@ -1456,6 +1483,47 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     }
   };
 
+  // Opt-in force-settle fallback (FLOP_FORCE_SETTLE_FALLBACK=1, default
+  // off). Called only on terminal cooperative-close paths where the
+  // channel is still Open. Returns true when force_settle was posted
+  // (journal already close-unknown with the evidence); false = skipped
+  // or failed and the caller continues with the existing behaviour.
+  let submitCloseRef = null;
+  // Mixed hung-leg + 409/CLOSE_EXPIRED: escalation exhausted only
+  // when watchdog cap used up and a leg still pending.
+  const hungExhausted = () => hungLegExhaustedDecision({
+    legsPending: submitCloseRef?.legsPending ?? 0,
+    escalationsUsed: submitCloseRef?.watchdogEscalations ?? 0,
+    maxEscalations: submitCloseRef?.maxWatchdogEscalations ?? 0,
+  });
+  const forceSettleFallback = async (why, snap, { hungLegExhausted = false } = {}) => {
+    if (!forceSettleFallbackEnabled(process.env)) return false;
+    try {
+      if (!httpsRt || !httpsApi) await connectHttpsRt();
+      const res = await attemptForceSettle({
+        api: httpsApi, chain: httpsRt.chain, channelId, pair,
+        claim: session ? session.forceSettlement() : checkpointClaim,
+        address: pair.address,
+        // Decision: after the watchdog escalation cap is exhausted on a
+        // hung SDK leg, force-settle may proceed despite the leg still
+        // being pending (it cannot be cancelled; waiting only loses the
+        // channel to expiry). attemptForceSettle still re-reads chain
+        // state and requires state === 'open' before submitting.
+        closeInFlight: hungLegExhausted ? false : !!submitCloseRef?.isInFlight?.(),
+        log: (m) => console.log(`   ${m}`),
+      });
+      if (!res.posted) return false;
+      markCloseUnknown(`force-settle posted (${why}); finalize after challengeEnd ${res.challengeEnd} via recover.mjs; tx ${res.txHash}`, snap);
+      const j = readJsonSafe(JOURNAL_PATH) || {};
+      atomicWriteJson(JOURNAL_PATH, { ...j, forceSettle: {
+        txHash: res.txHash, challengeEnd: String(res.challengeEnd), at: new Date().toISOString() } });
+      return true;
+    } catch (e) {
+      console.log(`   [force-settle] fallback error (${String(e?.message || e).slice(0, 100)}); continuing without it`);
+      return false;
+    }
+  };
+
   const preCloseSnap = await freshCloseSnapshot();
   if (preCloseSnap?.channel && preCloseSnap.channel.state !== 'Open') {
     console.log(`   Channel already ${preCloseSnap.channel.state} on-chain before close — mint verification in main decides settle attribution.`);
@@ -1507,9 +1575,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   console.log('Closing & settling channel (cooperative close)...');
   let settlement;
   const submitClose = createCloseDelivery({
+    // Empty miner close reply must error, never fall through to
+    // SDK implicit forceSettle (bugfix 6).
     closeFn: () => checkpointClaim
-      ? closeRt.close(checkpointClaim, key, scanFrom)
-      : session.closeCooperative((claim) => closeRt.close(claim, key, scanFrom)),
+      ? guardedCloseSubmit((claim) => closeRt.close(claim, key, scanFrom))(checkpointClaim)
+      : session.closeCooperative(guardedCloseSubmit((claim) => closeRt.close(claim, key, scanFrom))),
     pollClosed: async () => {
       const snap = await freshCloseSnapshot();
       return !!(snap?.channel && snap.channel.state !== 'Open');
@@ -1527,7 +1597,19 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     watchdogMs: 180_000,
     maxWatchdogEscalations: 2,
     log: (msg) => console.log(`   ${msg}`),
+    // Opt-in (FLOP_FORCE_SETTLE_FALLBACK=1): a hung SDK close leg that
+    // exhausted the watchdog cap yields early while far from expiry.
+    shouldYieldWhenExhausted: forceSettleFallbackEnabled(process.env)
+      ? async () => {
+          const snap = await freshCloseSnapshot();
+          if (!snap?.channel || snap.channel.state !== 'Open' || snap.block === undefined) return false;
+          return forceSettleYieldDecision({
+            enabled: true, remainingBlocks: expiryBlock - BigInt(snap.block),
+          });
+        }
+      : null,
   });
+  submitCloseRef = submitClose;
   // Close delivery/reconciliation policy (batch slot2, 2026-12-24):
   // SDK 0.19 bounds close() by remainingBlocks x 1s expectedBlockTime
   // + 60s, so RECONCILIATION_UNKNOWN can arrive well before real
@@ -1564,10 +1646,39 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         banMiner(target.miner, 24 * 60);
         throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
       }
+      if (coopErr.code === 'CLOSE_ESCALATION_EXHAUSTED' && forceSettleFallbackEnabled(process.env)) {
+        // Hung SDK leg, watchdog cap exhausted, still far from expiry.
+        // The leg cannot be cancelled; by explicit decision the
+        // fallback proceeds past the in-flight guard on this path only,
+        // after re-reading on-chain state === 'open'.
+        console.log('   [force-settle] early trigger: hung close delivery exhausted watchdog escalations, channel still Open far from expiry');
+        if (await forceSettleFallback('hung close delivery, watchdog escalations exhausted', snap, { hungLegExhausted: true })) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
+        // Not posted: keep the original behaviour (poll expiry+grace).
+        const rem = snap?.block !== undefined ? expiryBlock - BigInt(snap.block) : null;
+        const budgetMs = rem !== null && rem > 0n
+          ? Math.min(2 * 60 * 60 * 1000, Number(rem) * 2500 + 5 * 60 * 1000)
+          : 30 * 60 * 1000;
+        const polledHung = await pollCloseState({ maxPollMs: budgetMs, label: 'hung close delivery, polling expiry+grace' });
+        if (polledHung.closed) {
+          console.log(`   Channel is already ${polledHung.snap.channel.state} on-chain!`);
+          settlement = { txHash: '(settled-by-miner)' };
+          break;
+        }
+        recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+          channelId: u8aToHex(channelId), turns: turnsOk,
+        });
+        markCloseUnknown(`hung close delivery; watchdog escalations exhausted; ${decision.text.slice(0, 240)}`, polledHung.snap || snap);
+        throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
+      }
       if (coopErr.code === 'CLOSE_EXPIRED') {
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId), turns: turnsOk,
         });
+        if (await forceSettleFallback('close delivery expired', snap, { hungLegExhausted: hungExhausted() })) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
         markCloseUnknown(`close delivery expired; ${decision.text.slice(0, 240)}`, snap);
         throw new Error('Cooperative close delivery past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
@@ -1581,6 +1692,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         closeAttempt,
         deliveryBudget,
       });
+      if (earlyForceSettleTrigger({
+        enabled: forceSettleFallbackEnabled(process.env),
+        escalationAction: escalation.action,
+        remainingBlocks,
+      })) {
+        console.log(`   [force-settle] early trigger: ${escalation.reason}; remaining ${remainingBlocks} blocks, channel still Open`);
+        if (await forceSettleFallback(`early: ${escalation.reason}`, snap, { hungLegExhausted: hungExhausted() })) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
+      }
       if (escalation.action === 'poll-expiry') {
         const label = decision.category === 'in-progress'
           ? 'miner close in progress'
@@ -1604,6 +1725,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
             channelId: u8aToHex(channelId), turns: turnsOk,
           });
+        }
+        if (await forceSettleFallback(label, finalSnap, { hungLegExhausted: hungExhausted() })) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
         markCloseUnknown(`${label}; category=${decision.category}; ${escalation.reason}; ${decision.text.slice(0, 240)}`, finalSnap);
         throw new Error(`Cooperative close outcome unknown [${decision.category}] past expiry+grace or poll budget — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)`);
@@ -1630,6 +1754,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId),
         });
+        if (await forceSettleFallback('close escalation past expiry+grace', polled.snap, { hungLegExhausted: hungExhausted() })) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
         markCloseUnknown(`close escalation past expiry+grace; ${decision.text.slice(0, 240)}`, polled.snap);
         throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
@@ -1654,6 +1781,9 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId), turns: turnsOk,
         });
+        if (await forceSettleFallback(label, expiryPolled.snap || polled.snap, { hungLegExhausted: hungExhausted() })) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
         markCloseUnknown(`${label}; category=${decision.category}; remainingAfterPoll=${remainingAfterPoll}; ${decision.text.slice(0, 240)}`, expiryPolled.snap || polled.snap);
         throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
       }
@@ -1731,13 +1861,18 @@ async function main() {
   let resume = null;
   const restoredTerminalState = journal?.address === address
     ? terminalJournalRestoreState(journal) : null;
-  if (journal?.txHash && restoredTerminalState && journal.state !== restoredTerminalState) {
+  if (journal?.txHash && restoredTerminalState && journal.state !== restoredTerminalState && !(opts.dryRun && !opts.clearPending)) {
     // Self-heal a clobbered/mislabelled retired state (evidence preserved).
     atomicWriteJson(JOURNAL_PATH, { ...journal, state: restoredTerminalState });
     journal.state = restoredTerminalState;
     console.log(`Journal ${restoredTerminalState} evidence restored (state was clobbered) — slot free.`);
   }
-  if (journal?.txHash && journal.address === address && !isTerminalJournal(journal) && !opts.clearPending) {
+  if (opts.dryRun && !opts.clearPending && journal?.txHash && !isTerminalJournal(journal)) {
+    // Dry-run validates candidates only: never resume a channel,
+    // never send a signed close, never write the journal (bugfix 3).
+    // --clear-pending --dry-run keeps its explicit clear flow below.
+    console.log('[dry-run] Open journal present; resume skipped, journal untouched.');
+  } else if (journal?.txHash && journal.address === address && !isTerminalJournal(journal) && !opts.clearPending) {
     console.log(`Open journal found (state=${journal.state}, tx ${journal.txHash}) — reconciling from chain...`);
     const ev = await gatherJournalEvidence(journal, address, READERS, RPCS);
     const jd = journalDecision({ journal, ...ev });
@@ -1777,7 +1912,7 @@ async function main() {
 
   // Pending unreconciled open from a previous run: reconcile first.
   const savedPending = readJsonSafe(PENDING_OPEN_PATH);
-  if (savedPending?.txHash && savedPending.address === address && !opts.clearPending) {
+  if (savedPending?.txHash && savedPending.address === address && !opts.clearPending && !opts.dryRun) {
     console.log(`Pending unreconciled open found (tx ${savedPending.txHash}, miner ${savedPending.miner}) — reconciling...`);
     const rec = await reconcileOpen({
       txHash: savedPending.txHash, beforeIds: null, address, readers: READERS, rpcs: RPCS,
@@ -1874,6 +2009,7 @@ async function main() {
       }
     }
     let result = null;
+    if (resume && opts.dryRun) { console.log('[dry-run] Resume suppressed; no channel action taken.'); resume = null; }
     if (resume) {
       const target = { miner: resume.miner, operator: resume.operator || null, model: resume.model, endpoint: resume.endpoint };
       // Resume escrow is the journal's locked escrow, never the
@@ -2029,11 +2165,13 @@ async function main() {
         }
         const msg = String(e?.message || e);
         console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
-        if (e?.channelOpened && isMinerSessionFailure(msg)) {
+        if (e?.channelOpened && isMinerSessionFailure(msg) && !e?.outcomeRecorded) {
           // Escrow opened, miner then failed to serve/sign: record
           // it so ranking stops picking accept-only miners. Our own
-          // RPC/machine failures are excluded above.
-          recordMinerOutcome(target, 'session-fail');
+          // RPC/machine failures are excluded above. One channel,
+          // one record: ack timeout already recorded at the throw
+          // site with its channelId (bugfix 2).
+          recordMinerOutcome(target, 'session-fail', 0, { channelId: e?.channelId || null });
           banMiner(target.miner, 6 * 60);
         }
         if (e?.channelOpened || (e?.channelOpened !== false && /Channel dibuka|not ready|tidak kunjung/i.test(msg))) {

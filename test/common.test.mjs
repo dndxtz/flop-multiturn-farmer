@@ -9,7 +9,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, dedupeSignedOffers, mergeSignedOffersBySource, isPinnedTestnetGenesis, parseOfferIndexerUrls, signedOfferMatches, validateSessionInfoProof, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, CLAIM_STALE_RECEIPT_MIN_AGE_MS, TESTNET_GENESIS_HASH,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, staleReceiptPollExit, CLAIM_STALE_RECEIPT_MIN_AGE_MS, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -458,6 +458,22 @@ test('stale receipt: 2h default, env override, 503 keeps 502 evidence', () => {
   assert.equal(jsonCount, 3);
   assert.equal(nextNonJson502Count(0,
     { status: 502, isJson: true, hasReceipt: false }), 0);
+});
+
+
+test('stale receipt poll exits early only on complete 502 evidence', () => {
+  const now = Date.parse('2026-12-28T12:00:00Z');
+  const old = '2026-12-28T09:00:00Z'; // 3h old
+  assert.equal(staleReceiptPollExit(
+    { status: 502, receiptCreatedAt: old, nonJson502Count: 3, now }), true);
+  assert.equal(staleReceiptPollExit(
+    { status: 503, receiptCreatedAt: old, nonJson502Count: 3, now }), false);
+  assert.equal(staleReceiptPollExit(
+    { status: 502, receiptCreatedAt: old, nonJson502Count: 2, now }), false);
+  assert.equal(staleReceiptPollExit({ status: 502,
+    receiptCreatedAt: '2026-12-28T11:00:00Z', nonJson502Count: 3, now }), false);
+  assert.equal(staleReceiptPollExit({ status: 502, receiptCreatedAt: old,
+    nonJson502Count: 3, staleEscapeUsed: true, now }), false);
 });
 
 test('verify on-chain: mint delta / 2e-8 is aggregateGn, zero delta is not settled', () => {

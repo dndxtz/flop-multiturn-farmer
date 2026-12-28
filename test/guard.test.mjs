@@ -169,8 +169,8 @@ test('reconcile: new reader channel proves opened', () => {
   assert.equal(d.channelId, '0xcc');
 });
 
-test('reconcile: failed tx with no new channel proves not opened', () => {
-  const d = reconcileDecision({ txStatus: 'failed', beforeIds: ['0xaa'], afterIds: ['0xaa'] });
+test('reconcile: finalized failed tx with no new channel proves not opened', () => {
+  const d = reconcileDecision({ txStatus: 'failed', txBlock: 10, finalizedBlock: 10, beforeIds: ['0xaa'], afterIds: ['0xaa'] });
   assert.equal(d.outcome, 'not_opened');
 });
 
