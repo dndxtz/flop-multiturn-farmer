@@ -231,3 +231,34 @@ test('submitForceSettle with pair signs offline and polls to Settling', async ()
   assert.deepEqual(calls.find((c) => c[0] === 'submitExtrinsic'), ['submitExtrinsic', '0xdeadbeef']);
   assert.equal(polls, 2);
 });
+
+// Transient poll failure after submitExtrinsic: one HTTPS 502 must
+// not abort; polling retries until Settling (nonce lock stays held).
+test('submitForceSettle retries poll after transient query error', async () => {
+  let polls = 0;
+  const claim = { channelId: '0x02', finalRoot: 'r', aggregateGn: 1n,
+    claimedMeasuredRoot: 'm', agentReceiptSig: 's', transcriptRef: null };
+  const api = {
+    tx: { computeChannel: { forceSettle: () => ({
+      signAsync: async () => {},
+      toHex: () => '0xdeadbeef',
+    }) } },
+    rpc: {
+      system: { accountNextIndex: async () => 7 },
+      author: { submitExtrinsic: async () => ({ toHex: () => '0xtxhash' }) },
+    },
+    query: { computeChannel: { channels: async (id) => {
+      assert.equal(id, '0x02');
+      polls++;
+      if (polls === 1) throw new Error('HTTPS 502 Bad Gateway');
+      return { toJSON: () => ({ state: { settling: { challengeEnd: 4243 } } }) };
+    } } },
+  };
+  const res = await submitForceSettle({
+    api, chain: null, claim, pair: { address: '5Pair' },
+    env: {}, pollMs: 1, timeoutMs: 5_000,
+  });
+  assert.equal(res.txHash, '0xtxhash');
+  assert.equal(res.challengeEnd, 4243n);
+  assert.equal(polls, 2);
+});
