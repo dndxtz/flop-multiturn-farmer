@@ -446,6 +446,18 @@ test('stale receipt: 2h default, env override, 503 keeps 502 evidence', () => {
     { status: 503, isJson: true, hasReceipt: true }), 3);
   assert.equal(nextNonJson502Count(0,
     { status: 502, isJson: false, hasReceipt: false }), 0);
+  // Production receipts can die behind JSON 502s too, not only
+  // gateway HTML: JSON 502 counts, and 503 still keeps evidence.
+  let jsonCount = 0;
+  for (const r of [
+    { status: 502, isJson: true, hasReceipt: true },
+    { status: 503, isJson: true, hasReceipt: true },
+    { status: 502, isJson: true, hasReceipt: true },
+    { status: 502, isJson: true, hasReceipt: true },
+  ]) jsonCount = nextNonJson502Count(jsonCount, r);
+  assert.equal(jsonCount, 3);
+  assert.equal(nextNonJson502Count(0,
+    { status: 502, isJson: true, hasReceipt: false }), 0);
 });
 
 test('verify on-chain: mint delta / 2e-8 is aggregateGn, zero delta is not settled', () => {
