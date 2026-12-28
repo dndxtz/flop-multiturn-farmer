@@ -29,7 +29,7 @@ import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
-import { attemptForceSettle, forceSettleFallbackEnabled } from './lib/force-settle.mjs';
+import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision } from './lib/force-settle.mjs';
 import { closePollDecision, closeReadinessDecision, createCloseDelivery } from './lib/close-delivery.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
@@ -1556,6 +1556,17 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     watchdogMs: 180_000,
     maxWatchdogEscalations: 2,
     log: (msg) => console.log(`   ${msg}`),
+    // Opt-in (FLOP_FORCE_SETTLE_FALLBACK=1): a hung SDK close leg that
+    // exhausted the watchdog cap yields early while far from expiry.
+    shouldYieldWhenExhausted: forceSettleFallbackEnabled(process.env)
+      ? async () => {
+          const snap = await freshCloseSnapshot();
+          if (!snap?.channel || snap.channel.state !== 'Open' || snap.block === undefined) return false;
+          return forceSettleYieldDecision({
+            enabled: true, remainingBlocks: expiryBlock - BigInt(snap.block),
+          });
+        }
+      : null,
   });
   submitCloseRef = submitClose;
   // Close delivery/reconciliation policy (batch slot2, 2026-12-24):
@@ -1594,6 +1605,31 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         banMiner(target.miner, 24 * 60);
         throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
       }
+      if (coopErr.code === 'CLOSE_ESCALATION_EXHAUSTED' && forceSettleFallbackEnabled(process.env)) {
+        // Hung SDK leg, watchdog cap exhausted, still far from expiry.
+        // The leg cannot be cancelled, so the in-flight guard normally
+        // skips; if it settled meanwhile the fallback may post.
+        console.log('   [force-settle] early trigger: hung close delivery exhausted watchdog escalations, channel still Open far from expiry');
+        if (await forceSettleFallback('hung close delivery, watchdog escalations exhausted', snap)) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
+        // Not posted: keep the original behaviour (poll expiry+grace).
+        const rem = snap?.block !== undefined ? expiryBlock - BigInt(snap.block) : null;
+        const budgetMs = rem !== null && rem > 0n
+          ? Math.min(2 * 60 * 60 * 1000, Number(rem) * 2500 + 5 * 60 * 1000)
+          : 30 * 60 * 1000;
+        const polledHung = await pollCloseState({ maxPollMs: budgetMs, label: 'hung close delivery, polling expiry+grace' });
+        if (polledHung.closed) {
+          console.log(`   Channel is already ${polledHung.snap.channel.state} on-chain!`);
+          settlement = { txHash: '(settled-by-miner)' };
+          break;
+        }
+        recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
+          channelId: u8aToHex(channelId), turns: turnsOk,
+        });
+        markCloseUnknown(`hung close delivery; watchdog escalations exhausted; ${decision.text.slice(0, 240)}`, polledHung.snap || snap);
+        throw new Error('Cooperative close outcome unknown past expiry+grace — miner NOT banned, journal close-unknown, manual fee-checked recover only (no force-settle)');
+      }
       if (coopErr.code === 'CLOSE_EXPIRED') {
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId), turns: turnsOk,
@@ -1614,6 +1650,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         closeAttempt,
         deliveryBudget,
       });
+      if (earlyForceSettleTrigger({
+        enabled: forceSettleFallbackEnabled(process.env),
+        escalationAction: escalation.action,
+        remainingBlocks,
+      })) {
+        console.log(`   [force-settle] early trigger: ${escalation.reason}; remaining ${remainingBlocks} blocks, channel still Open`);
+        if (await forceSettleFallback(`early: ${escalation.reason}`, snap)) {
+          throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
+        }
+      }
       if (escalation.action === 'poll-expiry') {
         const label = decision.category === 'in-progress'
           ? 'miner close in progress'
