@@ -9,7 +9,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, dedupeSignedOffers, mergeSignedOffersBySource, isPinnedTestnetGenesis, parseOfferIndexerUrls, signedOfferMatches, validateSessionInfoProof, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, TESTNET_GENESIS_HASH,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, CLAIM_STALE_RECEIPT_MIN_AGE_MS, TESTNET_GENESIS_HASH,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -392,7 +392,7 @@ test('background pre-claim starts before reserve pressure, target intact', () =>
 test('stale receipt escape requires age, non-JSON 502 streak, no balance increase', () => {
   const now = Date.parse('2026-12-26T12:00:00Z');
   const base = {
-    receiptCreatedAt: '2026-12-25T23:00:00Z', // 13h old
+    receiptCreatedAt: '2026-12-26T09:00:00Z', // 3h old
     balanceBeforeRaw: '30000000000000000000',
     balanceNowRaw: '27289300000000000000',
     nonJson502Count: 3,
@@ -400,10 +400,9 @@ test('stale receipt escape requires age, non-JSON 502 streak, no balance increas
   };
   assert.equal(staleReceiptDecision(base).rotate, true);
   assert.equal(staleReceiptDecision({
-    ...base, receiptCreatedAt: '2026-12-26T01:00:00Z',
+    ...base, receiptCreatedAt: '2026-12-26T11:00:00Z', // 1h old
   }).reason, 'receipt-too-young');
-  // JSON 503 faucet_busy outcomes reset the streak in claim_async;
-  // a count below three can never rotate a merely busy receipt.
+  // A count below three can never rotate a merely busy receipt.
   assert.equal(staleReceiptDecision({
     ...base, nonJson502Count: 2,
   }).reason, 'insufficient-non-json-502-evidence');
@@ -416,6 +415,49 @@ test('stale receipt escape requires age, non-JSON 502 streak, no balance increas
   assert.equal(staleReceiptDecision({
     ...base, receiptCreatedAt: null,
   }).reason, 'receipt-age-unknown');
+});
+
+
+test('stale receipt: 2h default, env override, 503 keeps 502 evidence', () => {
+  assert.equal(CLAIM_STALE_RECEIPT_MIN_AGE_MS, 2 * 60 * 60_000);
+  assert.equal(claimStaleReceiptMinAgeMs({}), 2 * 60 * 60_000);
+  assert.equal(claimStaleReceiptMinAgeMs(
+    { FLOP_CLAIM_STALE_RECEIPT_MIN_AGE_MS: '3600000' }), 3600000);
+  assert.equal(claimStaleReceiptMinAgeMs(
+    { FLOP_CLAIM_STALE_RECEIPT_MIN_AGE_MS: 'nope' }), 2 * 60 * 60_000);
+  // Dead receipt alternating gateway 502 and busy 503 must reach 3.
+  let count = 0;
+  for (const r of [
+    { status: 502, isJson: false, hasReceipt: true },
+    { status: 503, isJson: true, hasReceipt: true },
+    { status: 502, isJson: false, hasReceipt: true },
+    { status: 503, isJson: true, hasReceipt: true },
+    { status: 502, isJson: false, hasReceipt: true },
+  ]) count = nextNonJson502Count(count, r);
+  assert.equal(count, 3);
+  // Healthy origin answers reset; busy/gateway answers do not.
+  assert.equal(nextNonJson502Count(3,
+    { status: 202, isJson: true, hasReceipt: true }), 0);
+  assert.equal(nextNonJson502Count(3,
+    { status: 200, isJson: true, hasReceipt: true }), 0);
+  assert.equal(nextNonJson502Count(3,
+    { status: 429, isJson: true, hasReceipt: true }), 0);
+  assert.equal(nextNonJson502Count(3,
+    { status: 503, isJson: true, hasReceipt: true }), 3);
+  assert.equal(nextNonJson502Count(0,
+    { status: 502, isJson: false, hasReceipt: false }), 0);
+  // Production receipts can die behind JSON 502s too, not only
+  // gateway HTML: JSON 502 counts, and 503 still keeps evidence.
+  let jsonCount = 0;
+  for (const r of [
+    { status: 502, isJson: true, hasReceipt: true },
+    { status: 503, isJson: true, hasReceipt: true },
+    { status: 502, isJson: true, hasReceipt: true },
+    { status: 502, isJson: true, hasReceipt: true },
+  ]) jsonCount = nextNonJson502Count(jsonCount, r);
+  assert.equal(jsonCount, 3);
+  assert.equal(nextNonJson502Count(0,
+    { status: 502, isJson: true, hasReceipt: false }), 0);
 });
 
 test('verify on-chain: mint delta / 2e-8 is aggregateGn, zero delta is not settled', () => {
@@ -1034,7 +1076,7 @@ test('finalized claim state persists amount and settled spend', () => {
 });
 
 test('stale receipt never rotates on unknown balance evidence', () => {
-  const old = new Date(Date.now() - 13 * 3600_000).toISOString();
+  const old = new Date(Date.now() - 3 * 3600_000).toISOString();
   const baseArgs = { receiptCreatedAt: old,
     balanceBeforeRaw: '9660500000000000000', nonJson502Count: 3 };
   assert.equal(staleReceiptDecision(
