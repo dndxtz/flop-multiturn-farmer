@@ -124,3 +124,63 @@ test('attemptForceSettle reports a TOPLOC rejection from chain without throwing'
   assert.equal(res.posted, false);
   assert.match(res.reason, /RequiredToplocEvidenceMissing/);
 });
+
+import { forceSettleArgs, forceSettleTipRaw, hungLegExhaustedDecision } from '../lib/force-settle.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+test('hungLegExhaustedDecision only when cap used up and leg pending', () => {
+  assert.equal(hungLegExhaustedDecision({ legsPending: 1, escalationsUsed: 2, maxEscalations: 2 }), true);
+  assert.equal(hungLegExhaustedDecision({ legsPending: 1, escalationsUsed: 1, maxEscalations: 2 }), false);
+  assert.equal(hungLegExhaustedDecision({ legsPending: 0, escalationsUsed: 2, maxEscalations: 2 }), false);
+  assert.equal(hungLegExhaustedDecision({ legsPending: 1, escalationsUsed: 0, maxEscalations: 0 }), false);
+});
+
+test('forceSettleTipRaw rejects negative and invalid tips', () => {
+  assert.equal(forceSettleTipRaw({}), 70_000_000_000_000_000n);
+  assert.equal(forceSettleTipRaw({ FLOP_RECOVER_TIP_FLOP: '0' }), 0n);
+  assert.throws(() => forceSettleTipRaw({ FLOP_RECOVER_TIP_FLOP: '-0.1' }), /non-negative/);
+  assert.throws(() => forceSettleTipRaw({ FLOP_RECOVER_TIP_FLOP: 'abc' }), /non-negative/);
+});
+
+test('forceSettleArgs mirrors SDK settlementArgs and tolerates checkpoint claim', () => {
+  const args = forceSettleArgs({
+    channelId: '0xc', finalRoot: '0xr', aggregateGn: 5n,
+    claimedMeasuredRoot: '0xm', agentReceiptSig: '0xs', transcriptRef: null,
+  });
+  assert.deepEqual(args, ['0xc', '0xr', 5n, '0xm', '0xs', null, []]);
+  const withTurn = forceSettleArgs({
+    channelId: '0xc', finalRoot: '0xr', aggregateGn: 5n,
+    claimedMeasuredRoot: '0xm', agentReceiptSig: '0xs',
+    transcriptRef: { commitment: '0xk', providerId: 1, retention: 'x' },
+    verifiedTurns: [{ leafVersion: 3, turnIndex: 0, hIn: 'a', hOut: 'b', gN: 1n,
+      hIds: [], toplocCommitmentHash: 't', minerRecvMs: 1, minerDoneMs: 2,
+      latencyMs: 1, enclaveSig: 'e', merklePath: [] }],
+  });
+  assert.equal(withTurn[5].provider_id, 1);
+  assert.equal(withTurn[6][0].g_n, 1n);
+  assert.equal(withTurn[6][0].decode_policy_hash.length, 32);
+});
+
+test('attemptForceSettle submits under nonce lock and skips negative tip fee', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-fs-'));
+  const lockPath = path.join(dir, 'nonce.lock');
+  let calls = 0;
+  const res = await attemptForceSettle({
+    api: fakeApi(), chain: { forceSettle: async () => { calls++; return { txHash: '0xaa', challengeEnd: 1n }; } },
+    channelId: '0x01', claim: {}, address: '5A',
+    env: { FLOP_FORCE_SETTLE_FALLBACK: '1', FLOP_NONCE_LOCK_PATH: lockPath }, log: () => {},
+  });
+  assert.equal(res.posted, true);
+  assert.equal(calls, 1);
+  assert.equal(fs.existsSync(lockPath), false);
+  const bad = await attemptForceSettle({
+    api: fakeApi(), chain: { forceSettle: async () => { calls++; } },
+    channelId: '0x01', claim: {}, address: '5A',
+    env: { FLOP_FORCE_SETTLE_FALLBACK: '1', FLOP_RECOVER_TIP_FLOP: '-1', FLOP_NONCE_LOCK_PATH: lockPath },
+    log: () => {},
+  });
+  assert.equal(bad.posted, false);
+  assert.equal(calls, 1);
+});

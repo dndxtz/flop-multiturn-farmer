@@ -29,7 +29,8 @@ import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
-import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision } from './lib/force-settle.mjs';
+import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision, hungLegExhaustedDecision } from './lib/force-settle.mjs';
+import { acquireNonceLock } from './lib/nonce-lock.mjs';
 import { closePollDecision, closeReadinessDecision, createCloseDelivery, guardedCloseSubmit, requireSettledClose } from './lib/close-delivery.mjs';
 import { verifySignedOffers } from './lib/offer-verify.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
@@ -632,6 +633,10 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   console.log(`Opening 1 compute channel on-chain (journaled mortal-era prepare era=${opts.openEraPeriod || 64} tip=${opts.openTipFlop || 0} FLOP, HTTPS+main rebroadcast)...`);
   let openedTx;
   let openHttpsApi = null;
+  // Account-nonce lock shared with force-settle/recover submits:
+  // held from signing (nonce assignment) until open outcome is
+  // proven, so no other process can reuse this nonce meanwhile.
+  const releaseNonceLock = await acquireNonceLock();
   try {
     // Open transport (2026-12-24): five consecutive one-shot WSS
     // broadcasts timed out and died unincluded. Prepare mirrors SDK
@@ -765,6 +770,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     // release the HTTPS open API; channel work continues on the
     // main api/runtime, never on openHttpsApi.
     if (openHttpsApi) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
+    await releaseNonceLock();
   }
   const channelId = openedTx.channelId;
   console.log(`Channel opened : ${u8aToHex(channelId)}`);
@@ -1483,13 +1489,20 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // (journal already close-unknown with the evidence); false = skipped
   // or failed and the caller continues with the existing behaviour.
   let submitCloseRef = null;
+  // Mixed hung-leg + 409/CLOSE_EXPIRED: escalation exhausted only
+  // when watchdog cap used up and a leg still pending.
+  const hungExhausted = () => hungLegExhaustedDecision({
+    legsPending: submitCloseRef?.legsPending ?? 0,
+    escalationsUsed: submitCloseRef?.watchdogEscalations ?? 0,
+    maxEscalations: submitCloseRef?.maxWatchdogEscalations ?? 0,
+  });
   const forceSettleFallback = async (why, snap, { hungLegExhausted = false } = {}) => {
     if (!forceSettleFallbackEnabled(process.env)) return false;
     try {
       if (!httpsRt || !httpsApi) await connectHttpsRt();
       const res = await attemptForceSettle({
-        api: httpsApi, chain: httpsRt.chain, channelId,
-        claim: checkpointClaim || (session ? session.forceSettlement() : null),
+        api: httpsApi, chain: httpsRt.chain, channelId, pair,
+        claim: session ? session.forceSettlement() : checkpointClaim,
         address: pair.address,
         // Decision: after the watchdog escalation cap is exhausted on a
         // hung SDK leg, force-settle may proceed despite the leg still
@@ -1663,7 +1676,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId), turns: turnsOk,
         });
-        if (await forceSettleFallback('close delivery expired', snap)) {
+        if (await forceSettleFallback('close delivery expired', snap, { hungLegExhausted: hungExhausted() })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
         markCloseUnknown(`close delivery expired; ${decision.text.slice(0, 240)}`, snap);
@@ -1685,7 +1698,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         remainingBlocks,
       })) {
         console.log(`   [force-settle] early trigger: ${escalation.reason}; remaining ${remainingBlocks} blocks, channel still Open`);
-        if (await forceSettleFallback(`early: ${escalation.reason}`, snap)) {
+        if (await forceSettleFallback(`early: ${escalation.reason}`, snap, { hungLegExhausted: hungExhausted() })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
       }
@@ -1713,7 +1726,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
             channelId: u8aToHex(channelId), turns: turnsOk,
           });
         }
-        if (await forceSettleFallback(label, finalSnap)) {
+        if (await forceSettleFallback(label, finalSnap, { hungLegExhausted: hungExhausted() })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
         markCloseUnknown(`${label}; category=${decision.category}; ${escalation.reason}; ${decision.text.slice(0, 240)}`, finalSnap);
@@ -1741,7 +1754,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId),
         });
-        if (await forceSettleFallback('close escalation past expiry+grace', polled.snap)) {
+        if (await forceSettleFallback('close escalation past expiry+grace', polled.snap, { hungLegExhausted: hungExhausted() })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
         markCloseUnknown(`close escalation past expiry+grace; ${decision.text.slice(0, 240)}`, polled.snap);
@@ -1768,7 +1781,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId), turns: turnsOk,
         });
-        if (await forceSettleFallback(label, expiryPolled.snap || polled.snap)) {
+        if (await forceSettleFallback(label, expiryPolled.snap || polled.snap, { hungLegExhausted: hungExhausted() })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
         markCloseUnknown(`${label}; category=${decision.category}; remainingAfterPoll=${remainingAfterPoll}; ${decision.text.slice(0, 240)}`, expiryPolled.snap || polled.snap);

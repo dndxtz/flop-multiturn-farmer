@@ -18,6 +18,7 @@ import {
 } from './lib/common.mjs';
 import { connectVerifiedRpc } from './lib/rpc.mjs';
 import { channelStateName, finalizeDecision, settlingChallengeEnd } from './lib/force-settle.mjs';
+import { acquireNonceLock } from './lib/nonce-lock.mjs';
 
 const argv = process.argv.slice(2);
 const config = getConfig();
@@ -114,6 +115,8 @@ async function main() {
     log: (line) => console.log(`   ${line}`),
   });
   console.log(`rpc   : ${rpcUrl}`);
+  // Serialize account nonce against slot opens / force-settle.
+  const releaseNonceLock = STATUS_ONLY ? null : await acquireNonceLock();
   try {
     const blockNow = (await api.query.system.number()).toNumber();
     console.log(`block now    : ${blockNow}`);
@@ -283,6 +286,7 @@ async function main() {
     }
     if (failClosed > 0 || failed > 0) process.exitCode = 1;
   } finally {
+    await releaseNonceLock?.();
     await Promise.race([api.disconnect().catch((e) => debugLog('recover', e)), sleep(3000)]);
   }
 }
