@@ -21,10 +21,13 @@
 //     still reconcilable (observed 2026-12-22). Never re-POST per poll;
 //     only queue:"busy"/signing_held answers repeat the identical
 //     re-POST after exact Retry-After within the tries budget.
-//   * Stale-receipt escape hatch: a receipt at least 12h old with
-//     three consecutive non-JSON gateway 502 outcomes and no balance
-//     increase is archived locally and rotated to a fresh nonce.
-//     JSON 503 faucet_busy never counts as dead-receipt evidence.
+//   * Stale-receipt escape hatch is DISABLED by default. Official
+//     guidance (https://flop.network/llms.txt, @flop-labs/sdk) says a
+//     new nonce is used only after a final result, and a 502 without
+//     reason "transfer_failed" is not final. Set
+//     FLOP_CLAIM_STALE_RECEIPT_ROTATE=1 to re-enable the old rotation
+//     (receipt >= 2h old, three HTTP 502 outcomes, no balance increase).
+//     While disabled, the 502 evidence is still recorded and logged.
 //   * Long-running background mode (--max-duration-sec) keeps one
 //     claim session alive through exact Retry-After busy waits and
 //     receipt-poll cycles until success, a definitive stop, or the
@@ -330,6 +333,15 @@ async function main() {
       minAgeMs: claimStaleReceiptMinAgeMs(),
     });
     if (!decision.rotate) return false;
+    if (process.env.FLOP_CLAIM_STALE_RECEIPT_ROTATE !== '1') {
+      // Official contract: keep the same nonce/receipt until a final
+      // outcome (200 included/finalized, or 502 transfer_failed).
+      console.log(`   [claim-stale] receipt age ${(decision.ageMs / 3600000).toFixed(1)}h, ` +
+        `${decision.nonJson502Count} HTTP 502 outcomes, balance did not increase; ` +
+        'keeping the same nonce/receipt (stale-receipt rotation disabled; ' +
+        'set FLOP_CLAIM_STALE_RECEIPT_ROTATE=1 to restore it)');
+      return false;
+    }
     const archivePath = `${opts.state}.stale-${Date.now()}.json`;
     try {
       fs.copyFileSync(opts.state, archivePath);
