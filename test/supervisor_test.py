@@ -199,9 +199,13 @@ class SupervisorStateTest(unittest.TestCase):
                 {"FLOP_TURNS": "16", "FLOP_MIN_TURNS": "8"}), (16, 8))
         self.assertEqual(
             self.sup.parse_turns_env({"FLOP_TURNS": "40", "FLOP_MIN_TURNS": "8"}), (40, 8))
+        self.assertEqual(
+            self.sup.parse_turns_env(
+                {"FLOP_TURNS": "256", "FLOP_MIN_TURNS": "128"}), (256, 128))
 
     def test_turns_env_rejects_invalid(self):
-        for env in ({"FLOP_TURNS": "0"}, {"FLOP_TURNS": "41"},
+        for env in ({"FLOP_TURNS": "0"}, {"FLOP_TURNS": "257"},
+                    {"FLOP_TURNS": "256", "FLOP_MIN_TURNS": "257"},
                     {"FLOP_TURNS": "abc"}, {"FLOP_TURNS": "8.5"},
                     {"FLOP_TURNS": "8", "FLOP_MIN_TURNS": "16"},
                     {"FLOP_MIN_TURNS": "0"}):
@@ -2626,6 +2630,35 @@ class SupervisorStateTest(unittest.TestCase):
             sup.AUTO_RECOVER = old
 
 
+
+
+    def test_serving_max_queue_env(self):
+        parse = self.sup.parse_serving_max_queue_env
+        self.assertEqual(parse({}), 12)
+        self.assertEqual(parse({"FLOP_SERVING_MAX_QUEUE": ""}), 12)
+        self.assertEqual(parse({"FLOP_SERVING_MAX_QUEUE": "1"}), 1)
+        self.assertEqual(parse({"FLOP_SERVING_MAX_QUEUE": "32"}), 32)
+        self.assertEqual(parse({"FLOP_SERVING_MAX_QUEUE": "128"}), 128)
+        for bad in ("0", "129", "-1", "1.5", "abc", "032"):
+            with self.assertRaises(SystemExit, msg=bad):
+                parse({"FLOP_SERVING_MAX_QUEUE": bad})
+        # Live module value is the parsed env (default in tests).
+        self.assertEqual(self.sup.SERVING_MAX_QUEUE, parse(os.environ))
+        self.assertEqual(self.sup.SERVING_MIN_FREE_SLOTS, 3)
+        self.assertEqual(self.sup.SERVING_MAX_UTILISATION, 0.75)
+
+    def test_spend_timeout_covers_max_duration_plus_close(self):
+        timeout = self.sup.spend_timeout_seconds
+        self.assertGreaterEqual(timeout(3600), 3600 + 3600)
+        self.assertGreaterEqual(timeout(14400), 14400 + 3600)
+        self.assertGreaterEqual(timeout(600), 5400)
+        self.assertGreaterEqual(timeout(0), 3600 + 3600)
+        self.assertGreaterEqual(timeout(None), 5400)
+        src = open(os.path.join(os.path.dirname(__file__), "..",
+                                "supervisor.py")).read()
+        self.assertNotIn("timeout=5400", src)
+        self.assertNotIn("timeout=3600)", src)
+        self.assertEqual(src.count("timeout=spend_timeout_seconds()"), 2)
 
 
 if __name__ == "__main__":

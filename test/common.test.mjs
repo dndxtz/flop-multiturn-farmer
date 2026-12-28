@@ -9,7 +9,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, dedupeSignedOffers, mergeSignedOffersBySource, isPinnedTestnetGenesis, parseOfferIndexerUrls, signedOfferMatches, validateSessionInfoProof, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, staleReceiptPollExit, CLAIM_STALE_RECEIPT_MIN_AGE_MS, TESTNET_GENESIS_HASH,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, staleReceiptPollExit, CLAIM_STALE_RECEIPT_MIN_AGE_MS, TESTNET_GENESIS_HASH, MAX_TURNS_LIMIT, parseServingMaxQueueEnv, SERVING_GATE, DEFAULT_SERVING_MAX_QUEUE,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -2181,4 +2181,63 @@ test('audit 926e792: proof skip, fail-soft mailbox offers', () => {
   // so one indexer error cannot cancel the other sources.
   assert.ok(spend.includes('rt.offers(identity).catch((e) => {'));
   assert.ok(spend.includes("debugLog('spend-mailbox-offers', e); return [];"));
+});
+
+
+test('long-haul turns: cap is 256 in plan and CLI parsing', () => {
+  assert.equal(MAX_TURNS_LIMIT, 256);
+  assert.deepEqual(
+    adaptiveTurnPlan({ maxTurns: 256, minTurns: 128, offerMaxTurns: 200 }),
+    { minTurns: 128, maxTurns: 256, effectiveMaxTurns: 200 });
+  assert.equal(adaptiveTurnPlan({ maxTurns: 300, minTurns: 300 }).maxTurns, 256);
+  const opts = parseSpendArgs(['--turns', '256', '--min-turns', '128']);
+  assert.equal(opts.turns, 256);
+  assert.equal(opts.minTurns, 128);
+  assert.equal(parseSpendArgs(['--turns', '300']).turns, 256);
+  assert.equal(
+    parseSpendArgs(['--turns', '300', '--min-turns', '300']).minTurns, 256);
+  // Existing recipes are unchanged.
+  assert.equal(parseSpendArgs(['--turns', '24', '--min-turns', '8']).turns, 24);
+});
+
+test('serving max queue: default 12, bounded opt-in, synced filters', () => {
+  assert.equal(DEFAULT_SERVING_MAX_QUEUE, 12);
+  assert.equal(parseServingMaxQueueEnv({}), 12);
+  assert.equal(parseServingMaxQueueEnv({ FLOP_SERVING_MAX_QUEUE: '' }), 12);
+  assert.equal(parseServingMaxQueueEnv({ FLOP_SERVING_MAX_QUEUE: '1' }), 1);
+  assert.equal(parseServingMaxQueueEnv({ FLOP_SERVING_MAX_QUEUE: '32' }), 32);
+  assert.equal(parseServingMaxQueueEnv({ FLOP_SERVING_MAX_QUEUE: '128' }), 128);
+  for (const bad of ['0', '129', '-1', '1.5', 'abc', '032']) {
+    assert.throws(
+      () => parseServingMaxQueueEnv({ FLOP_SERVING_MAX_QUEUE: bad }),
+      /1\.\.128/, bad);
+  }
+  assert.equal(SERVING_GATE.maxQueue, parseServingMaxQueueEnv());
+  assert.equal(SERVING_GATE.minFreeSlots, 3);
+  assert.equal(SERVING_GATE.maxUtilisation, 0.75);
+  // Queue 20: rejected at the default ceiling, admitted at 32 by
+  // both the pre-sign gate and the enrichment filter.
+  const busy = miner({ in_progress: 20, capacity_free_slots: 10 });
+  assert.equal(minerServingGate(busy).ok, false);
+  assert.equal(minerServingGate(busy, { maxQueue: 32 }).ok, true);
+  assert.equal(minerCapCandidate(busy, { maxEscrow: 1 }), false);
+  assert.equal(
+    minerCapCandidate(busy, { maxEscrow: 1, maxQueue: 32 }), true);
+  // The knob never loosens waiting/free/utilisation.
+  for (const over of [
+    { waiting: 1, in_progress: 20, capacity_free_slots: 10 },
+    { in_progress: 20, capacity_free_slots: 2 },
+    { in_progress: 20, capacity_free_slots: 3 },
+  ]) {
+    const row = miner(over);
+    assert.equal(minerServingGate(row, { maxQueue: 128 }).ok, false);
+    assert.equal(
+      minerCapCandidate(row, { maxEscrow: 1, maxQueue: 128 }), false);
+  }
+  // Invalid ceilings fail closed in both filters.
+  for (const maxQueue of [0, 129, 1.5, NaN]) {
+    assert.equal(minerServingGate(miner({}), { maxQueue }).ok, false);
+    assert.equal(
+      minerCapCandidate(miner({}), { maxEscrow: 1, maxQueue }), false);
+  }
 });

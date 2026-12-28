@@ -343,6 +343,7 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
   if (!api) throw new Error('No chain API: cannot prove miner calibration active; refusing to sign escrow');
   const rows = await enrichMinerCaps(j.data || [], api, {
     maxEscrow: opts.escrow, minDuration: opts.minDuration, selfMiner,
+    maxQueue: SERVING_GATE.maxQueue,
   });
   return filterAndRankMiners(rows, {
     maxEscrow: opts.escrow, blacklist: BLACKLIST, banned: loadBannedMiners(),

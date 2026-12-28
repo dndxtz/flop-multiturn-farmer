@@ -126,13 +126,15 @@ def open_fee_estimate(m):
 def channel_cost(escrow):
     # Worst-path capital: escrow + signed-offer fee + tip.
     return float(escrow) + SIGNED_OFFER_FEE_EST + float(OPEN_TIP_FLOP)
+MAX_TURNS_LIMIT = 256
 def parse_turns_env(env):
     """Adaptive turns: FLOP_TURNS is the ceiling, FLOP_MIN_TURNS the
-    floor (miner gate + offer filter). Default 40/8: a 39-turn 14b
-    channel minted 0.893 voucher for the same fixed open fee a
-    16-turn cap would have truncated to ~0.37 (2026-12-24), while
-    allowance/window/tariff brakes stop weaker channels near the
-    floor. Invalid values refuse to start."""
+    floor (miner gate + offer filter). The long-haul ceiling is
+    MAX_TURNS_LIMIT (256), mirrored by MAX_TURNS_LIMIT in
+    lib/common.mjs; defaults are unchanged, operators opt in by
+    configuring more turns. Allowance/window/tariff brakes still
+    stop weaker channels near the floor. Invalid values refuse
+    to start."""
     def _parse(name, default):
         raw = env.get(name)
         if raw is None or str(raw).strip() == "":
@@ -140,9 +142,9 @@ def parse_turns_env(env):
         try:
             value = int(str(raw).strip())
         except ValueError:
-            raise SystemExit(f"{name} must be an integer in 1..40, got: {raw!r}")
-        if str(value) != str(raw).strip() or not 1 <= value <= 40:
-            raise SystemExit(f"{name} must be an integer in 1..40, got: {raw!r}")
+            raise SystemExit(f"{name} must be an integer in 1..{MAX_TURNS_LIMIT}, got: {raw!r}")
+        if str(value) != str(raw).strip() or not 1 <= value <= MAX_TURNS_LIMIT:
+            raise SystemExit(f"{name} must be an integer in 1..{MAX_TURNS_LIMIT}, got: {raw!r}")
         return value
     max_turns = _parse("FLOP_TURNS", 0)
     min_turns = _parse("FLOP_MIN_TURNS", 0)
@@ -152,6 +154,28 @@ def parse_turns_env(env):
     return max_turns, min_turns
 
 TURNS, MIN_TURNS = parse_turns_env(os.environ)
+def parse_serving_max_queue_env(env):
+    """Optional serving-queue ceiling (waiting + in_progress).
+
+    Default 12 preserves the original gate. Mirrors
+    parseServingMaxQueueEnv in lib/common.mjs and the enrichment
+    filter in lib/miner_caps.mjs so supervisor picks, calibration
+    enrichment and the spend pre-sign gate cannot flap against
+    each other. waiting == 0, free >= 3, utilisation <= 75% and
+    the Flopscan gate are not loosened by this knob. Invalid
+    values refuse to start."""
+    raw = env.get("FLOP_SERVING_MAX_QUEUE")
+    if raw is None or str(raw).strip() == "":
+        return 12
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise SystemExit(
+            f"FLOP_SERVING_MAX_QUEUE must be an integer in 1..128, got: {raw!r}")
+    if str(value) != str(raw).strip() or not 1 <= value <= 128:
+        raise SystemExit(
+            f"FLOP_SERVING_MAX_QUEUE must be an integer in 1..128, got: {raw!r}")
+    return value
 def parse_close_margin_env(env):
     """Base close margin. Default 1200 is the safe recipe; an
     operator may deliberately lower it to adapt to a thin pool,
@@ -465,6 +489,23 @@ MAX_TOKENS = int(os.environ.get("FLOP_MAX_TOKENS") or 0)
 MAX_DURATION = int(os.environ.get("FLOP_MAX_DURATION") or 0)
 MIN_DURATION = int(os.environ.get("FLOP_MIN_DURATION") or 0)
 SAFE_BLOCKS = int(os.environ.get("FLOP_SAFE_BLOCKS") or 0)
+def spend_timeout_seconds(max_duration=None):
+    """Subprocess budget for one spend/resume session.
+
+    A long-haul channel may run for the full configured
+    maxDuration and still needs allowance + cooperative-close
+    time afterwards, so the budget is at least maxDuration plus
+    a one-hour close allowance (and never below the historical
+    5400s floor). Killing spend at a fixed 5400/3600s would
+    truncate a healthy long session mid-close."""
+    duration = MAX_DURATION if max_duration is None else max_duration
+    try:
+        duration = int(duration)
+    except (TypeError, ValueError):
+        duration = 0
+    if duration < 1:
+        duration = 3600
+    return max(5400, duration + 3600)
 MAX_FEE = float(os.environ.get("FLOP_MAX_FEE") or 0)
 GN_PER_TURN = int(os.environ.get("FLOP_GN_PER_TURN_REFERENCE") or 0)
 # Miner gate quality target: at least 16 turns of allowance potential.
@@ -624,7 +665,7 @@ def terminal_resume_backoff_seconds(state, text=""):
 # session-open 409, anguschen queue 29, lecca queue 26). Mirrors
 # SERVING_GATE in lib/common.mjs; spend re-checks fresh queue +
 # session challenge latency immediately before signing.
-SERVING_MAX_QUEUE = 12        # waiting + in_progress
+SERVING_MAX_QUEUE = parse_serving_max_queue_env(os.environ)  # waiting + in_progress
 SERVING_MIN_FREE_SLOTS = 3
 SERVING_MAX_UTILISATION = 0.75  # in_progress / (in_progress + free)
 # P0 audit 2026-12-24: serving windows flap in minutes; a 10-minute
@@ -2401,7 +2442,7 @@ def miner_passes_gate(m, tier, banned=(), outcomes=None,
     floor (default first-pass MIN_VOUCHER_EST; select_escrow_tier
     retries the same scan at fallback 0.09 only when nothing
     serves). Core never loosens: ready, third-party, calibration
-    ACTIVE on-chain, waiting=0 queue<=12 free>=3 utilisation
+    ACTIVE on-chain, waiting=0 queue<=SERVING_MAX_QUEUE free>=3 utilisation
     <=75%, not banned/blocked, minEscrow<=tier, duration>=1800,
     allowance fits inside duration-closeMargin, disproportionate
     big-escrow EV gate at every positive floor."""
@@ -2882,6 +2923,7 @@ def _enrich_miner_caps(rows):
         payload = json.dumps({"rows": rows, "maxEscrow": max(
             ESCROW_TIERS[-1], max(SLOT_ESCROW_TARGETS)),
                               "minDuration": 1200,
+                              "maxQueue": SERVING_MAX_QUEUE,
                               "selfMiner": ADDR})
         r = subprocess.run(["node", "lib/miner_caps.mjs"], cwd=REPO,
                            input=payload, capture_output=True, text=True,
@@ -4353,7 +4395,7 @@ def worker(slot):
                 }], escrow=jr.get("escrow"))
                 try:
                     ec, text = run_segment(
-                        f"resume-w{slot}", cmd, timeout=3600)
+                        f"resume-w{slot}", cmd, timeout=spend_timeout_seconds())
                 finally:
                     clear_open_intent(slot)
                 r = parse_spend(text); r.update({"kind": "resume", "slot": slot, "exit": ec})
@@ -4678,7 +4720,7 @@ def worker(slot):
                             proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow,
                                               candidates=chosen_candidates,
                                               min_voucher_est=gate_floor,
-                                              escrow_target=escrow_target), timeout=5400)
+                                              escrow_target=escrow_target), timeout=spend_timeout_seconds())
                         t = threading.Thread(target=run_spend, daemon=True)
                         spend_thread = t
                         t.start()
@@ -4887,7 +4929,8 @@ def validate_strategy_config(env=None):
         "FLOP_MIN_VOUCHER_EST": (0, None),
         "FLOP_FALLBACK_MIN_VOUCHER_EST": (0, None),
         "FLOP_MIN_PLANNED_ESCROW": (0, None),
-        "FLOP_TURNS": (1, None), "FLOP_MIN_TURNS": (1, None),
+        "FLOP_TURNS": (1, MAX_TURNS_LIMIT),
+        "FLOP_MIN_TURNS": (1, MAX_TURNS_LIMIT),
         "FLOP_CLOSE_MARGIN_BLOCKS": (0, None),
         "FLOP_PROMPT_TOKENS": (1, None), "FLOP_MAX_TOKENS": (1, None),
         "FLOP_MAX_DURATION": (1, None), "FLOP_MIN_DURATION": (1, None),
@@ -4915,6 +4958,7 @@ def validate_strategy_config(env=None):
         # would admit FLOP_RESERVE=nan and silently disable the
         # reserve gate; non-finite values are never valid strategy.
         if not math.isfinite(value) or value < minimum or \
+                (maximum is not None and value > maximum) or \
                 (name == "FLOP_MAX_FEE" and value <= 0):
             invalid.append(name)
     if str(env.get("FLOP_PROMPT_MODE") or "").strip() not in ("repeat", "natural"):
@@ -4928,6 +4972,8 @@ def validate_strategy_config(env=None):
     if not tiers or any(not math.isfinite(tier) or tier <= 0
                         for tier in tiers):
         invalid.append("FLOP_ESCROW_TIERS")
+    # Optional knob: validated when present, default 12 otherwise.
+    parse_serving_max_queue_env(env)
     if parsed.get("FLOP_MIN_TURNS", 0) > parsed.get("FLOP_TURNS", 0):
         invalid.append("FLOP_MIN_TURNS")
     if parsed.get("FLOP_MIN_DURATION", 0) > parsed.get("FLOP_MAX_DURATION", 0):

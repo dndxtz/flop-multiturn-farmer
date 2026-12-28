@@ -21,7 +21,7 @@ import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady } from '@polkadot/util-crypto';
 import {
   buildChildEnv, debugLog, expandHome, fetchVoucherTotals, formatFlop, getConfig, getPassphrase,
-  normalizeOpenMode, numArg, parseFlopToRaw, readJsonSafe, toRawBigInt,
+  MAX_TURNS_LIMIT, normalizeOpenMode, numArg, parseFlopToRaw, readJsonSafe, toRawBigInt,
 } from './lib/common.mjs';
 import { channelAffordable, circuitBreakerDecision, preflightDecision } from './lib/guard.mjs';
 import { EXIT_UNKNOWN } from './lib/journal.mjs';
@@ -64,7 +64,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--channels' && argv[i + 1]) opts.channels = numericOption(argv[++i], (value) => Math.max(1, Math.floor(value)));
     else if (a === '--escrow' && argv[i + 1]) opts.escrow = numericOption(argv[++i], (value) => Math.max(0.51, value));
-    else if (a === '--turns' && argv[i + 1]) opts.turns = numericOption(argv[++i], (value) => Math.max(1, Math.min(40, Math.floor(value))));
+    else if (a === '--turns' && argv[i + 1]) opts.turns = numericOption(argv[++i], (value) => Math.max(1, Math.min(MAX_TURNS_LIMIT, Math.floor(value))));
     else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = numericOption(argv[++i], (value) => Math.max(8, Math.min(1024, Math.floor(value))));
     else if (a === '--max-fee' && argv[i + 1]) opts.maxFee = numericOption(argv[++i], (value) => Math.max(1, value));
     else if (a === '--claim-tries' && argv[i + 1]) opts.claimTries = numericOption(argv[++i], (value) => Math.max(10, Math.floor(value)));
