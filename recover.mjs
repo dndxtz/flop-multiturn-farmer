@@ -32,7 +32,7 @@ function parseTipRaw() {
     console.error('Invalid --tip: missing value (expected a non-negative FLOP amount).');
     process.exit(1);
   }
-  const raw = flag ?? (process.env.FLOP_OPEN_TIP_FLOP || '0.07');
+  const raw = flag ?? (process.env.FLOP_RECOVER_TIP_FLOP || '0.07');
   try {
     const tipRaw = parseFlopToRaw(String(raw).trim());
     if (tipRaw < 0n) throw new Error('negative tip');

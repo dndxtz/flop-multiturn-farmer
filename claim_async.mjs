@@ -41,7 +41,7 @@ import path from 'node:path';
 import {
   claimChainRetryPlan, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimRetryAfterSec, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
-  splitList, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, toRawBigInt,
+  splitList, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, staleReceiptPollExit, toRawBigInt,
 } from './lib/common.mjs';
 import { clearClaimState, loadClaimState, resolveClaimNonce, saveClaimState } from './lib/state.mjs';
 
@@ -382,6 +382,18 @@ async function main() {
       const r = await httpJson(`${FAUCET}/v1/testnet/agent-claims/status`, undefined, 30_000,
         { authorization: `Bearer ${receipt}` });
       noteClaimOutcome(r);
+      if (staleReceiptPollExit({
+        status: r.status, receiptCreatedAt, nonJson502Count,
+        staleEscapeUsed, minAgeMs: claimStaleReceiptMinAgeMs(),
+      })) {
+        // Stale-receipt evidence is complete: hand back to the main
+        // loop now (unknown outcome) so maybeRotateStaleReceipt()
+        // runs its fail-closed balance check instead of burning
+        // the rest of the 20-minute poll loop.
+        console.log('   [claim-poll] stale receipt evidence complete; ' +
+          'returning to main loop for stale-receipt check');
+        return { r, hadReceipt: true };
+      }
       if (r.json.receipt !== undefined && r.json.receipt !== receipt) {
         return { r: { status: 0, json: { error: 'claim status receipt mismatch' }, headers: r.headers }, hadReceipt: true };
       }

@@ -871,6 +871,16 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertIn("open_tx_dispatch_cooldown_miner(", worker_src)
         self.assertIn("min_cooldown_seconds=1800", worker_src)
 
+    def test_parse_spend_capacity_reservation_reasons(self):
+        for reason in ("fully_reserved", "no_cap",
+                       "too_many_reservations", "does not fit"):
+            r = self.sup.parse_spend(
+                f"Skip miner 5abc (capacity reservation {reason}: "
+                "cap=1 reserved=1); no escrow opened")
+            self.assertTrue(r["capacityFullyReserved"], reason)
+        self.assertFalse(self.sup.parse_spend(
+            "capacity reservation read failed")["capacityFullyReserved"])
+
     def test_dispatch_cooldown_only_terminal_all_candidates_dead(self):
         decide = self.sup.open_tx_dispatch_cooldown_miner
         miner_a = "5" + "A" * 47

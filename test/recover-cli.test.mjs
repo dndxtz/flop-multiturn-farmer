@@ -24,7 +24,7 @@ test('recover rejects invalid --tip before doing any work', () => {
     ['--tip', '--status', '--agent', '5Agent'],
     ['--status', '--agent', '5Agent'],
   ]) {
-    const env = args.includes('--tip') ? {} : { FLOP_OPEN_TIP_FLOP: 'nope' };
+    const env = args.includes('--tip') ? {} : { FLOP_RECOVER_TIP_FLOP: 'nope' };
     const out = runRecover(args, env);
     assert.equal(out.status, 1, `${args.join(' ')}: ${out.stderr}`);
     assert.match(out.stderr, /Invalid --tip/);
@@ -38,6 +38,14 @@ test('recover rejects invalid --era before doing any work', () => {
     assert.equal(out.status, 1, `--era ${era}: ${out.stderr}`);
     assert.match(out.stderr, /Invalid --era/);
   }
+});
+
+test('recover tip ignores FLOP_OPEN_TIP_FLOP; flag beats env', () => {
+  const ignored = runRecover(['--help'], { FLOP_OPEN_TIP_FLOP: 'nope' });
+  assert.equal(ignored.status, 0, ignored.stderr);
+  const flagWins = runRecover(['--tip', '0.07', '--help'],
+    { FLOP_RECOVER_TIP_FLOP: 'nope' });
+  assert.equal(flagWins.status, 0, flagWins.stderr);
 });
 
 test('recover accepts a valid --tip/--era (help exits cleanly)', () => {

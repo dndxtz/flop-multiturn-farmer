@@ -1158,7 +1158,8 @@ def parse_spend(text):
         "strictMinerFailed": "did not pass the pre-sign serving gate" in text
             and "no escrow opened, no fallthrough" in text,
         "endpointUnreachable": "endpoint unreachable" in text.lower(),
-        "capacityFullyReserved": "capacity reservation fully_reserved" in text,
+        "capacityFullyReserved": bool(re.search(
+                r"capacity reservation (?:fully_reserved|no_cap|too_many_reservations|does not fit)", text)),
         "openTxDispatchFailed": "tx dispatch failed on chain" in text.lower(),
         "noMiners": "No ready miners" in text,
         # Expired-resume park evidence (2026-12-25 w0/w1: Open past

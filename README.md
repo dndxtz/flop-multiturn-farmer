@@ -135,7 +135,7 @@ Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and 
 
 Fresh opens merge signed offers from the runtime mailbox, `FLOP_OFFER_INDEXER_URLS` (default `https://mailbox.testnet.flop.network,https://flopmesh.com,https://hayesfloptribe.com`; `--offer-indexer-urls` overrides), and a direct `POST <endpoint>/session/offer` quote when the endpoint passes the public-HTTPS safety check. Discovery is fail-soft per source, deduplicated by miner and nonce, and every offer still passes the signed-term, expiry, and used-nonce filters. Before any journal write or open signature, a fresh open also requires `requestSessionInfoProof` to report ready with a matching model hash; resume is never blocked by this proof check.
 
-`FLOP_AUTO_RECOVER=1` opt-in enables periodic fee-checked `node recover.mjs` sweeps every `FLOP_AUTO_RECOVER_INTERVAL_SECONDS` (default 300, bounded 60..3600). It is off by default, never passes `--force`, feeds the passphrase through stdin, and skips a tick while the open lock is busy or another open outcome is unproven so recovery cannot race open/close nonces.
+Recovery tip defaults to 0.07 FLOP, settable via `--tip` or `FLOP_RECOVER_TIP_FLOP` (independent of the open tip). `FLOP_AUTO_RECOVER=1` opt-in enables periodic fee-checked `node recover.mjs` sweeps every `FLOP_AUTO_RECOVER_INTERVAL_SECONDS` (default 300, bounded 60..3600). It is off by default, never passes `--force`, feeds the passphrase through stdin, and skips a tick while the open lock is busy or another open outcome is unproven so recovery cannot race open/close nonces.
 
 When a positive slot escrow target is configured, its duration and finish-tier settings are also required.
 
