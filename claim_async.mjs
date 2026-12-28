@@ -41,7 +41,7 @@ import path from 'node:path';
 import {
   claimChainRetryPlan, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision, claimRetryAfterSec, claimWaitMs, debugLog, expandHome, formatFlop, getConfig, getPassphrase,
   isPinnedTestnetGenesis, isValidClaimReceipt, nextClaimNonce, numArg,
-  splitList, staleReceiptDecision, toRawBigInt,
+  splitList, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, toRawBigInt,
 } from './lib/common.mjs';
 import { clearClaimState, loadClaimState, resolveClaimNonce, saveClaimState } from './lib/state.mjs';
 
@@ -306,15 +306,17 @@ async function main() {
   const noteClaimOutcome = (r) => {
     const reason = String(r.json?.reason || r.json?.error || `http_${r.status}`);
     lastClaimOutcome = `http_${r.status}:${r.isJson ? 'json' : 'non-json'}:${reason}`.slice(0, 80);
-    if (receipt && r.status === 502 && !r.isJson) {
-      nonJson502Count++;
+    const nextCount = nextNonJson502Count(nonJson502Count, {
+      status: r.status, isJson: r.isJson, hasReceipt: Boolean(receipt),
+    });
+    if (nextCount > nonJson502Count) {
       lastNonJson502At = new Date().toISOString();
-    } else if (r.isJson) {
-      // Any JSON answer breaks the consecutive gateway-HTML streak;
-      // JSON 503 faucet_busy is capacity, not a dead receipt.
-      nonJson502Count = 0;
+    } else if (nextCount === 0 && nonJson502Count > 0) {
       lastNonJson502At = null;
     }
+    // JSON 503 faucet_busy / signing_held keeps the streak: only a
+    // healthy origin answer (200/202 JSON, final 4xx) resets it.
+    nonJson502Count = nextCount;
     persist();
   };
   let staleEscapeUsed = false;
@@ -325,6 +327,7 @@ async function main() {
       receiptCreatedAt, balanceBeforeRaw,
       balanceNowRaw: balanceNowRaw === null ? null : String(balanceNowRaw),
       nonJson502Count,
+      minAgeMs: claimStaleReceiptMinAgeMs(),
     });
     if (!decision.rotate) return false;
     const archivePath = `${opts.state}.stale-${Date.now()}.json`;
@@ -415,10 +418,13 @@ async function main() {
       (ra > 0 ? ` Retry-After ${ra}s` : ''));
     if (decision === 'pending') {
       if (r.json.receipt !== receipt) {
-        receiptCreatedAt = new Date().toISOString();
-        balanceBeforeRaw = balBefore === null ? null : String(balBefore);
-        nonJson502Count = 0;
-        lastNonJson502At = null;
+        // Same nonce, replacement receipt: keep the earliest
+        // receiptCreatedAt / balanceBeforeRaw (and 502 evidence)
+        // for this nonce, or repeated dead receipts would reset
+        // the stale-receipt timer forever.
+        receiptCreatedAt = receiptCreatedAt || new Date().toISOString();
+        balanceBeforeRaw = balanceBeforeRaw ??
+          (balBefore === null ? null : String(balBefore));
       }
       receipt = r.json.receipt;
       persist(); // receipt durable before polling resumes
