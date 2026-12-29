@@ -31,7 +31,7 @@ import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/
 import { wrapAckTransport } from './lib/ack-retry.mjs';
 import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision, hungLegExhaustedDecision } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
-import { closePollDecision, closeReadinessDecision, createCloseDelivery, guardedCloseSubmit, requireSettledClose } from './lib/close-delivery.mjs';
+import { closePollDecision, closeReadinessDecision, closeRetryBackoffMs, closeWatchdogMs, createCloseDelivery, guardedCloseSubmit, requireSettledClose } from './lib/close-delivery.mjs';
 import { verifySignedOffers } from './lib/offer-verify.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
@@ -343,6 +343,7 @@ async function discoverMiners(opts, api = null, selfMiner = null) {
   if (!api) throw new Error('No chain API: cannot prove miner calibration active; refusing to sign escrow');
   const rows = await enrichMinerCaps(j.data || [], api, {
     maxEscrow: opts.escrow, minDuration: opts.minDuration, selfMiner,
+    maxQueue: SERVING_GATE.maxQueue,
   });
   return filterAndRankMiners(rows, {
     maxEscrow: opts.escrow, blacklist: BLACKLIST, banned: loadBannedMiners(),
@@ -558,7 +559,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     err.channelOpened = false;
     throw err;
   }
-  const forcePlan = signed ? null : forceOpenPlan(target, opts);
+  let forcePlan = signed ? null : forceOpenPlan(target, opts);
   if (!signed && !forcePlan) {
     throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.minTurns} min turns`);
   }
@@ -585,12 +586,12 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   if (signed) {
     console.log(`[offers] live signed offer miner=${target.miner} source=${signed.source || '?'} maxTurns=${signed.offer.maxTurns} maxDuration=${signed.offer.maxDuration} minEscrow=${signed.offer.minEscrow}`);
   }
-  const forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
+  let forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
   if (forcePlan) {
     console.log(`No signed offer; force-open fallback (maxTurns=${forcePlan.maxTurns}, duration=${effDuration}, escrow=${opts.escrow})`);
   }
 
-  const openCall = signed ? (() => {
+  let openCall = signed ? (() => {
     const accepted = {
       agent: rt.agentAddress,
       offer: signed.offer,
@@ -652,13 +653,52 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`);
     }
     const openApi = openHttpsApi || api;
-    const [method, args] = openCall;
-    const prepared = await prepareMortalOpen({
-      api: openApi, pair, method, args,
-      assertFresh: assertFinalizedHeadFresh,
-      eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
-      tipRaw: parseFlopToRaw(String(opts.openTipFlop || 0)),
-    });
+    const prepareOpen = () => {
+      const [method, args] = openCall;
+      return prepareMortalOpen({
+        api: openApi, pair, method, args,
+        assertFresh: assertFinalizedHeadFresh,
+        eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
+        tipRaw: parseFlopToRaw(String(opts.openTipFlop || 0)),
+        // Signed-offer opens must die in the pool before the offer
+        // itself expires: era 256 let tx 0xba391fdb... land 40
+        // blocks past offer.expiry on 2026-12-29, reverting
+        // OfferExpired and burning fee+tip. prepareMortalOpen caps
+        // the era to offer.expiry and refuses an offer too close
+        // to expiry (OFFER_EXPIRY_TOO_CLOSE) before signing.
+        maxValidBlock: signed ? BigInt(signed.offer.expiry) : null,
+      });
+    };
+    let prepared;
+    try {
+      prepared = await prepareOpen();
+    } catch (prepareErr) {
+      // Offer too close to expiry to sign safely. In force mode,
+      // fall back to forceOpen for the same miner (no offer expiry,
+      // full configured era) instead of signing a transaction that
+      // can only revert OfferExpired or die in the pool. An
+      // offerOnly miner is never force-opened (forceOpenPlan null):
+      // the refusal stands as a plain pre-open failure and the
+      // candidate loop moves on with no escrow opened. In offer
+      // mode there is no fallback by definition.
+      const fallbackPlan = prepareErr?.code === 'OFFER_EXPIRY_TOO_CLOSE' &&
+        signed && opts.openMode === 'force'
+        ? forceOpenPlan(target, opts) : null;
+      if (!fallbackPlan) throw prepareErr;
+      console.log(`[offers] signed offer expiry ${signed.offer.expiry} too close to sign; force-open fallback for miner=${target.miner} (maxTurns=${fallbackPlan.maxTurns}, duration=${effDuration}, escrow=${opts.escrow})`);
+      signed = null;
+      forcePlan = fallbackPlan;
+      forceNonce = BigInt(u8aToHex(randomAsU8a(8)));
+      openCall = forceOpenCall({
+        miner: target.miner, modelHash: identity.modelHash,
+        measuredRoot: identity.measuredRoot,
+        decodePolicyHash: identity.decodePolicyHash,
+        precision: identity.precision, agentKey: key.publicKey,
+        escrow: maxFlop, maxTurns: forcePlan.maxTurns,
+        maxDuration: rt.maxDuration, reattestEvery: 1, nonce: forceNonce,
+      });
+      prepared = await prepareOpen();
+    }
     // Write-ahead journal BEFORE broadcast: seed + tx identity + era.
     atomicWriteJson(JOURNAL_PATH, {
       state: 'prepared', address: rt.agentAddress, miner: target.miner,
@@ -1594,7 +1634,10 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         snap.channel?.state === 'Open');
     },
     pollMs: 30_000,
-    watchdogMs: 180_000,
+    // Long-haul sessions (>= 40 turns) upload a larger TOPLOC
+    // transcript on close; give the delivery 300s before the
+    // watchdog calls it hung (closeWatchdogMs).
+    watchdogMs: closeWatchdogMs(turnsOk),
     maxWatchdogEscalations: 2,
     log: (msg) => console.log(`   ${msg}`),
     // Opt-in (FLOP_FORCE_SETTLE_FALLBACK=1): a hung SDK close leg that
@@ -1736,11 +1779,22 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           remainingBlocks !== null && remainingBlocks > 600n
         ? Math.min(2 * 60 * 60 * 1000,
             Number(remainingBlocks - 600n) * 2500 + 30_000)
-        : 30_000;
+        : closeRetryBackoffMs({
+            closeAttempt,
+            remainingBlocks,
+            escalationAction: escalation.action,
+          });
+      if (escalation.action !== 'poll-to-critical' &&
+          escalationPollMs > 30_000) {
+        console.log(`   [close] retry backoff ${Math.round(escalationPollMs / 1000)}s before delivery ${closeAttempt + 1} (remaining ${remainingBlocks} blocks)...`);
+      }
       const polled = await pollCloseState({
         maxPollMs: escalationPollMs,
+        // Stop by block count at the no-resubmit boundary so a
+        // graduated backoff can never sleep past it, whatever the
+        // real block rate is.
         stopAtRemainingBlocks: escalation.action === 'poll-to-critical'
-          ? (escalation.targetRemainingBlocks ?? 600n) : null,
+          ? (escalation.targetRemainingBlocks ?? 600n) : 120n,
         label: escalation.action === 'poll-to-critical'
           ? 'miner close in progress, polling to critical window before bounded resubmit'
           : 'close escalation, brief poll before resubmit',

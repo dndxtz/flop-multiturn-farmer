@@ -63,3 +63,19 @@ test('recover accepts a valid --tip/--era (help exits cleanly)', () => {
   assert.equal(out.status, 0, out.stderr);
   assert.match(out.stdout, /Usage: node recover\.mjs/);
 });
+
+test('recover rejects invalid --exclude-channel before doing any work', () => {
+  for (const args of [
+    ['--exclude-channel', 'nope', '--status', '--agent', '5Agent'],
+    ['--exclude-channel', '0x1234', '--status', '--agent', '5Agent'],
+    ['--exclude-channel'],
+  ]) {
+    const out = runRecover(args);
+    assert.equal(out.status, 1, `${args.join(' ')}: ${out.stderr}`);
+    assert.match(out.stderr, /Invalid --exclude-channel/);
+  }
+  const ok = runRecover([
+    '--exclude-channel', `0x${'ab'.repeat(32)}`, '--help']);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /--exclude-channel/);
+});

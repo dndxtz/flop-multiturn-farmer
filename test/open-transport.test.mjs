@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import {
   prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence,
+  capEraPeriodForOfferExpiry,
 } from '../lib/open-transport.mjs';
 
 const prepared = {
@@ -476,4 +477,103 @@ test('makeOpenEvidence: unfinalized ExtrinsicFailed is not dead (M2)', async () 
   finalized = 102;
   out = await evidence();
   assert.equal(out.txStatus, 'failed');
+});
+
+test('capEraPeriodForOfferExpiry: era ends at or before offer expiry', () => {
+  // Proof 2026-12-29: era 256 signed-offer open landed 40 blocks
+  // past offer.expiry and reverted OfferExpired, burning fee+tip.
+  // The effective era is the largest power of two that fits
+  // between the finalized head and offer.expiry (exclusive).
+  const cap = (maxValidBlock, best = 1003n) => capEraPeriodForOfferExpiry({
+    eraPeriod: 256n, finalized: 1000n, best, maxValidBlock,
+  });
+  assert.deepEqual(cap(2000n), { effectiveEraPeriod: 256n, usable: true, maxValidBlock: 2000n });
+  // expiry - finalized - 1 == 256 exactly: full era still fits.
+  assert.equal(cap(1257n).effectiveEraPeriod, 256n);
+  // One block less: 255 usable blocks cap down to era 128.
+  assert.equal(cap(1256n).effectiveEraPeriod, 128n);
+  assert.equal(cap(1100n).effectiveEraPeriod, 64n);
+  assert.equal(cap(1100n).usable, true);
+  // Smallest signable era is 4 (expiry 5 blocks past finalized),
+  // and only while finality lags less than half of it.
+  assert.deepEqual(cap(1005n, 1001n), { effectiveEraPeriod: 4n, usable: true, maxValidBlock: 1005n });
+  assert.equal(cap(1005n, 1002n).usable, false);
+  // Below era 4, at expiry, and past expiry: never sign.
+  assert.equal(cap(1004n, 1000n).effectiveEraPeriod, 2n);
+  assert.equal(cap(1004n, 1000n).usable, false);
+  assert.equal(cap(1001n, 1000n).usable, false);
+  assert.equal(cap(1000n, 1000n).effectiveEraPeriod, 0n);
+  assert.equal(cap(999n, 1000n).usable, false);
+  // Finality lag is judged against the capped era, not the
+  // requested one: cap 15 -> era 8, lag 4 is already half.
+  assert.equal(cap(1016n, 1004n).effectiveEraPeriod, 8n);
+  assert.equal(cap(1016n, 1004n).usable, false);
+  assert.equal(cap(1016n, 1003n).usable, true);
+  // No offer expiry (forceOpen): full era, existing lag rule.
+  assert.deepEqual(
+    capEraPeriodForOfferExpiry({ eraPeriod: 256n, finalized: 1000n, best: 1003n }),
+    { effectiveEraPeriod: 256n, usable: true });
+  assert.equal(
+    capEraPeriodForOfferExpiry({ eraPeriod: 256n, finalized: 1000n, best: 1128n }).usable,
+    false);
+});
+
+function fakeOpenApi({ finalized = '1000', best = '1003', calls = [] } = {}) {
+  const tx = {
+    hash: { toHex: () => prepared.txHash },
+    signAsync: async (pair, opts) => { calls.push(['sign', opts]); },
+    toU8a: () => prepared.bytes,
+  };
+  return {
+    tx: { computeChannel: { openChannelWithProfiledOffer: () => tx } },
+    consts: { system: { blockHashCount: { toString: () => '4096' } } },
+    registry: { createType: (name, value) => ({ name, value }) },
+    rpc: {
+      chain: {
+        getFinalizedHead: async () => '0xhead',
+        getHeader: async (hash) => ({ number: { toString: () => (hash ? finalized : best) } }),
+      },
+      system: { accountNextIndex: async () => ({ toString: () => '70' }) },
+    },
+  };
+}
+
+test('prepareMortalOpen caps signed-offer era to offer expiry', async () => {
+  const calls = [];
+  const out = await prepareMortalOpen({
+    api: fakeOpenApi({ calls }), pair: { address: '5Agent' },
+    method: 'openChannelWithProfiledOffer', args: [],
+    eraPeriod: 256n, maxValidBlock: 1100n,
+  });
+  assert.equal(out.eraPeriod, 64n);
+  assert.equal(out.requestedEraPeriod, 256n);
+  assert.equal(out.maxValidBlock, 1100n);
+  assert.deepEqual(calls[0][1].era.value, { current: 1000, period: 64 });
+});
+
+test('prepareMortalOpen refuses an offer too close to expiry before signing', async () => {
+  for (const [maxValidBlock, best] of [[1004n, '1000'], [1005n, '1002'], [1016n, '1004']]) {
+    const calls = [];
+    await assert.rejects(
+      prepareMortalOpen({
+        api: fakeOpenApi({ best, calls }), pair: { address: '5Agent' },
+        method: 'openChannelWithProfiledOffer', args: [],
+        eraPeriod: 256n, maxValidBlock,
+      }),
+      (err) => err.code === 'OFFER_EXPIRY_TOO_CLOSE' && err.channelOpened === false,
+    );
+    // Refusal happens before signing: no nonce consumed, no fee.
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('spend signed-offer open passes offer expiry and falls back to forceOpen in force mode', () => {
+  const spend = fs.readFileSync(new URL('../spend_multiturn.mjs', import.meta.url), 'utf8');
+  assert.match(spend, /maxValidBlock: signed \? BigInt\(signed\.offer\.expiry\) : null/);
+  assert.match(spend, /prepareErr\?\.code === 'OFFER_EXPIRY_TOO_CLOSE'/);
+  assert.match(spend, /opts\.openMode === 'force'/);
+  // Fallback still respects the offerOnly invariant via
+  // forceOpenPlan (null for offerOnly miners) and re-prepares with
+  // no maxValidBlock, so forceOpen keeps the full configured era.
+  assert.match(spend, /forceOpenPlan\(target, opts\)/);
 });

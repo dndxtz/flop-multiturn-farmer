@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { closePollDecision, closeReadinessDecision, createCloseDelivery } from '../lib/close-delivery.mjs';
+import { closePollDecision, closeReadinessDecision, closeRetryBackoffMs, closeWatchdogMs, createCloseDelivery } from '../lib/close-delivery.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -199,4 +199,45 @@ test('close delivery maximum wait is a terminal bound (H6)', async () => {
   });
   await assert.rejects(submit(), (err) => err.code === 'CLOSE_DELIVERY_TIMEOUT');
   await assert.rejects(submit(), (err) => err.code === 'CLOSE_EXPIRED');
+});
+
+test('close watchdog: long-haul sessions get 300s, short keep 180s', () => {
+  assert.equal(closeWatchdogMs(0), 180_000);
+  assert.equal(closeWatchdogMs(20), 180_000);
+  assert.equal(closeWatchdogMs(39), 180_000);
+  assert.equal(closeWatchdogMs(40), 300_000);
+  assert.equal(closeWatchdogMs(85), 300_000);
+  assert.equal(closeWatchdogMs(120), 300_000);
+  assert.equal(closeWatchdogMs(undefined), 180_000);
+  assert.equal(closeWatchdogMs('nope'), 180_000);
+});
+
+test('close retry backoff graduates while lifetime is plentiful', () => {
+  const seq = [1, 2, 3, 4, 5, 6, 7, 8].map((closeAttempt) =>
+    closeRetryBackoffMs({ closeAttempt, remainingBlocks: 2000n }));
+  assert.deepEqual(seq,
+    [30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000, 300_000]);
+});
+
+test('close retry backoff stays flat near expiry or unknown lifetime', () => {
+  for (const remainingBlocks of [300n, 299n, 121n, 0n, null, undefined]) {
+    assert.equal(
+      closeRetryBackoffMs({ closeAttempt: 6, remainingBlocks }), 30_000);
+  }
+  assert.equal(closeRetryBackoffMs({
+    closeAttempt: 6, remainingBlocks: 2000n,
+    escalationAction: 'poll-to-critical',
+  }), 30_000);
+});
+
+test('close retry backoff never sleeps past the 120-block boundary', () => {
+  // Just above the plentiful threshold the full sequence still
+  // fits before the boundary at the conservative block estimate.
+  assert.equal(
+    closeRetryBackoffMs({ closeAttempt: 8, remainingBlocks: 301n }),
+    300_000);
+  for (const remainingBlocks of [301n, 500n, 1000n, 5000n]) {
+    const delay = closeRetryBackoffMs({ closeAttempt: 8, remainingBlocks });
+    assert.ok(delay <= Number(remainingBlocks - 120n) * 2500);
+  }
 });

@@ -199,9 +199,13 @@ class SupervisorStateTest(unittest.TestCase):
                 {"FLOP_TURNS": "16", "FLOP_MIN_TURNS": "8"}), (16, 8))
         self.assertEqual(
             self.sup.parse_turns_env({"FLOP_TURNS": "40", "FLOP_MIN_TURNS": "8"}), (40, 8))
+        self.assertEqual(
+            self.sup.parse_turns_env(
+                {"FLOP_TURNS": "256", "FLOP_MIN_TURNS": "128"}), (256, 128))
 
     def test_turns_env_rejects_invalid(self):
-        for env in ({"FLOP_TURNS": "0"}, {"FLOP_TURNS": "41"},
+        for env in ({"FLOP_TURNS": "0"}, {"FLOP_TURNS": "257"},
+                    {"FLOP_TURNS": "256", "FLOP_MIN_TURNS": "257"},
                     {"FLOP_TURNS": "abc"}, {"FLOP_TURNS": "8.5"},
                     {"FLOP_TURNS": "8", "FLOP_MIN_TURNS": "16"},
                     {"FLOP_MIN_TURNS": "0"}):
@@ -2562,6 +2566,24 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(sup.auto_recover_command(),
                          ["node", "recover.mjs"])
         self.assertNotIn("--force", sup.auto_recover_command())
+        self.assertEqual(
+            sup.auto_recover_command(["0x" + "cd" * 32]),
+            ["node", "recover.mjs",
+             "--exclude-channel", "0x" + "cd" * 32])
+        # Open-intent guard truth table.
+        intent = {"miner": "5Example"}
+        self.assertFalse(sup.open_intent_blocks_auto_recover(
+            0, intent=None, journal=None))
+        self.assertTrue(sup.open_intent_blocks_auto_recover(
+            0, intent=intent, journal=None))
+        self.assertTrue(sup.open_intent_blocks_auto_recover(
+            0, intent=intent, journal={"state": "prepared"}))
+        self.assertTrue(sup.open_intent_blocks_auto_recover(
+            0, intent=intent, journal={"state": "confirmed"}))
+        self.assertFalse(sup.open_intent_blocks_auto_recover(
+            0, intent=intent,
+            journal={"state": "confirmed",
+                     "channelId": "0x" + "ab" * 32}))
 
         old = sup.AUTO_RECOVER
         try:
@@ -2581,18 +2603,42 @@ class SupervisorStateTest(unittest.TestCase):
             finally:
                 sup.open_lock.release()
             self.assertEqual(calls, [])
-            # Audit 926e792 MEDIUM: an active open intent on any
+            # Audit 926e792 MEDIUM: an unproven open intent on any
             # slot skips the tick even with no open pending.
             old_intent = sup.read_open_intent
+            old_journal = sup.journal_record
             try:
                 sup.read_open_intent = (
                     lambda s: {"miner": "5Example"} if s == 3 else None)
+                sup.journal_record = lambda s: None
                 self.assertEqual(sup.auto_recover_once(
                     runner=lambda cmd: calls.append(cmd),
                     pending_check=lambda: None), "open-intent")
+                # Regression: a confirmed journal (live channel in
+                # turns/allowance/close) with its intent still on
+                # disk must not block the sweep. That guard starved
+                # auto-recover for whole channel lifetimes and left
+                # eligible expired channels unrefunded while other
+                # slots were already open.
+                sup.read_open_intent = (
+                    lambda s: {"miner": "5Example"} if s in (0, 1)
+                    else None)
+                sup.journal_record = lambda s: {
+                    "state": "confirmed",
+                    "channelId": "0x" + "ab" * 32,
+                } if s in (0, 1) else None
+                self.assertEqual(sup.auto_recover_once(
+                    runner=lambda cmd: calls.append(cmd) or (0, "ok"),
+                    pending_check=lambda: None), "ran")
+                # Active slot channels are excluded by exact id;
+                # still never --force.
+                self.assertEqual(calls, [[
+                    "node", "recover.mjs",
+                    "--exclude-channel", "0x" + "ab" * 32]])
+                calls.clear()
             finally:
                 sup.read_open_intent = old_intent
-            self.assertEqual(calls, [])
+                sup.journal_record = old_journal
             # Safe tick: exact command, still no --force. The real
             # runner feeds the passphrase through stdin and strips
             # passphrase environment variables.
@@ -2626,6 +2672,35 @@ class SupervisorStateTest(unittest.TestCase):
             sup.AUTO_RECOVER = old
 
 
+
+
+    def test_serving_max_queue_env(self):
+        parse = self.sup.parse_serving_max_queue_env
+        self.assertEqual(parse({}), 12)
+        self.assertEqual(parse({"FLOP_SERVING_MAX_QUEUE": ""}), 12)
+        self.assertEqual(parse({"FLOP_SERVING_MAX_QUEUE": "1"}), 1)
+        self.assertEqual(parse({"FLOP_SERVING_MAX_QUEUE": "32"}), 32)
+        self.assertEqual(parse({"FLOP_SERVING_MAX_QUEUE": "128"}), 128)
+        for bad in ("0", "129", "-1", "1.5", "abc", "032"):
+            with self.assertRaises(SystemExit, msg=bad):
+                parse({"FLOP_SERVING_MAX_QUEUE": bad})
+        # Live module value is the parsed env (default in tests).
+        self.assertEqual(self.sup.SERVING_MAX_QUEUE, parse(os.environ))
+        self.assertEqual(self.sup.SERVING_MIN_FREE_SLOTS, 3)
+        self.assertEqual(self.sup.SERVING_MAX_UTILISATION, 0.75)
+
+    def test_spend_timeout_covers_max_duration_plus_close(self):
+        timeout = self.sup.spend_timeout_seconds
+        self.assertGreaterEqual(timeout(3600), 3600 + 3600)
+        self.assertGreaterEqual(timeout(14400), 14400 + 3600)
+        self.assertGreaterEqual(timeout(600), 5400)
+        self.assertGreaterEqual(timeout(0), 3600 + 3600)
+        self.assertGreaterEqual(timeout(None), 5400)
+        src = open(os.path.join(os.path.dirname(__file__), "..",
+                                "supervisor.py")).read()
+        self.assertNotIn("timeout=5400", src)
+        self.assertNotIn("timeout=3600)", src)
+        self.assertEqual(src.count("timeout=spend_timeout_seconds()"), 2)
 
 
 if __name__ == "__main__":
