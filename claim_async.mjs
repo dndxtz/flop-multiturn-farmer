@@ -380,13 +380,16 @@ async function main() {
 
   async function pollReceipt() {
     // Poll the saved receipt for up to 20m in-process. Transient status
-    // failures (502/503/504/network/429/202) continue polling the SAME
+    // failures (502/503/504/network/202) continue polling the SAME
     // receipt — no new POST, no fresh nonce. Exiting on the first 502
-    // made every supervisor claim die in ~5s (2026-12-22).
+    // made every supervisor claim die in ~5s (2026-12-22). A 429 ends
+    // the session instead (rate_limited, receipt preserved) so the
+    // supervisor pauses rather than polling through the rate limit.
     const deadline = Math.min(Date.now() + 20 * 60_000,
       claimDeadline || Number.POSITIVE_INFINITY);
     let waitMs = 0;
     let polls = 0;
+    let consecutiveErrors = 0;
     while (Date.now() < deadline) {
       if (waitMs > 0) await sleep(Math.min(waitMs, Math.max(0, deadline - Date.now())));
       if (Date.now() >= deadline) break;
@@ -414,11 +417,18 @@ async function main() {
       }
       if (claimPollDecision(r.status, r.json) === 'continue') {
         const ra = claimRetryAfterSec(r.headers, r.json);
-        waitMs = claimPollWaitMs({ retryAfterSec: ra, defaultWaitSec: 3 });
+        consecutiveErrors = (r.status === 0 || r.status === 408 || r.status >= 500)
+          ? consecutiveErrors + 1 : 0;
+        waitMs = claimPollWaitMs({
+          retryAfterSec: ra, status: r.status, consecutiveErrors,
+        });
         const reason = String(r.json.reason || r.json.error || `http_${r.status}`);
         console.log(`   [claim-poll ${polls}] HTTP ${r.status} ${reason} — receipt preserved, ` +
           `retrying status in ${(waitMs / 1000).toFixed(1)}s` +
-          (ra > 0 ? ` (exact Retry-After ${ra}s)` : '') + ' (no new POST)');
+          (ra > 0 && waitMs === ra * 1000
+            ? ` (exact Retry-After ${ra}s)`
+            : ra > 0 ? ` (Retry-After ${ra}s, error backoff floor)` : '') +
+          ' (no new POST)');
         continue;
       }
       return { r, hadReceipt: true };
@@ -456,13 +466,13 @@ async function main() {
       receipt = r.json.receipt;
       persist(); // receipt durable before polling resumes
       console.log('   Claim still pending async (202) — receipt saved, polling status...');
-      if (ra > 0) await sleep(claimPollWaitMs({ retryAfterSec: ra }));
+      if (ra > 0) await sleep(claimPollWaitMs({ retryAfterSec: ra, status: r.status }));
       return pollReceipt();
     }
     if (decision === 'poll') {
       // Busy/gateway/unknown: state + receipt untouched, resume polling
       // after exactly Retry-After when the faucet sent one.
-      if (ra > 0) await sleep(claimPollWaitMs({ retryAfterSec: ra }));
+      if (ra > 0) await sleep(claimPollWaitMs({ retryAfterSec: ra, status: r.status }));
       return pollReceipt();
     }
     if (decision === 'busy_queue' || decision === 'busy_same') {

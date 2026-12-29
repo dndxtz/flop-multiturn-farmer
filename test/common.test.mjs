@@ -1166,7 +1166,7 @@ test('voucher fetch falls back across readers and retries, never silently empty'
 test('claim receipt polling survives transient gateway failures', () => {
   // Regression 2026-12-22: saved-receipt status poll returned HTTP 502
   // and the claim exited in ~5s instead of polling the same receipt.
-  for (const status of [0, 202, 408, 429, 500, 502, 503, 504]) {
+  for (const status of [0, 202, 408, 500, 502, 503, 504]) {
     assert.equal(claimPollDecision(status, { error: 'http_' + status }), 'continue', String(status));
   }
   assert.equal(claimPollDecision(503, { reason: 'faucet_busy', queue: 'busy' }), 'continue');
@@ -1176,10 +1176,47 @@ test('claim receipt polling survives transient gateway failures', () => {
   assert.equal(claimPollDecision(200, {
     success: true, amount: 10, status: 'finalized', txHash: '0x' + 'a'.repeat(64),
   }), 'return');
-  // Exact Retry-After, no added wait/cap; default cadence otherwise.
+  // Exact Retry-After, no added wait/cap; safe default otherwise.
   assert.equal(claimPollWaitMs({ retryAfterSec: 27 }), 27000);
   assert.equal(claimPollWaitMs({ retryAfterSec: 90 }), 90000);
-  assert.equal(claimPollWaitMs({ retryAfterSec: 0 }), 3000);
+  assert.equal(claimPollWaitMs({ retryAfterSec: 0 }), 15000);
+});
+
+test('claim status polling backs off on gateway errors and stops on 429', () => {
+  // Regression 2026-12-29: /status 502s without Retry-After fell back
+  // to a 3s poll cadence (~20 requests/minute for 20 minutes), which
+  // itself triggered Cloudflare 429s; polling then continued through
+  // the 429 instead of stopping for the supervisor pause.
+  for (const status of [0, 408, 500, 502, 503, 504]) {
+    assert.equal(claimPollWaitMs({ status }), 30000, String(status));
+    assert.equal(
+      claimPollWaitMs({ status, consecutiveErrors: 2 }), 60000, String(status));
+    assert.equal(
+      claimPollWaitMs({ status, consecutiveErrors: 9 }), 60000, String(status));
+    // A legacy short default can never restore the hammering cadence.
+    assert.equal(
+      claimPollWaitMs({ status, defaultWaitSec: 3 }), 30000, String(status));
+    // A short Retry-After on an error is floored at the backoff; a
+    // longer one is honoured as sent.
+    assert.equal(
+      claimPollWaitMs({ status, retryAfterSec: 3 }), 30000, String(status));
+    assert.equal(
+      claimPollWaitMs({ status, retryAfterSec: 90 }), 90000, String(status));
+  }
+  // 202 pending honours Retry-After exactly, defaulting to 15s.
+  assert.equal(claimPollWaitMs({ status: 202, retryAfterSec: 30 }), 30000);
+  assert.equal(claimPollWaitMs({ status: 202, retryAfterSec: 7 }), 7000);
+  assert.equal(claimPollWaitMs({ status: 202 }), 15000);
+  assert.equal(claimPollWaitMs({ status: 202, defaultWaitSec: 3 }), 15000);
+  // 429 ends polling and the session as rate_limited even with a
+  // saved receipt (the receipt stays in claim state; the main loop
+  // persists it and emits STOP [429] for the supervisor pause).
+  assert.equal(claimPollDecision(429, { reason: 'faucet_rate_limited' }), 'return');
+  assert.equal(claimPollDecision(429, {}), 'return');
+  assert.equal(
+    claimDecision(429, { reason: 'faucet_rate_limited' }, { hadReceipt: true }),
+    'rate_limited');
+  assert.equal(claimDecision(429, {}, { hadReceipt: true }), 'rate_limited');
 });
 
 test('miner allowance gate requires Gn target plus close margin', () => {
