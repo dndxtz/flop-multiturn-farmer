@@ -61,9 +61,26 @@ const ERA_PERIOD = (() => {
 const KEYSTORE = expandHome(getFlagValue(argv, '--keystore') || path.join(os.homedir(), '.flop', 'keystore.json'));
 const STATUS_ONLY = argv.includes('--status');
 const FORCE = argv.includes('--force');
+// Exact channels a sweep must never touch (active slot journals
+// passed by the supervisor). Repeatable; validated before any
+// network or signing work so a malformed exclusion fails closed
+// instead of silently recovering a live channel.
+const EXCLUDE_CHANNELS = (() => {
+  const ids = new Set();
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] !== '--exclude-channel') continue;
+    const value = argv[i + 1];
+    if (!value || !/^0x[0-9a-fA-F]{64}$/.test(value)) {
+      console.error('Invalid --exclude-channel: expected a 0x-prefixed 32-byte channel id.');
+      process.exit(1);
+    }
+    ids.add(value.toLowerCase());
+  }
+  return ids;
+})();
 const AGENT = getFlagValue(argv, '--agent');
 if (argv.includes('-h') || argv.includes('--help')) {
-  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--reader URL] [--tip FLOP] [--era BLOCKS] [--force]');
+  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--reader URL] [--tip FLOP] [--era BLOCKS] [--exclude-channel 0x<channelId>] [--force]');
   process.exit(0);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -124,6 +141,11 @@ async function main() {
     let nextNonce = null;
 
     for (const c of chans) {
+      if (EXCLUDE_CHANNELS.has(String(c.channelId).toLowerCase())) {
+        console.log(`\n${c.channelId.slice(0, 16)}…  excluded (active slot channel), never recovered by a sweep`);
+        skipped++;
+        continue;
+      }
       const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
       if (!ch) { skipped++; continue; }
       const escrowRaw = toRawBigInt(ch.escrow);

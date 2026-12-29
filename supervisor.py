@@ -4259,10 +4259,58 @@ class RepickMiner(Exception):
     """Chosen miner was taken by another slot between pick and
     open_lock; re-pick from a fresh directory, no escrow moved."""
 
-def auto_recover_command():
+def auto_recover_command(exclude_channel_ids=()):
     """Exact recovery command: never force, fee check stays in
-    recover.mjs (fee + tip must be below escrow)."""
-    return ["node", "recover.mjs"]
+    recover.mjs (fee + tip must be below escrow). Channels owned
+    by active slots are excluded by exact id so a sweep can never
+    timeout a channel a worker is still serving or closing."""
+    cmd = ["node", "recover.mjs"]
+    for channel_id in exclude_channel_ids or ():
+        if channel_id:
+            cmd += ["--exclude-channel", str(channel_id)]
+    return cmd
+
+
+_UNSET = object()
+
+
+def open_intent_blocks_auto_recover(slot, intent=_UNSET, journal=_UNSET):
+    """True only for a genuinely unproven open.
+
+    The persisted intent is kept for the whole spend so a restarted
+    supervisor reserves the slot's miner/operator, but once the
+    journal is confirmed with a channelId the open transaction has
+    landed and its nonce is consumed: the slot is serving,
+    waiting on allowance, or closing, none of which races a
+    recovery transaction (the sweep holds open_lock, and
+    recover.mjs serialises on the nonce lock). Blocking on a
+    confirmed intent starved the sweep for the whole channel
+    lifetime and left eligible expired channels unrefunded.
+    An intent with no confirmed journal may still be between pick
+    and open proof, so it keeps blocking."""
+    intent = read_open_intent(slot) if intent is _UNSET else intent
+    if not intent:
+        return False
+    journal = journal_record(slot) if journal is _UNSET else journal
+    if journal and journal.get("state") == "confirmed" \
+            and journal.get("channelId"):
+        return False
+    return True
+
+
+def active_slot_channel_ids():
+    """Confirmed channel ids owned by active slots, for exclusion
+    from auto-recover sweeps. Inactive slots are not excluded: a
+    confirmed channel there may be exactly the expired escrow the
+    sweep exists to refund."""
+    ids = []
+    for s in range(MAX_PARALLEL):
+        j = journal_record(s)
+        if j and j.get("state") == "confirmed" and j.get("channelId"):
+            channel_id = str(j["channelId"])
+            if channel_id not in ids:
+                ids.append(channel_id)
+    return ids
 
 
 def auto_recover_once(runner=None, lock=None, pending_check=None):
@@ -4290,17 +4338,17 @@ def auto_recover_once(runner=None, lock=None, pending_check=None):
             if pending is not None:
                 log(f"[auto-recover] skip: open pending slot={pending}")
                 return "open-pending"
-            # A persisted open intent means a worker is between pick
-            # and open proof on some slot; its open transaction can
-            # still race the recovery nonce, so skip this tick.
+            # Only a genuinely unproven open blocks the sweep: an
+            # intent whose journal is already confirmed is a live
+            # channel in turns/allowance/close, not an open race.
             intent_slot = next(
                 (s for s in range(max(8, MAX_PARALLEL))
-                 if read_open_intent(s)), None)
+                 if open_intent_blocks_auto_recover(s)), None)
             if intent_slot is not None:
                 log("[auto-recover] skip: open intent "
                     f"slot={intent_slot}")
                 return "open-intent"
-            cmd = auto_recover_command()
+            cmd = auto_recover_command(active_slot_channel_ids())
             log("[auto-recover] sweep start (fee-checked, no --force)")
             if runner is not None:
                 result = runner(cmd)

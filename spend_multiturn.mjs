@@ -31,7 +31,7 @@ import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/
 import { wrapAckTransport } from './lib/ack-retry.mjs';
 import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision, hungLegExhaustedDecision } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
-import { closePollDecision, closeReadinessDecision, createCloseDelivery, guardedCloseSubmit, requireSettledClose } from './lib/close-delivery.mjs';
+import { closePollDecision, closeReadinessDecision, closeRetryBackoffMs, closeWatchdogMs, createCloseDelivery, guardedCloseSubmit, requireSettledClose } from './lib/close-delivery.mjs';
 import { verifySignedOffers } from './lib/offer-verify.mjs';
 import { maxUnackedFence, normalizeTurnRecords, reackSeededPrefix, resumeTurnDecision, seedSessionFromCheckpoint, serializeTurnRecord } from './lib/resume-turns.mjs';
 
@@ -1595,7 +1595,10 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         snap.channel?.state === 'Open');
     },
     pollMs: 30_000,
-    watchdogMs: 180_000,
+    // Long-haul sessions (>= 40 turns) upload a larger TOPLOC
+    // transcript on close; give the delivery 300s before the
+    // watchdog calls it hung (closeWatchdogMs).
+    watchdogMs: closeWatchdogMs(turnsOk),
     maxWatchdogEscalations: 2,
     log: (msg) => console.log(`   ${msg}`),
     // Opt-in (FLOP_FORCE_SETTLE_FALLBACK=1): a hung SDK close leg that
@@ -1737,11 +1740,22 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           remainingBlocks !== null && remainingBlocks > 600n
         ? Math.min(2 * 60 * 60 * 1000,
             Number(remainingBlocks - 600n) * 2500 + 30_000)
-        : 30_000;
+        : closeRetryBackoffMs({
+            closeAttempt,
+            remainingBlocks,
+            escalationAction: escalation.action,
+          });
+      if (escalation.action !== 'poll-to-critical' &&
+          escalationPollMs > 30_000) {
+        console.log(`   [close] retry backoff ${Math.round(escalationPollMs / 1000)}s before delivery ${closeAttempt + 1} (remaining ${remainingBlocks} blocks)...`);
+      }
       const polled = await pollCloseState({
         maxPollMs: escalationPollMs,
+        // Stop by block count at the no-resubmit boundary so a
+        // graduated backoff can never sleep past it, whatever the
+        // real block rate is.
         stopAtRemainingBlocks: escalation.action === 'poll-to-critical'
-          ? (escalation.targetRemainingBlocks ?? 600n) : null,
+          ? (escalation.targetRemainingBlocks ?? 600n) : 120n,
         label: escalation.action === 'poll-to-critical'
           ? 'miner close in progress, polling to critical window before bounded resubmit'
           : 'close escalation, brief poll before resubmit',

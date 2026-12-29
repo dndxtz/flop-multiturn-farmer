@@ -2566,6 +2566,24 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(sup.auto_recover_command(),
                          ["node", "recover.mjs"])
         self.assertNotIn("--force", sup.auto_recover_command())
+        self.assertEqual(
+            sup.auto_recover_command(["0x" + "cd" * 32]),
+            ["node", "recover.mjs",
+             "--exclude-channel", "0x" + "cd" * 32])
+        # Open-intent guard truth table.
+        intent = {"miner": "5Example"}
+        self.assertFalse(sup.open_intent_blocks_auto_recover(
+            0, intent=None, journal=None))
+        self.assertTrue(sup.open_intent_blocks_auto_recover(
+            0, intent=intent, journal=None))
+        self.assertTrue(sup.open_intent_blocks_auto_recover(
+            0, intent=intent, journal={"state": "prepared"}))
+        self.assertTrue(sup.open_intent_blocks_auto_recover(
+            0, intent=intent, journal={"state": "confirmed"}))
+        self.assertFalse(sup.open_intent_blocks_auto_recover(
+            0, intent=intent,
+            journal={"state": "confirmed",
+                     "channelId": "0x" + "ab" * 32}))
 
         old = sup.AUTO_RECOVER
         try:
@@ -2585,18 +2603,42 @@ class SupervisorStateTest(unittest.TestCase):
             finally:
                 sup.open_lock.release()
             self.assertEqual(calls, [])
-            # Audit 926e792 MEDIUM: an active open intent on any
+            # Audit 926e792 MEDIUM: an unproven open intent on any
             # slot skips the tick even with no open pending.
             old_intent = sup.read_open_intent
+            old_journal = sup.journal_record
             try:
                 sup.read_open_intent = (
                     lambda s: {"miner": "5Example"} if s == 3 else None)
+                sup.journal_record = lambda s: None
                 self.assertEqual(sup.auto_recover_once(
                     runner=lambda cmd: calls.append(cmd),
                     pending_check=lambda: None), "open-intent")
+                # Regression: a confirmed journal (live channel in
+                # turns/allowance/close) with its intent still on
+                # disk must not block the sweep. That guard starved
+                # auto-recover for whole channel lifetimes and left
+                # eligible expired channels unrefunded while other
+                # slots were already open.
+                sup.read_open_intent = (
+                    lambda s: {"miner": "5Example"} if s in (0, 1)
+                    else None)
+                sup.journal_record = lambda s: {
+                    "state": "confirmed",
+                    "channelId": "0x" + "ab" * 32,
+                } if s in (0, 1) else None
+                self.assertEqual(sup.auto_recover_once(
+                    runner=lambda cmd: calls.append(cmd) or (0, "ok"),
+                    pending_check=lambda: None), "ran")
+                # Active slot channels are excluded by exact id;
+                # still never --force.
+                self.assertEqual(calls, [[
+                    "node", "recover.mjs",
+                    "--exclude-channel", "0x" + "ab" * 32]])
+                calls.clear()
             finally:
                 sup.read_open_intent = old_intent
-            self.assertEqual(calls, [])
+                sup.journal_record = old_journal
             # Safe tick: exact command, still no --force. The real
             # runner feeds the passphrase through stdin and strips
             # passphrase environment variables.
