@@ -449,7 +449,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const modelHashHex = u8aToHex(identity.modelHash);
   const fetchIndexerOffers = async (host) => {
     try {
-      const url = `${host}/api/session-offers?model=${encodeURIComponent(modelHashHex)}&limit=100`;
+      const url = `${host}/api/session-offers?model=${encodeURIComponent(modelHashHex)}&limit=100&lease=1`;
       const response = await fetch(url, {
         headers: { accept: 'application/json' },
         signal: AbortSignal.timeout(8000), redirect: 'error', credentials: 'omit',
