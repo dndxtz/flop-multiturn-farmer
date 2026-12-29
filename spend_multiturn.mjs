@@ -559,7 +559,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     err.channelOpened = false;
     throw err;
   }
-  const forcePlan = signed ? null : forceOpenPlan(target, opts);
+  let forcePlan = signed ? null : forceOpenPlan(target, opts);
   if (!signed && !forcePlan) {
     throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.minTurns} min turns`);
   }
@@ -586,12 +586,12 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   if (signed) {
     console.log(`[offers] live signed offer miner=${target.miner} source=${signed.source || '?'} maxTurns=${signed.offer.maxTurns} maxDuration=${signed.offer.maxDuration} minEscrow=${signed.offer.minEscrow}`);
   }
-  const forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
+  let forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
   if (forcePlan) {
     console.log(`No signed offer; force-open fallback (maxTurns=${forcePlan.maxTurns}, duration=${effDuration}, escrow=${opts.escrow})`);
   }
 
-  const openCall = signed ? (() => {
+  let openCall = signed ? (() => {
     const accepted = {
       agent: rt.agentAddress,
       offer: signed.offer,
@@ -653,13 +653,52 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`);
     }
     const openApi = openHttpsApi || api;
-    const [method, args] = openCall;
-    const prepared = await prepareMortalOpen({
-      api: openApi, pair, method, args,
-      assertFresh: assertFinalizedHeadFresh,
-      eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
-      tipRaw: parseFlopToRaw(String(opts.openTipFlop || 0)),
-    });
+    const prepareOpen = () => {
+      const [method, args] = openCall;
+      return prepareMortalOpen({
+        api: openApi, pair, method, args,
+        assertFresh: assertFinalizedHeadFresh,
+        eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
+        tipRaw: parseFlopToRaw(String(opts.openTipFlop || 0)),
+        // Signed-offer opens must die in the pool before the offer
+        // itself expires: era 256 let tx 0xba391fdb... land 40
+        // blocks past offer.expiry on 2026-12-29, reverting
+        // OfferExpired and burning fee+tip. prepareMortalOpen caps
+        // the era to offer.expiry and refuses an offer too close
+        // to expiry (OFFER_EXPIRY_TOO_CLOSE) before signing.
+        maxValidBlock: signed ? BigInt(signed.offer.expiry) : null,
+      });
+    };
+    let prepared;
+    try {
+      prepared = await prepareOpen();
+    } catch (prepareErr) {
+      // Offer too close to expiry to sign safely. In force mode,
+      // fall back to forceOpen for the same miner (no offer expiry,
+      // full configured era) instead of signing a transaction that
+      // can only revert OfferExpired or die in the pool. An
+      // offerOnly miner is never force-opened (forceOpenPlan null):
+      // the refusal stands as a plain pre-open failure and the
+      // candidate loop moves on with no escrow opened. In offer
+      // mode there is no fallback by definition.
+      const fallbackPlan = prepareErr?.code === 'OFFER_EXPIRY_TOO_CLOSE' &&
+        signed && opts.openMode === 'force'
+        ? forceOpenPlan(target, opts) : null;
+      if (!fallbackPlan) throw prepareErr;
+      console.log(`[offers] signed offer expiry ${signed.offer.expiry} too close to sign; force-open fallback for miner=${target.miner} (maxTurns=${fallbackPlan.maxTurns}, duration=${effDuration}, escrow=${opts.escrow})`);
+      signed = null;
+      forcePlan = fallbackPlan;
+      forceNonce = BigInt(u8aToHex(randomAsU8a(8)));
+      openCall = forceOpenCall({
+        miner: target.miner, modelHash: identity.modelHash,
+        measuredRoot: identity.measuredRoot,
+        decodePolicyHash: identity.decodePolicyHash,
+        precision: identity.precision, agentKey: key.publicKey,
+        escrow: maxFlop, maxTurns: forcePlan.maxTurns,
+        maxDuration: rt.maxDuration, reattestEvery: 1, nonce: forceNonce,
+      });
+      prepared = await prepareOpen();
+    }
     // Write-ahead journal BEFORE broadcast: seed + tx identity + era.
     atomicWriteJson(JOURNAL_PATH, {
       state: 'prepared', address: rt.agentAddress, miner: target.miner,
