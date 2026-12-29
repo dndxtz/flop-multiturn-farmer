@@ -19,6 +19,10 @@ import {
 import { connectVerifiedRpc } from './lib/rpc.mjs';
 import { channelStateName, finalizeDecision, settlingChallengeEnd } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
+import {
+  RECOVER_STATUS_WAIT_MS, RECOVER_WAIT_CEILING_MS,
+  recoverWaitBudgetMs, waitForRecoverTxProof,
+} from './lib/recover-wait.mjs';
 
 const argv = process.argv.slice(2);
 const config = getConfig();
@@ -101,6 +105,8 @@ async function openChannels(agent) {
   throw new Error('reader unreachable');
 }
 
+const PROCESS_STARTED_AT = Date.now();
+
 async function main() {
   let agent = AGENT;
   if (!agent && fs.existsSync(KEYSTORE)) {
@@ -139,6 +145,79 @@ async function main() {
     console.log(`block now    : ${blockNow}`);
     let refunded = 0, skipped = 0, failed = 0, failClosed = 0;
     let nextNonce = null;
+
+    // Submit one recover tx and hold the nonce lock (and, via
+    // this process staying alive, the supervisor open_lock) until
+    // the tx is proven landed or provably dead. The 90s status
+    // wait alone must never release the locks: a mortal-era tx
+    // still live in a congested mempool would race a worker open
+    // signed with the same nonce, and whichever lands second
+    // traps its journal fail-closed forever.
+    const submitRecoverTx = async (tx, successLabel) => {
+      if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
+      const nonce = nextNonce;
+      const eraBirth = (await api.rpc.chain.getHeader()).number.toNumber();
+      let done; let settled = false; let unsub; let outcome = null;
+      const finished = new Promise((r) => { done = r; });
+      const finish = (value) => {
+        if (!settled) {
+          settled = true; outcome = value;
+          try { unsub?.(); } catch (e) { debugLog('recover', e); }
+          done();
+        }
+      };
+      unsub = await tx.signAndSend(pair, { nonce, tip: TIP_RAW, era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
+        if (settled) return;
+        if (dispatchError) {
+          const msg = dispatchError.isModule
+            ? (() => { const m = api.registry.findMetaError(dispatchError.asModule); return `${m.section}.${m.method}`; })()
+            : dispatchError.toString();
+          console.log(`  REJECTED ${msg}`);
+          finish('rejected');
+        } else if (status.isInBlock || status.isFinalized) {
+          console.log(`  ${successLabel} tx ${txHash.toHex()}`);
+          finish('landed');
+        }
+      });
+      const submittedTxHash = tx.hash?.toHex?.() || null;
+      // Advance only once submission succeeded: incrementing
+      // before signAndSend left a nonce gap that blocked every
+      // later refund in the run when submission threw.
+      nextNonce = nonce + 1;
+      await Promise.race([finished, sleep(RECOVER_STATUS_WAIT_MS)]);
+      if (settled) return outcome;
+      console.log(`  no in-block/finalized status within 90s (tx ${submittedTxHash}, nonce ${nonce}, eraBirth ${eraBirth}, era ${ERA_PERIOD}); holding nonce/open locks until the tx is proven landed or dead`);
+      const budgetMs = Math.max(0, Math.min(
+        recoverWaitBudgetMs(ERA_PERIOD),
+        RECOVER_WAIT_CEILING_MS - (Date.now() - PROCESS_STARTED_AT),
+      ) - RECOVER_STATUS_WAIT_MS);
+      const proof = await waitForRecoverTxProof({
+        submittedNonce: nonce, eraBirth, eraPeriod: ERA_PERIOD, budgetMs,
+        poll: async () => {
+          const [acct, finHash] = await Promise.all([
+            api.query.system.account(pair.address),
+            api.rpc.chain.getFinalizedHead(),
+          ]);
+          const finHeader = await api.rpc.chain.getHeader(finHash);
+          return {
+            accountNonceNow: acct.nonce.toNumber(),
+            finalizedBlock: finHeader.number.toNumber(),
+          };
+        },
+        log: (line) => console.log(`  ${line}`),
+      });
+      settled = true;
+      try { unsub?.(); } catch (e) { debugLog('recover', e); }
+      if (proof.outcome === 'nonce_consumed') {
+        console.log(`  nonce ${nonce} proven consumed on chain (tx ${submittedTxHash}); outcome landed, verify refund on-chain before retrying`);
+      } else if (proof.outcome === 'era_expired_dead') {
+        console.log(`  tx ${submittedTxHash} provably dead: finality past era ${eraBirth}+${ERA_PERIOD} with nonce ${nonce} unconsumed; locks released`);
+        nextNonce = null; // nonce reusable; refetch for the next channel
+      } else {
+        console.log(`  TIMEOUT: tx ${submittedTxHash} outcome unproven at the safe wait ceiling; verify on-chain before retrying`);
+      }
+      return proof.outcome;
+    };
 
     for (const c of chans) {
       if (EXCLUDE_CHANNELS.has(String(c.channelId).toLowerCase())) {
@@ -182,32 +261,8 @@ async function main() {
             skipped++;
             continue;
           }
-          if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
-          const nonce = nextNonce;
-          let fdone; let fsettled = false; let funsub;
-          const ffinished = new Promise((r) => { fdone = r; });
-          const ffinish = () => { if (!fsettled) { fsettled = true; try { funsub?.(); } catch (e) { debugLog('recover', e); } fdone(); } };
-          funsub = await ftx.signAndSend(pair, { nonce, tip: TIP_RAW, era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
-            if (fsettled) return;
-            if (dispatchError) {
-              const msg = dispatchError.isModule
-                ? (() => { const m = api.registry.findMetaError(dispatchError.asModule); return `${m.section}.${m.method}`; })()
-                : dispatchError.toString();
-              console.log(`  REJECTED ${msg}`);
-              failed++; ffinish();
-            } else if (status.isInBlock || status.isFinalized) {
-              console.log(`  FINALIZED tx ${txHash.toHex()}`);
-              refunded++; ffinish();
-            }
-          });
-          nextNonce = nonce + 1;
-          await Promise.race([ffinished, sleep(90_000)]);
-          if (!fsettled) {
-            fsettled = true;
-            try { funsub?.(); } catch (e) { debugLog('recover', e); }
-            console.log('  TIMEOUT: no in-block/finalized status within 90s; outcome unknown, verify on-chain before retrying');
-            failed++;
-          }
+          const outcome = await submitRecoverTx(ftx, 'FINALIZED');
+          if (outcome === 'landed') refunded++; else failed++;
         } catch (e) {
           nextNonce = null;
           console.log(`  ERROR: ${String(e.message).slice(0, 140)}`);
@@ -262,37 +317,8 @@ async function main() {
           skipped++;
           continue;
         }
-        let done;
-        let settled = false;
-        let unsub;
-        const finished = new Promise((r) => { done = r; });
-        const finish = () => { if (!settled) { settled = true; try { unsub?.(); } catch (e) { debugLog('recover', e); } done(); } };
-        if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
-        const nonce = nextNonce;
-        unsub = await tx.signAndSend(pair, { nonce, tip: TIP_RAW, era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
-          if (settled) return;
-          if (dispatchError) {
-            const msg = dispatchError.isModule
-              ? (() => { const m = api.registry.findMetaError(dispatchError.asModule); return `${m.section}.${m.method}`; })()
-              : dispatchError.toString();
-            console.log(`  REJECTED ${msg}`);
-            failed++; finish();
-          } else if (status.isInBlock || status.isFinalized) {
-            console.log(`  OK tx ${txHash.toHex()}`);
-            refunded++; finish();
-          }
-        });
-        // Advance only once submission succeeded: incrementing
-        // before signAndSend left a nonce gap that blocked every
-        // later refund in the run when submission threw.
-        nextNonce = nonce + 1;
-        await Promise.race([finished, sleep(90_000)]);
-        if (!settled) {
-          settled = true;
-          try { unsub?.(); } catch (e) { debugLog('recover', e); }
-          console.log('  TIMEOUT: no in-block/finalized status within 90s; outcome unknown, verify on-chain before retrying');
-          failed++;
-        }
+        const outcome = await submitRecoverTx(tx, 'OK');
+        if (outcome === 'landed') refunded++; else failed++;
       } catch (e) {
         // Submission may or may not have reached the pool; refetch
         // accountNextIndex for the next channel instead of guessing
