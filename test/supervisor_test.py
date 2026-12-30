@@ -2693,10 +2693,10 @@ class SupervisorStateTest(unittest.TestCase):
 
     def test_spend_timeout_covers_max_duration_plus_close(self):
         timeout = self.sup.spend_timeout_seconds
-        self.assertGreaterEqual(timeout(3600), 3600 + 3600)
-        self.assertGreaterEqual(timeout(14400), 14400 + 3600)
-        self.assertGreaterEqual(timeout(600), 5400)
-        self.assertGreaterEqual(timeout(0), 3600 + 3600)
+        self.assertEqual(timeout(3600), int(3600 * 2.5) + 3600)
+        self.assertEqual(timeout(14400), int(14400 * 2.5) + 3600)
+        self.assertEqual(timeout(600), 5400)
+        self.assertEqual(timeout(0), int(3600 * 2.5) + 3600)
         self.assertGreaterEqual(timeout(None), 5400)
         src = open(os.path.join(os.path.dirname(__file__), "..",
                                 "supervisor.py")).read()
