@@ -505,7 +505,7 @@ def spend_timeout_seconds(max_duration=None):
         duration = 0
     if duration < 1:
         duration = 3600
-    return max(5400, duration + 3600)
+    return max(5400, int(duration * 2.5) + 3600)
 MAX_FEE = float(os.environ.get("FLOP_MAX_FEE") or 0)
 GN_PER_TURN = int(os.environ.get("FLOP_GN_PER_TURN_REFERENCE") or 0)
 # Miner gate quality target: at least 16 turns of allowance potential.
