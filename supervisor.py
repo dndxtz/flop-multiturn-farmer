@@ -881,6 +881,12 @@ def rotate_supervisor_logs(now=None):
                 os.replace(path, f"{path}.1")
         except OSError:
             pass
+    with log_lock:
+        try:
+            if os.path.isfile(SLOG) and os.path.getsize(SLOG) > 10 * 1024 * 1024:
+                os.replace(SLOG, f"{SLOG}.1")
+        except OSError:
+            pass
 
 
 def log(msg):
@@ -1173,7 +1179,9 @@ def parse_spend(text):
         "mintDelta": float(verify.group(2)) if verify and verify.group(2) != "unknown" else None,
         "aggregateGnFromMint": int(verify.group(3)) if verify and verify.group(3) != "unknown" else None,
         "channelId": chan.group(1) if chan else None,
-        "pendingStop": "open channels exceeds maxParallel" in text,
+        "pendingStop": bool(re.search(
+            r"(?m)^STOP:\s*\d+\s+active\s+\(<2h\)\s+open channels exceeds maxParallel\b",
+            text)),
         # Pre-open exits: no channel was opened and no escrow moved,
         # so these must never count toward the channel circuit
         # breaker (audit H12). The worker additionally requires the
@@ -1184,7 +1192,9 @@ def parse_spend(text):
         "lowBalanceStop": bool(re.search(
             r"Balance [\d.]+ FLOP is insufficient for", text)),
         "closeFailed": "Cooperative close" in text and "failed" in text.lower(),
-        "allowanceImpossible": "cannot cover total_Gn" in text,
+        "allowanceImpossible": bool(re.search(
+            r"(?m)^(?:ERROR:\s*|Error:\s*)?Miner calibration allowance \(cap=\d+ \* maxDur=\d+\) cannot cover total_Gn=\d+",
+            text)),
         "allMinersFailed": "All candidate miners failed" in text,
         # Match the skip line spend actually prints; the matching
         # exception message is swallowed by its no-offer handler and
@@ -1502,37 +1512,52 @@ def reconcile_finalized_claim(st):
         # nonce stamping existed; stamp the nonce so a later
         # restart cannot record the same claim twice.
         if nonce is not None and st.get("lastClaimNonce") is None:
-            st["lastClaimNonce"] = nonce
-            save_state(st)
+            with state_lock:
+                fresh = load_state()
+                if fresh.get("lastClaimNonce") is None:
+                    fresh["lastClaimNonce"] = nonce
+                    save_state(fresh)
+                st["lastClaimNonce"] = fresh.get("lastClaimNonce")
         return st
     amount = _finite_nonnegative(claim.get("amount"))
     settled = _finite_nonnegative(claim.get("settledSpend"))
     live = settled_spend_total()
-    baseline = claim_baseline_after_success(
-        settled, live, st.get("settledTotalAtLastClaim"))
-    if amount is None or baseline is None:
-        return st
-    # The baseline never moves backwards: a stale settledSpend
-    # from claim startup must not re-open already-claimed escrow.
-    previous = _finite_nonnegative(st.get("settledTotalAtLastClaim"))
-    if previous is not None:
-        baseline = max(baseline, previous)
-    st["claimsOk"] = st.get("claimsOk", 0) + 1
-    st["claimRetry"] = False
-    st["lastClaimAt"] = updated
-    st["lastClaimAmount"] = amount
-    if nonce is not None:
-        st["lastClaimNonce"] = nonce
-    st["settledTotalAtLastClaim"] = baseline
-    hist = [c for c in history
-            if updated - float(c.get("at") or 0) < 86400]
-    if amount:
-        entry = {"at": updated, "amount": amount}
+    with state_lock:
+        fresh = load_state()
+        fresh_history = [c for c in fresh.get("claimHistory") or []
+                         if isinstance(c, dict)]
+        if nonce is not None and (
+                str(fresh.get("lastClaimNonce")) == nonce
+                or any(str(c.get("nonce")) == nonce for c in fresh_history)):
+            return fresh
+        if updated <= float(fresh.get("lastClaimAt") or 0) + 60:
+            return fresh
+        baseline = claim_baseline_after_success(
+            settled, live, fresh.get("settledTotalAtLastClaim"))
+        if amount is None or baseline is None:
+            return fresh
+        # The baseline never moves backwards: a stale settledSpend
+        # from claim startup must not re-open already-claimed escrow.
+        previous = _finite_nonnegative(fresh.get("settledTotalAtLastClaim"))
+        if previous is not None:
+            baseline = max(baseline, previous)
+        fresh["claimsOk"] = fresh.get("claimsOk", 0) + 1
+        fresh["claimRetry"] = False
+        fresh["lastClaimAt"] = updated
+        fresh["lastClaimAmount"] = amount
         if nonce is not None:
-            entry["nonce"] = nonce
-        hist.append(entry)
-    st["claimHistory"] = hist
-    save_state(st)
+            fresh["lastClaimNonce"] = nonce
+        fresh["settledTotalAtLastClaim"] = baseline
+        hist = [c for c in fresh_history
+                if updated - float(c.get("at") or 0) < 86400]
+        if amount:
+            entry = {"at": updated, "amount": amount}
+            if nonce is not None:
+                entry["nonce"] = nonce
+            hist.append(entry)
+        fresh["claimHistory"] = hist
+        save_state(fresh)
+        st.update(fresh)
     log(f"claim reconciled after restart amount={amount} "
         f"settledBaseline={baseline:.4f}")
     return st
@@ -1858,38 +1883,41 @@ def claim_retry_loop():
     last_background_check = 0.0
     last_log_rotation = time.time()
     while True:
-        if time.time() - last_log_rotation >= 6 * 3600:
-            rotate_supervisor_logs()
-            last_log_rotation = time.time()
-        st = load_state()
-        pending = claim_state_pending()
-        due = (pending or st.get("claimRetry")) and \
-            time.time() >= st.get("claimPauseUntil", 0) and \
-            time.time() - last >= 300
-        if due:
-            last = time.time()
-            claim_now("pending" if pending else "retry")
-            last = time.time()
-            last_background_check = time.time()
-        elif (os.environ.get("FLOP_CLAIM_DISABLED") != "1" and
-              time.time() >= st.get("claimPauseUntil", 0) and
-              time.time() - last_background_check >= 300 and
-              not external_process("claim_async.mjs")):
-            # Background pre-claim: check every 5 minutes, start one
-            # long single-flight session as soon as a target refill
-            # exists and balance is below the comfortable runway.
-            # claim_now re-checks inside claim_lock; workers keep
-            # farming in their own threads meanwhile.
-            last_background_check = time.time()
-            est = refill_state(st)
-            bal = balance()
-            if est is not None:
-                decision = background_claim_decision(
-                    est, balance=bal, pending=pending)
-                if decision["eligible"]:
-                    claim_now("background")
-                    last = time.time()
-                    last_background_check = time.time()
+        try:
+            if time.time() - last_log_rotation >= 6 * 3600:
+                rotate_supervisor_logs()
+                last_log_rotation = time.time()
+            st = load_state()
+            pending = claim_state_pending()
+            due = (pending or st.get("claimRetry")) and \
+                time.time() >= st.get("claimPauseUntil", 0) and \
+                time.time() - last >= 300
+            if due:
+                last = time.time()
+                claim_now("pending" if pending else "retry")
+                last = time.time()
+                last_background_check = time.time()
+            elif (os.environ.get("FLOP_CLAIM_DISABLED") != "1" and
+                  time.time() >= st.get("claimPauseUntil", 0) and
+                  time.time() - last_background_check >= 300 and
+                  not external_process("claim_async.mjs")):
+                # Background pre-claim: check every 5 minutes, start one
+                # long single-flight session as soon as a target refill
+                # exists and balance is below the comfortable runway.
+                # claim_now re-checks inside claim_lock; workers keep
+                # farming in their own threads meanwhile.
+                last_background_check = time.time()
+                est = refill_state(st)
+                bal = balance()
+                if est is not None:
+                    decision = background_claim_decision(
+                        est, balance=bal, pending=pending)
+                    if decision["eligible"]:
+                        claim_now("background")
+                        last = time.time()
+                        last_background_check = time.time()
+        except Exception as e:
+            log(f"[claim-retry] loop error: {e!r}")
         time.sleep(60)
 
 
@@ -3676,6 +3704,15 @@ def other_slot_open_pending(slot):
         state, channel_id = journal_state(s2)
         if state in ("prepared", "submitted") and not channel_id:
             return s2
+    if slot != 0:
+        legacy = f"{FLOP_DIR}/open-journal.json"
+        try:
+            with open(legacy) as f:
+                j = json.load(f)
+            if j.get("state") in ("prepared", "submitted") and not j.get("channelId"):
+                return 0
+        except Exception:
+            pass
     return None
 
 def journal_miner(slot):
@@ -4003,8 +4040,12 @@ def reserved_miners_operators(slot, rows=None, external=None, current_block=None
             continue
         if j and not _journal_is_terminal(j):
             if j.get("miner"):
-                miners.add(str(j["miner"]).lower())
-            if j.get("operator"):
+                jm = str(j["miner"]).lower()
+                miners.add(jm)
+                op = j.get("operator") or (row_by_miner.get(jm) or {}).get("operator")
+                if op:
+                    operators.add(str(op).lower())
+            elif j.get("operator"):
                 operators.add(str(j["operator"]).lower())
         intent = read_open_intent(s2)
         if intent:
@@ -4022,9 +4063,11 @@ def reserved_miners_operators(slot, rows=None, external=None, current_block=None
                 # supervisor restart. Narrow the persisted intent
                 # so later readers see the same reservation.
                 narrow_open_intent(s2, j)
-                miners.add(str(j["miner"]).lower())
-                if j.get("operator"):
-                    operators.add(str(j["operator"]).lower())
+                jm = str(j["miner"]).lower()
+                miners.add(jm)
+                op = j.get("operator") or (row_by_miner.get(jm) or {}).get("operator")
+                if op:
+                    operators.add(str(op).lower())
             elif active:
                 for c in intent.get("candidates") or []:
                     if c.get("miner"):
@@ -4233,13 +4276,15 @@ def record_channel_failure(slot, reason, channel_id=None,
     return tripped
 
 def spend_cmd(slot, miner=None, escrow=None, candidates=None,
-              min_voucher_est=None, escrow_target=0.0):
+              min_voucher_est=None, escrow_target=0.0, resume_only=False):
     if escrow is None:
         escrow = journal_escrow(slot)
     cmd = ["node", "spend_multiturn.mjs",
            *spend_args(escrow, min_voucher_est=min_voucher_est,
                        escrow_target=escrow_target),
            "--slot", str(slot), "--journal", journal_path(slot)]
+    if resume_only:
+        cmd.append("--resume-only")
     cand = [str(c) for c in (candidates or []) if c]
     if len(cand) > 1:
         # Quality-band set: spend probes live mailbox offers inside
@@ -4259,15 +4304,31 @@ class RepickMiner(Exception):
     """Chosen miner was taken by another slot between pick and
     open_lock; re-pick from a fresh directory, no escrow moved."""
 
-def auto_recover_command(exclude_channel_ids=()):
+def auto_recover_command(exclude_channel_ids=(), include_channel_ids=()):
     """Exact recovery command: never force, fee check stays in
     recover.mjs (fee + tip must be below escrow). Channels owned
     by active slots are excluded by exact id so a sweep can never
-    timeout a channel a worker is still serving or closing."""
+    timeout a channel a worker is still serving or closing.
+    Optional include_channel_ids surfaces local PendingAck/expired
+    channels omitted by reader APIs."""
     cmd = ["node", "recover.mjs"]
+    excluded = set()
     for channel_id in exclude_channel_ids or ():
         if channel_id:
-            cmd += ["--exclude-channel", str(channel_id)]
+            s = str(channel_id)
+            excluded.add(s.lower())
+            cmd += ["--exclude-channel", s]
+    seen_inc = set()
+    for channel_id in include_channel_ids or ():
+        if not channel_id:
+            continue
+        s = str(channel_id)
+        low = s.lower()
+        if low in excluded or low in seen_inc:
+            continue
+        if re.match(r"^0x[0-9a-f]{64}$", low):
+            seen_inc.add(low)
+            cmd += ["--channel", s]
     return cmd
 
 
@@ -4305,12 +4366,92 @@ def active_slot_channel_ids():
     sweep exists to refund."""
     ids = []
     for s in range(MAX_PARALLEL):
+        if s in SKIP_SLOTS:
+            continue
         j = journal_record(s)
         if j and j.get("state") == "confirmed" and j.get("channelId"):
             channel_id = str(j["channelId"])
             if channel_id not in ids:
                 ids.append(channel_id)
+    if 0 not in SKIP_SLOTS:
+        try:
+            with open(f"{FLOP_DIR}/open-journal.json") as f:
+                lj = json.load(f)
+            if lj and lj.get("state") == "confirmed" and lj.get("channelId"):
+                cid = str(lj["channelId"])
+                if cid not in ids:
+                    ids.append(cid)
+        except Exception:
+            pass
     return ids
+
+
+def local_recover_channel_ids(exclude_channel_ids=(), max_metrics=50):
+    """Collect recent locally-known channel ids (expired-open /
+    close-unknown journals + recent channel-open metrics) so
+    auto-recover can find PendingAck channels omitted by reader APIs."""
+    excluded = {str(c).lower() for c in (exclude_channel_ids or ()) if c}
+    found = []
+    seen = set()
+    def _add(cid):
+        if not cid:
+            return
+        s = str(cid).strip()
+        low = s.lower()
+        if low in excluded or low in seen:
+            return
+        if re.match(r"^0x[0-9a-f]{64}$", low):
+            seen.add(low)
+            found.append(s)
+    for s in range(max(8, MAX_PARALLEL)):
+        j = journal_record(s)
+        if not j or not j.get("channelId"):
+            continue
+        st = j.get("state")
+        if st in ("expired-open", "close-unknown", "retired-cap0", "retired-session") \
+                or (st == "confirmed" and (s >= MAX_PARALLEL or s in SKIP_SLOTS)):
+            _add(j["channelId"])
+    try:
+        if os.path.isfile(METRICS):
+            recent = []
+            with open(METRICS) as mf:
+                for line in mf:
+                    if '"channel-open"' not in line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if rec.get("kind") == "channel-open" and rec.get("channelId"):
+                        recent.append(rec["channelId"])
+            for cid in reversed(recent[-max_metrics:]):
+                _add(cid)
+    except Exception:
+        pass
+    return found
+
+
+def reconcile_inactive_prepared_journals():
+    """Reconcile prepared/submitted journals left on inactive slots
+    (>= MAX_PARALLEL or in SKIP_SLOTS) using --resume-only so they
+    cannot deadlock active slots and auto-recover forever."""
+    reconciled = []
+    for s in range(max(8, MAX_PARALLEL)):
+        if s < MAX_PARALLEL and s not in SKIP_SLOTS:
+            continue
+        state, channel_id = journal_state(s)
+        if state not in ("prepared", "submitted") or channel_id:
+            continue
+        if external_process("spend_multiturn.mjs", journal_path(s)):
+            continue
+        log(f"[inactive-reconcile] slot={s} has {state} journal on inactive slot; running --resume-only")
+        try:
+            cmd = spend_cmd(s, resume_only=True)
+            ec, _ = run_segment(f"reconcile-inactive-w{s}", cmd, timeout=300)
+            reconciled.append((s, ec))
+        except Exception as e:
+            log(f"[inactive-reconcile] slot={s} error: {e!r}")
+    return reconciled
 
 
 def auto_recover_once(runner=None, lock=None, pending_check=None):
@@ -4329,12 +4470,20 @@ def auto_recover_once(runner=None, lock=None, pending_check=None):
         log("[auto-recover] skip: sweep already running")
         return "already-running"
     try:
+        if runner is None and external_process("recover.mjs"):
+            log("[auto-recover] skip: external recover.mjs already running")
+            return "external-running"
         if not open_lock.acquire(blocking=False):
             log("[auto-recover] skip: open_lock busy")
             return "open-lock-busy"
         try:
             pending = (pending_check or
                        (lambda: other_slot_open_pending(-1)))()
+            if pending is not None and runner is None and (
+                    pending >= MAX_PARALLEL or pending in SKIP_SLOTS):
+                reconcile_inactive_prepared_journals()
+                pending = (pending_check or
+                           (lambda: other_slot_open_pending(-1)))()
             if pending is not None:
                 log(f"[auto-recover] skip: open pending slot={pending}")
                 return "open-pending"
@@ -4348,7 +4497,9 @@ def auto_recover_once(runner=None, lock=None, pending_check=None):
                 log("[auto-recover] skip: open intent "
                     f"slot={intent_slot}")
                 return "open-intent"
-            cmd = auto_recover_command(active_slot_channel_ids())
+            active_ids = active_slot_channel_ids()
+            local_ids = local_recover_channel_ids(active_ids)
+            cmd = auto_recover_command(active_ids, include_channel_ids=local_ids)
             log("[auto-recover] sweep start (fee-checked, no --force)")
             if runner is not None:
                 result = runner(cmd)
@@ -4430,9 +4581,9 @@ def worker(slot):
                         resume_target = 0.0
                 except Exception:
                     resume_target = 0.0
-                cmd = spend_cmd(slot, escrow_target=resume_target) \
+                cmd = spend_cmd(slot, escrow_target=resume_target, resume_only=True) \
                     if pending == journal_path(slot) else \
-                    ["node", "spend_multiturn.mjs", *spend_args()]
+                    ["node", "spend_multiturn.mjs", *spend_args(), "--resume-only"]
                 # Persist operator reservation for the whole resume
                 # spend: if this supervisor dies, the orphan resume
                 # still blocks other slots from its operator.
@@ -4474,6 +4625,10 @@ def worker(slot):
                     log(f"w{slot} resume settle Gn={r['totalGn']} voucherTotal={r['voucherTotal']}")
                     claim_now("settle")
                     continue
+                if ec == 0 and journal_state(slot)[0] in ("dead", "settled"):
+                    clear_expired_resume_park(slot)
+                    log(f"w{slot} resume journal reconciled {journal_state(slot)[0]}; returning to gated open loop")
+                    continue
                 if r["allowanceImpossible"]:
                     log(f"w{slot} channel expired allowance impossible: clear journal")
                     run_segment(f"clear-w{slot}", cmd + ["--clear-pending", "--dry-run"], timeout=300)
@@ -4482,7 +4637,10 @@ def worker(slot):
                         jr.get("channelId"), escrow=jr.get("escrow"))
                     continue
                 jstate, jchannel = journal_state(slot)
-                if jstate in TERMINAL_FAIL_STATES or "ack timed out" in text:
+                ack_timed_out = bool(re.search(
+                    r"(?m)^(?:ERROR:\s*|Error:\s*|\s*Failed on this miner:\s*)?miner ack timed out \(PendingAck\b",
+                    text))
+                if jstate in TERMINAL_FAIL_STATES or ack_timed_out:
                     # Terminal resume failure (ack timeout / expired /
                     # close-unknown): count it toward the breaker and
                     # back off. The old path logged "retry 60s", the
@@ -4913,8 +5071,9 @@ def worker(slot):
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
             if journal_pending(slot):
                 log(f"w{slot} spend failed with journal pending: resume loop"); continue
-            record_channel_failure(slot, "spend terminal failure",
-                                   journal_state(slot)[1])
+            jstate, jchannel = journal_state(slot)
+            record_channel_failure(
+                slot, f"spend terminal {jstate or 'unknown'}", jchannel)
             time.sleep(300)
         except RepickMiner:
             if spend_thread is None or not spend_thread.is_alive():
@@ -5061,6 +5220,7 @@ def main():
         save_state(st)
     active_slots = [i for i in range(MAX_PARALLEL) if i not in SKIP_SLOTS]
     rotate_supervisor_logs()
+    reconcile_inactive_prepared_journals()
     log(f"supervisor v2 start maxParallel={st['maxParallel']} activeSlots={active_slots} skipSlots={sorted(SKIP_SLOTS)} escrowTiers={list(ESCROW_TIERS)} slotEscrowTargets={list(SLOT_ESCROW_TARGETS)} reserve={RESERVE} recipe={PROMPT_TOKENS}tok/{MIN_TURNS}-{TURNS}turn/max{MAX_TOKENS} voucherFloors={MIN_VOUCHER_EST}->{FALLBACK_MIN_VOUCHER_EST} minPlannedEscrow={MIN_PLANNED_ESCROW}")
     threading.Thread(target=claim_retry_loop, daemon=True).start()
     if AUTO_RECOVER["enabled"]:

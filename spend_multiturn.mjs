@@ -17,7 +17,7 @@ import { cryptoWaitReady, decodeAddress, randomAsU8a } from '@polkadot/util-cryp
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
-  adaptiveTurnPlan, mergeSignedOffersBySource, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
+  adaptiveTurnPlan, mergeSignedOffersBySource, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, readJsonStrict, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
@@ -449,7 +449,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const modelHashHex = u8aToHex(identity.modelHash);
   const fetchIndexerOffers = async (host) => {
     try {
-      const url = `${host}/api/session-offers?model=${encodeURIComponent(modelHashHex)}&limit=100`;
+      const url = `${host}/api/session-offers?model=${encodeURIComponent(modelHashHex)}&limit=100&lease=1`;
       const response = await fetch(url, {
         headers: { accept: 'application/json' },
         signal: AbortSignal.timeout(8000), redirect: 'error', credentials: 'omit',
@@ -1529,12 +1529,14 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   // (journal already close-unknown with the evidence); false = skipped
   // or failed and the caller continues with the existing behaviour.
   let submitCloseRef = null;
-  // Mixed hung-leg + 409/CLOSE_EXPIRED: escalation exhausted only
-  // when watchdog cap used up and a leg still pending.
-  const hungExhausted = () => hungLegExhaustedDecision({
+  // Mixed hung-leg + 409/CLOSE_EXPIRED: escalation exhausted when
+  // watchdog cap is used up, or on terminal paths once at least one
+  // watchdog leg hung and later bounded retries failed fast.
+  const hungExhausted = (terminal = false) => hungLegExhaustedDecision({
     legsPending: submitCloseRef?.legsPending ?? 0,
     escalationsUsed: submitCloseRef?.watchdogEscalations ?? 0,
     maxEscalations: submitCloseRef?.maxWatchdogEscalations ?? 0,
+    terminal,
   });
   const forceSettleFallback = async (why, snap, { hungLegExhausted = false } = {}) => {
     if (!forceSettleFallbackEnabled(process.env)) return false;
@@ -1639,6 +1641,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
     // watchdog calls it hung (closeWatchdogMs).
     watchdogMs: closeWatchdogMs(turnsOk),
     maxWatchdogEscalations: 2,
+    // Bounded upper wait so an RPC outage after watchdog exhaustion
+    // cannot spin createCloseDelivery forever without writing close-unknown.
+    maxWaitMs: preCloseSnap?.block !== undefined
+      ? Math.min(2 * 60 * 60 * 1000, Math.max(15 * 60 * 1000, Number(expiryBlock - BigInt(preCloseSnap.block)) * 2500 + 5 * 60 * 1000))
+      : 45 * 60 * 1000,
     log: (msg) => console.log(`   ${msg}`),
     // Opt-in (FLOP_FORCE_SETTLE_FALLBACK=1): a hung SDK close leg that
     // exhausted the watchdog cap yields early while far from expiry.
@@ -1687,7 +1694,11 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
           channelId: u8aToHex(channelId), turns: turnsOk,
         });
         banMiner(target.miner, 24 * 60);
-        throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, skipping force-settle (cooperative-only mode)`);
+        if (await forceSettleFallback('miner explicitly refused cooperative close', snap, { hungLegExhausted: hungExhausted(true) })) {
+          throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, force-settle posted`);
+        }
+        markCloseUnknown(`miner explicitly refused cooperative close; ${decision.text.slice(0, 240)}`, snap);
+        throw new Error(`Cooperative close explicitly refused by miner (${decision.text.slice(0, 160)}) — close-fail recorded, miner banned 24h, journal close-unknown`);
       }
       if (coopErr.code === 'CLOSE_ESCALATION_EXHAUSTED' && forceSettleFallbackEnabled(process.env)) {
         // Hung SDK leg, watchdog cap exhausted, still far from expiry.
@@ -1719,7 +1730,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         recordMinerOutcome(outcomeTarget, 'close-expiry', totalGn, {
           channelId: u8aToHex(channelId), turns: turnsOk,
         });
-        if (await forceSettleFallback('close delivery expired', snap, { hungLegExhausted: hungExhausted() })) {
+        if (await forceSettleFallback('close delivery expired', snap, { hungLegExhausted: hungExhausted(true) })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
         markCloseUnknown(`close delivery expired; ${decision.text.slice(0, 240)}`, snap);
@@ -1741,7 +1752,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         remainingBlocks,
       })) {
         console.log(`   [force-settle] early trigger: ${escalation.reason}; remaining ${remainingBlocks} blocks, channel still Open`);
-        if (await forceSettleFallback(`early: ${escalation.reason}`, snap, { hungLegExhausted: hungExhausted() })) {
+        if (await forceSettleFallback(`early: ${escalation.reason}`, snap, { hungLegExhausted: hungExhausted(true) })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
       }
@@ -1769,7 +1780,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
             channelId: u8aToHex(channelId), turns: turnsOk,
           });
         }
-        if (await forceSettleFallback(label, finalSnap, { hungLegExhausted: hungExhausted() })) {
+        if (await forceSettleFallback(label, finalSnap, { hungLegExhausted: hungExhausted(true) })) {
           throw new Error('Cooperative close stuck; force-settle posted (finalize after challenge window via recover.mjs) — journal close-unknown, miner NOT banned');
         }
         markCloseUnknown(`${label}; category=${decision.category}; ${escalation.reason}; ${decision.text.slice(0, 240)}`, finalSnap);
@@ -1911,7 +1922,22 @@ async function main() {
   // Journal gate: a non-final journal means a previous value-moving tx
   // outcome is unproven. Reconcile from chain; resume turns if open,
   // clear only if provably dead, otherwise stop total (EXIT_UNKNOWN).
-  const journal = readJsonSafe(JOURNAL_PATH);
+  // A corrupt/truncated journal file on disk MUST fail closed rather
+  // than reading as absent and opening a second escrow blindly.
+  const journalLoad = readJsonStrict(JOURNAL_PATH);
+  if (journalLoad.corrupt) {
+    if (opts.clearPending) {
+      atomicWriteJson(JOURNAL_PATH, {
+        state: 'dead', clearedByOperator: true, wasCorrupt: true,
+        at: new Date().toISOString(),
+      });
+      console.log('Corrupt journal cleared by explicit --clear-pending.');
+    } else {
+      console.error(`STOP [corrupt-journal]: ${JOURNAL_PATH} exists on disk but could not be parsed (${journalLoad.error}); refusing to open a second escrow.`);
+      process.exit(EXIT_UNKNOWN);
+    }
+  }
+  const journal = journalLoad.data;
   let resume = null;
   const restoredTerminalState = journal?.address === address
     ? terminalJournalRestoreState(journal) : null;
@@ -1933,6 +1959,7 @@ async function main() {
     console.log(`[journal] outcome=${jd.outcome}${jd.reason ? ` (${jd.reason})` : ''}`);
     if (jd.outcome === 'dead') {
       atomicWriteJson(JOURNAL_PATH, { ...journal, state: 'dead' });
+      journal.state = 'dead';
       console.log('Journaled tx provably dead — cleared, proceeding.');
     } else if (jd.outcome === 'closed-unverified') {
       // Channel proven Closed on chain but Agent mint delta was never
@@ -1965,7 +1992,17 @@ async function main() {
   }
 
   // Pending unreconciled open from a previous run: reconcile first.
-  const savedPending = readJsonSafe(PENDING_OPEN_PATH);
+  const pendingLoad = readJsonStrict(PENDING_OPEN_PATH);
+  if (pendingLoad.corrupt) {
+    if (opts.clearPending) {
+      atomicWriteJson(PENDING_OPEN_PATH, { cleared: true, wasCorrupt: true, at: new Date().toISOString() });
+      console.log('Corrupt pending-open cleared by explicit --clear-pending.');
+    } else {
+      console.error(`STOP [corrupt-pending-open]: ${PENDING_OPEN_PATH} exists on disk but could not be parsed (${pendingLoad.error}); refusing to open a second escrow.`);
+      process.exit(EXIT_UNKNOWN);
+    }
+  }
+  const savedPending = pendingLoad.data;
   if (savedPending?.txHash && savedPending.address === address && !opts.clearPending && !opts.dryRun) {
     console.log(`Pending unreconciled open found (tx ${savedPending.txHash}, miner ${savedPending.miner}) — reconciling...`);
     const rec = await reconcileOpen({
@@ -1982,6 +2019,15 @@ async function main() {
   } else if (opts.clearPending && savedPending?.txHash) {
     atomicWriteJson(PENDING_OPEN_PATH, { cleared: true, txHash: savedPending.txHash, at: new Date().toISOString() });
     console.log('Pending open cleared by explicit --clear-pending.');
+  }
+
+  // --resume-only is passed by supervisor.py's resume branch so a
+  // dead/cleared journal never falls through into an unpinned fresh
+  // open that bypasses OPEN_PAUSED, FLOP_RESERVE, open_lock, and
+  // operator deduplication.
+  if (opts.resumeOnly && !resume) {
+    console.log(`[resume-only] No open channel to resume (journal state=${journal?.state || 'none'}); exiting without opening a new channel.`);
+    process.exit(0);
   }
 
   // Preflight gate: no new channel on broken infrastructure.

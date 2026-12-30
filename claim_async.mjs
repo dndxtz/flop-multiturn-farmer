@@ -271,6 +271,11 @@ async function main() {
       exitAtLowBalanceDeadline();
     }
     const l2 = await httpJson(`${FAUCET}/limits`);
+    if (l2.status === 429) {
+      const ra = claimRetryAfterSec(l2.headers, l2.json);
+      console.error(`STOP [429] reason=limits_rate_limited retry_after_seconds=${ra || 0}: do not retry until cooldown expires.`);
+      process.exit(1);
+    }
     curStatus = l2.json?.faucet?.status || curStatus;
   }
   if (waitLow > 0) console.log('Faucet is OPEN! Starting claim now...');
@@ -326,10 +331,17 @@ async function main() {
   const maybeRotateStaleReceipt = async () => {
     if (!receipt || staleEscapeUsed) return false;
     const balanceNowRaw = await rpcBalanceRaw(address, READERS);
+    const targetRefill = Number(process.env.FLOP_CLAIM_TARGET_REFILL || 10);
+    // Ignore small concurrent auto-recover refunds (<90% of a 10 FLOP
+    // minimum claim) so recovering stuck escrow cannot block rotation
+    // of a provably dead 502 receipt forever.
+    const minClaimDeltaRaw = Number.isFinite(targetRefill) && targetRefill >= 10
+      ? 9n * 10n ** 18n : 0n;
     const decision = staleReceiptDecision({
       receiptCreatedAt, balanceBeforeRaw,
       balanceNowRaw: balanceNowRaw === null ? null : String(balanceNowRaw),
       nonJson502Count,
+      minClaimDeltaRaw,
       minAgeMs: claimStaleReceiptMinAgeMs(),
     });
     if (!decision.rotate) return false;
@@ -344,8 +356,9 @@ async function main() {
     }
     const archivePath = `${opts.state}.stale-${Date.now()}.json`;
     try {
-      fs.copyFileSync(opts.state, archivePath);
-      fs.chmodSync(archivePath, 0o600);
+      const rawState = fs.readFileSync(opts.state, 'utf8');
+      fs.writeFileSync(archivePath, rawState, { mode: 0o600 });
+      try { fs.chmodSync(archivePath, 0o600); } catch { /* best-effort */ }
     } catch (e) {
       console.error(`Stale receipt evidence met, but archive failed (${e.message}); refusing to rotate without preserved state.`);
       return false;
@@ -572,11 +585,15 @@ async function main() {
         continue;
       }
       if (claimDeadline && Date.now() < claimDeadline && attempt < opts.maxTries) {
-        const waitMs = Math.min(30_000, Math.max(0, claimDeadline - Date.now()));
+        // Never reset reconciled=false here: re-POSTing every 30s
+        // causes a Cloudflare 429 storm when a receipt is stuck or
+        // rotation declined. Back off exponentially and honor Retry-After.
+        const ra = claimRetryAfterSec(r.headers, r.json) || 0;
+        const expMs = Math.min(180_000, 30_000 * Math.pow(2, Math.min(3, Math.max(0, attempt - 1))));
+        const waitMs = Math.min(Math.max(expMs, ra * 1000), Math.max(0, claimDeadline - Date.now()));
         console.log(`   [claim-long] UNKNOWN outcome (HTTP ${r.status}): ${reason}; ` +
-          `same nonce/receipt preserved, continuing reconciliation in ${(waitMs / 1000).toFixed(1)}s ` +
+          `same nonce/receipt preserved, continuing in ${(waitMs / 1000).toFixed(1)}s ` +
           `(duration budget remains, no fresh claim)`);
-        reconciled = false;
         await sleep(waitMs);
         continue;
       }
