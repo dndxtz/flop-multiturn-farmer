@@ -4,7 +4,9 @@
 Run: python3 test/supervisor_test.py
 """
 import importlib.util
+import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -2701,6 +2703,79 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertNotIn("timeout=5400", src)
         self.assertNotIn("timeout=3600)", src)
         self.assertEqual(src.count("timeout=spend_timeout_seconds()"), 2)
+
+
+class AuditHardeningTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sup-audit-")
+        self.sup = load_supervisor(self.tmp)
+        os.makedirs(self.sup.FLOP_DIR, exist_ok=True)
+        os.makedirs(self.sup.SUP_DIR, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_rotate_supervisor_logs_rotates_slog(self):
+        with open(self.sup.SLOG, "wb") as f:
+            f.write(b"x" * (11 * 1024 * 1024))
+        self.sup.rotate_supervisor_logs()
+        self.assertFalse(os.path.exists(self.sup.SLOG))
+        self.assertTrue(os.path.isfile(f"{self.sup.SLOG}.1"))
+
+    def test_parse_spend_blocks_untrusted_miner_substring_injection(self):
+        evil1 = 'Failed on this miner: HTTP 500: {"error":"cannot cover total_Gn"}'
+        evil2 = 'Failed on this miner: HTTP 409: open channels exceeds maxParallel'
+        self.assertFalse(self.sup.parse_spend(evil1)["allowanceImpossible"])
+        self.assertFalse(self.sup.parse_spend(evil2)["pendingStop"])
+        real1 = "ERROR: Miner calibration allowance (cap=100 * maxDur=1800) cannot cover total_Gn=500000"
+        real2 = "STOP: 3 active (<2h) open channels exceeds maxParallel 2. Recover them first with recover.mjs."
+        self.assertTrue(self.sup.parse_spend(real1)["allowanceImpossible"])
+        self.assertTrue(self.sup.parse_spend(real2)["pendingStop"])
+
+    def test_spend_cmd_resume_only_and_auto_recover_local_channels(self):
+        cmd = self.sup.spend_cmd(0, resume_only=True)
+        self.assertIn("--resume-only", cmd)
+        cid_active = "0x" + "aa" * 32
+        cid_expired = "0x" + "bb" * 32
+        cid_metric = "0x" + "cc" * 32
+        with open(self.sup.journal_path(0), "w") as f:
+            json.dump({"state": "confirmed", "channelId": cid_active}, f)
+        with open(self.sup.journal_path(1), "w") as f:
+            json.dump({"state": "expired-open", "channelId": cid_expired}, f)
+        with open(self.sup.METRICS, "w") as f:
+            f.write(json.dumps({"kind": "channel-open", "channelId": cid_metric}) + "\n")
+            f.write(json.dumps({"kind": "channel-open", "channelId": cid_active}) + "\n")
+        active = self.sup.active_slot_channel_ids()
+        self.assertEqual(active, [cid_active])
+        local_ids = self.sup.local_recover_channel_ids(active)
+        self.assertIn(cid_expired, local_ids)
+        self.assertIn(cid_metric, local_ids)
+        self.assertNotIn(cid_active, local_ids)
+        rcmd = self.sup.auto_recover_command(active, include_channel_ids=local_ids)
+        self.assertIn("--exclude-channel", rcmd)
+        self.assertIn("--channel", rcmd)
+        self.assertIn(cid_expired, rcmd)
+        self.assertIn(cid_metric, rcmd)
+
+    def test_reserved_miners_operators_falls_back_to_directory_when_operator_null(self):
+        with open(self.sup.journal_path(0), "w") as f:
+            json.dump({"state": "confirmed", "channelId": "0x" + "11" * 32,
+                       "miner": "5MinerA", "operator": None}, f)
+        rows = [{"miner": "5MinerA", "operator": "euinfer"}]
+        miners, ops, blockers = self.sup.reserved_miners_operators(1, rows=rows, external=[])
+        self.assertIn("5minera", miners)
+        self.assertIn("euinfer", ops)
+        self.assertEqual(blockers, [])
+
+    def test_other_slot_open_pending_detects_legacy_journal(self):
+        with open(f"{self.sup.FLOP_DIR}/open-journal.json", "w") as f:
+            json.dump({"state": "prepared", "txHash": "0x" + "ab" * 32}, f)
+        self.assertEqual(self.sup.other_slot_open_pending(1), 0)
+        self.assertIsNone(self.sup.other_slot_open_pending(0))
+
+    def test_fresh_spend_failure_uses_actual_journal_state_class(self):
+        self.assertEqual(self.sup.failure_class("spend terminal retired-cap0"), "retired-cap0")
+        self.assertEqual(self.sup.failure_class("spend terminal expired-open"), "expired-open")
 
 
 if __name__ == "__main__":

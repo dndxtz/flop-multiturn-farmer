@@ -16,12 +16,13 @@ import {
   parseFlopToRaw, recoverDecision, strictFiniteNumber, toRawBigInt,
   splitList,
 } from './lib/common.mjs';
-import { connectVerifiedRpc } from './lib/rpc.mjs';
+import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
 import { channelStateName, finalizeDecision, settlingChallengeEnd } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
 import {
   RECOVER_STATUS_WAIT_MS, RECOVER_WAIT_CEILING_MS,
-  recoverWaitBudgetMs, waitForRecoverTxProof,
+  canStartAnotherRecoverTx, mortalEraPeriod, recoverWaitBudgetMs,
+  remainingRecoverProofBudgetMs, waitForRecoverTxProof,
 } from './lib/recover-wait.mjs';
 
 const argv = process.argv.slice(2);
@@ -82,12 +83,31 @@ const EXCLUDE_CHANNELS = (() => {
   }
   return ids;
 })();
+// Optional explicit channel ids (e.g. PendingAck channels omitted by
+// the reader API, supplied from local journals/metrics by supervisor).
+const EXTRA_CHANNELS = (() => {
+  const ids = [];
+  const seen = new Set();
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] !== '--channel') continue;
+    const value = argv[i + 1];
+    if (!value || !/^0x[0-9a-fA-F]{64}$/.test(value)) {
+      console.error('Invalid --channel: expected a 0x-prefixed 32-byte channel id.');
+      process.exit(1);
+    }
+    const low = value.toLowerCase();
+    if (!seen.has(low)) { seen.add(low); ids.push(low); }
+  }
+  return ids;
+})();
 const AGENT = getFlagValue(argv, '--agent');
 if (argv.includes('-h') || argv.includes('--help')) {
-  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--reader URL] [--tip FLOP] [--era BLOCKS] [--exclude-channel 0x<channelId>] [--force]');
+  console.log('Usage: node recover.mjs [--status] [--agent SS58] [--keystore PATH] [--rpc WSS_URL] [--reader URL] [--tip FLOP] [--era BLOCKS] [--channel 0x<channelId>] [--exclude-channel 0x<channelId>] [--force]');
   process.exit(0);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const ACTIVE_READER_STATUSES = new Set(['open', 'pending_ack', 'pendingack', 'settling']);
 
 async function openChannels(agent) {
   for (let i = 1; i <= 5; i++) {
@@ -96,16 +116,21 @@ async function openChannels(agent) {
       const r = await fetch(`${reader}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' }, signal: AbortSignal.timeout(20_000) });
       const j = await r.json();
       if (!Array.isArray(j.data)) throw new Error('unexpected reader response');
-      return j.data.filter((c) => ['open', 'pending_ack', 'pendingAck', 'settling', 'Settling'].includes(c.status));
+      return j.data.filter((c) => ACTIVE_READER_STATUSES.has(String(c?.status || '').toLowerCase()));
     } catch (e) {
       console.log(`   reader ${i}/5 failed (${String(e.message).slice(0, 60)})...`);
       await sleep(5000);
     }
   }
+  if (EXTRA_CHANNELS.length > 0) {
+    console.log('   reader unreachable; continuing with explicit --channel ids only');
+    return [];
+  }
   throw new Error('reader unreachable');
 }
 
 const PROCESS_STARTED_AT = Date.now();
+const EFFECTIVE_ERA_PERIOD = mortalEraPeriod(ERA_PERIOD);
 
 async function main() {
   let agent = AGENT;
@@ -120,8 +145,16 @@ async function main() {
   console.log(`agent : ${agent}`);
   console.log(`mode  : ${STATUS_ONLY ? 'CHECK ONLY (0 tx)' : 'TIMEOUT + REFUND'}`);
 
-  const chans = await openChannels(agent);
-  console.log(`open channels: ${chans.length}`);
+  const readerChans = await openChannels(agent);
+  const seenChans = new Set(readerChans.map((c) => String(c.channelId || '').toLowerCase()));
+  const chans = [...readerChans];
+  for (const id of EXTRA_CHANNELS) {
+    if (!seenChans.has(id)) {
+      seenChans.add(id);
+      chans.push({ channelId: id, source: 'explicit' });
+    }
+  }
+  console.log(`open channels: ${chans.length} (reader ${readerChans.length}, explicit ${chans.length - readerChans.length})`);
   if (!chans.length) { console.log('No stuck escrow channels. Done.'); return; }
 
   let pair = null;
@@ -133,7 +166,10 @@ async function main() {
     pair.decodePkcs8(pass);
   }
 
-  const { api, url: rpcUrl } = await connectVerifiedRpc(RPCS, {
+  // signAndSend(..., callback) requires a WebSocket provider; filter
+  // to wss:// so failover never lands on HTTPS and throws mid-sweep.
+  const wssRpcs = rpcUrlsForScheme(RPCS, 'wss');
+  const { api, url: rpcUrl } = await connectVerifiedRpc(wssRpcs.length ? wssRpcs : RPCS, {
     timeoutMs: 25_000,
     log: (line) => console.log(`   ${line}`),
   });
@@ -141,23 +177,30 @@ async function main() {
   // Serialize account nonce against slot opens / force-settle.
   const releaseNonceLock = STATUS_ONLY ? null : await acquireNonceLock();
   try {
-    const blockNow = (await api.query.system.number()).toNumber();
+    let blockNow = (await api.query.system.number()).toNumber();
     console.log(`block now    : ${blockNow}`);
     let refunded = 0, skipped = 0, failed = 0, failClosed = 0;
     let nextNonce = null;
+    let budgetExhausted = false;
 
     // Submit one recover tx and hold the nonce lock (and, via
     // this process staying alive, the supervisor open_lock) until
-    // the tx is proven landed or provably dead. The 90s status
-    // wait alone must never release the locks: a mortal-era tx
-    // still live in a congested mempool would race a worker open
-    // signed with the same nonce, and whichever lands second
-    // traps its journal fail-closed forever.
+    // the tx is proven landed or provably dead. Never sign another
+    // tx if remaining process budget cannot cover proof waiting.
     const submitRecoverTx = async (tx, successLabel) => {
+      if (!canStartAnotherRecoverTx({
+        eraPeriod: EFFECTIVE_ERA_PERIOD,
+        elapsedSinceStartMs: Date.now() - PROCESS_STARTED_AT,
+        ceilingMs: RECOVER_WAIT_CEILING_MS,
+      })) {
+        budgetExhausted = true;
+        console.log(`  skip: remaining process budget below ${Math.round(recoverWaitBudgetMs(EFFECTIVE_ERA_PERIOD) / 1000)}s needed to prove tx; deferring remaining channels to next sweep`);
+        return 'deferred';
+      }
       if (nextNonce === null) nextNonce = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
       const nonce = nextNonce;
       const eraBirth = (await api.rpc.chain.getHeader()).number.toNumber();
-      let done; let settled = false; let unsub; let outcome = null;
+      let done; let settled = false; let unsub = null; let outcome = null;
       const finished = new Promise((r) => { done = r; });
       const finish = (value) => {
         if (!settled) {
@@ -166,7 +209,7 @@ async function main() {
           done();
         }
       };
-      unsub = await tx.signAndSend(pair, { nonce, tip: TIP_RAW, era: ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
+      unsub = await tx.signAndSend(pair, { nonce, tip: TIP_RAW, era: EFFECTIVE_ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
         if (settled) return;
         if (dispatchError) {
           const msg = dispatchError.isModule
@@ -174,31 +217,44 @@ async function main() {
             : dispatchError.toString();
           console.log(`  REJECTED ${msg}`);
           finish('rejected');
-        } else if (status.isInBlock || status.isFinalized) {
+        } else if (status.isFinalized) {
           console.log(`  ${successLabel} tx ${txHash.toHex()}`);
           finish('landed');
+        } else if (status.isInvalid || status.isDropped || status.isUsurped || status.isFinalityTimeout) {
+          console.log(`  POOL_DROPPED (${status.type}) tx ${txHash.toHex()}`);
+          finish('dropped');
         }
       });
+      if (settled) { try { unsub?.(); } catch (e) { debugLog('recover', e); } }
       const submittedTxHash = tx.hash?.toHex?.() || null;
       // Advance only once submission succeeded: incrementing
       // before signAndSend left a nonce gap that blocked every
       // later refund in the run when submission threw.
       nextNonce = nonce + 1;
       await Promise.race([finished, sleep(RECOVER_STATUS_WAIT_MS)]);
-      if (settled) return outcome;
-      console.log(`  no in-block/finalized status within 90s (tx ${submittedTxHash}, nonce ${nonce}, eraBirth ${eraBirth}, era ${ERA_PERIOD}); holding nonce/open locks until the tx is proven landed or dead`);
-      const budgetMs = Math.max(0, Math.min(
-        recoverWaitBudgetMs(ERA_PERIOD),
-        RECOVER_WAIT_CEILING_MS - (Date.now() - PROCESS_STARTED_AT),
-      ) - RECOVER_STATUS_WAIT_MS);
+      if (settled) {
+        if (outcome === 'dropped') nextNonce = null;
+        return outcome;
+      }
+      console.log(`  no finalized status within 90s (tx ${submittedTxHash}, nonce ${nonce}, eraBirth ${eraBirth}, era ${EFFECTIVE_ERA_PERIOD}); holding nonce/open locks until proven landed or dead`);
+      const budgetMs = remainingRecoverProofBudgetMs({
+        eraPeriod: EFFECTIVE_ERA_PERIOD,
+        elapsedSinceStartMs: Date.now() - PROCESS_STARTED_AT,
+        statusWaitMs: RECOVER_STATUS_WAIT_MS,
+        ceilingMs: RECOVER_WAIT_CEILING_MS,
+      });
       const proof = await waitForRecoverTxProof({
-        submittedNonce: nonce, eraBirth, eraPeriod: ERA_PERIOD, budgetMs,
+        submittedNonce: nonce, eraBirth, eraPeriod: EFFECTIVE_ERA_PERIOD, budgetMs,
         poll: async () => {
-          const [acct, finHash] = await Promise.all([
-            api.query.system.account(pair.address),
-            api.rpc.chain.getFinalizedHead(),
-          ]);
+          if (settled && outcome === 'landed') {
+            return { accountNonceNow: nonce + 1, finalizedBlock: eraBirth };
+          }
+          const finHash = await api.rpc.chain.getFinalizedHead();
           const finHeader = await api.rpc.chain.getHeader(finHash);
+          // Read account nonce AT the finalized block so a reorg or
+          // lagging best-head load-balancer node cannot lie.
+          const apiAt = typeof api.at === 'function' ? await api.at(finHash) : api;
+          const acct = await apiAt.query.system.account(pair.address);
           return {
             accountNonceNow: acct.nonce.toNumber(),
             finalizedBlock: finHeader.number.toNumber(),
@@ -206,31 +262,43 @@ async function main() {
         },
         log: (line) => console.log(`  ${line}`),
       });
+      const callbackOutcome = outcome;
       settled = true;
       try { unsub?.(); } catch (e) { debugLog('recover', e); }
+      if (callbackOutcome === 'landed') return 'landed';
       if (proof.outcome === 'nonce_consumed') {
-        console.log(`  nonce ${nonce} proven consumed on chain (tx ${submittedTxHash}); outcome landed, verify refund on-chain before retrying`);
+        console.log(`  nonce ${nonce} proven consumed on finalized chain (tx ${submittedTxHash}); verify refund on-chain before retrying`);
       } else if (proof.outcome === 'era_expired_dead') {
-        console.log(`  tx ${submittedTxHash} provably dead: finality past era ${eraBirth}+${ERA_PERIOD} with nonce ${nonce} unconsumed; locks released`);
+        console.log(`  tx ${submittedTxHash} provably dead: finality past era ${eraBirth}+${EFFECTIVE_ERA_PERIOD} with nonce ${nonce} unconsumed; locks released`);
         nextNonce = null; // nonce reusable; refetch for the next channel
       } else {
-        console.log(`  TIMEOUT: tx ${submittedTxHash} outcome unproven at the safe wait ceiling; verify on-chain before retrying`);
+        console.log(`  TIMEOUT: tx ${submittedTxHash} outcome unproven at the safe wait ceiling; stopping sweep so no second tx collides on nonce`);
+        budgetExhausted = true;
       }
       return proof.outcome;
     };
 
     for (const c of chans) {
+      if (budgetExhausted) { skipped++; continue; }
       if (EXCLUDE_CHANNELS.has(String(c.channelId).toLowerCase())) {
         console.log(`\n${c.channelId.slice(0, 16)}…  excluded (active slot channel), never recovered by a sweep`);
         skipped++;
         continue;
       }
+      try { blockNow = (await api.query.system.number()).toNumber(); } catch (e) { debugLog('recover', e); }
       const ch = (await api.query.computeChannel.channels(c.channelId)).toJSON();
       if (!ch) { skipped++; continue; }
+      // For explicit --channel hints, verify channel belongs to this agent.
+      const chAgent = ch.agent || ch.agentAccount || null;
+      if (chAgent && String(chAgent) !== String(agent)) {
+        skipped++;
+        continue;
+      }
+      const stateName = channelStateName(ch);
       const escrowRaw = toRawBigInt(ch.escrow);
       // Force-settled channel: pay the miner via finalize once the
       // challenge window has elapsed. Never touches Open channels.
-      if (channelStateName(ch) === 'settling') {
+      if (stateName === 'settling') {
         const challengeEnd = settlingChallengeEnd(ch);
         console.log(`\n${c.channelId.slice(0, 16)}…  SETTLING escrow ${formatFlop(escrowRaw)} FLOP | challengeEnd ${challengeEnd}`);
         const ftx = api.tx.computeChannel.finalize(c.channelId);
@@ -262,12 +330,20 @@ async function main() {
             continue;
           }
           const outcome = await submitRecoverTx(ftx, 'FINALIZED');
-          if (outcome === 'landed') refunded++; else failed++;
+          if (outcome === 'landed') refunded++;
+          else if (outcome === 'deferred') skipped++;
+          else failed++;
         } catch (e) {
           nextNonce = null;
           console.log(`  ERROR: ${String(e.message).slice(0, 140)}`);
           failed++;
         }
+        continue;
+      }
+      const isOpen = stateName === 'open';
+      const isPendingAck = stateName === 'pendingack';
+      if (!isOpen && !isPendingAck) {
+        skipped++;
         continue;
       }
       // strictFiniteNumber: a null openedAt must yield an unproven
@@ -276,10 +352,26 @@ async function main() {
       const openedAt = strictFiniteNumber(ch.openedAt);
       const age = Number.isFinite(openedAt) ? blockNow - openedAt : NaN;
       const maxDur = ch.sla?.maxDuration; // missing stays undefined: fail-closed
-      const isOpen = Boolean(ch.state && Object.prototype.hasOwnProperty.call(ch.state, 'open'));
-      const isPendingAck = Boolean(ch.state && (Object.prototype.hasOwnProperty.call(ch.state, 'pendingAck') || Object.prototype.hasOwnProperty.call(ch.state, 'pending_ack')));
-      console.log(`\n${c.channelId.slice(0, 16)}…  escrow ${formatFlop(escrowRaw)} FLOP | age ${age}/${maxDur}`);
-      const tx = isPendingAck && api.tx.computeChannel.expireForceOpen ? api.tx.computeChannel.expireForceOpen(c.channelId) : api.tx.computeChannel.timeout(c.channelId);
+      const pendingAckInner = ch.state && typeof ch.state === 'object'
+        ? (ch.state.pendingAck ?? ch.state.pending_ack ?? ch.state.PendingAck) : null;
+      const rawAckDeadline = ch.ackDeadline ?? ch.ack_deadline ??
+        pendingAckInner?.ackDeadline ?? pendingAckInner?.ack_deadline ??
+        (Number.isFinite(openedAt) && openedAt > 0 ? openedAt + 600 : NaN);
+      const ackDeadline = strictFiniteNumber(rawAckDeadline);
+
+      if (isPendingAck) {
+        console.log(`\n${c.channelId.slice(0, 16)}…  PENDING_ACK escrow ${formatFlop(escrowRaw)} FLOP | block ${blockNow} / ackDeadline ${ackDeadline}`);
+        if (!api.tx.computeChannel.expireForceOpen) {
+          console.log('  FAIL-CLOSED: computeChannel.expireForceOpen extrinsic unavailable on chain; refusing to call timeout() on PendingAck');
+          failClosed++;
+          continue;
+        }
+      } else {
+        console.log(`\n${c.channelId.slice(0, 16)}…  escrow ${formatFlop(escrowRaw)} FLOP | age ${age}/${maxDur}`);
+      }
+      const tx = isPendingAck
+        ? api.tx.computeChannel.expireForceOpen(c.channelId)
+        : api.tx.computeChannel.timeout(c.channelId);
       let estFee = 0n;
       let paymentInfoOk = true;
       try {
@@ -291,7 +383,8 @@ async function main() {
       }
 
       const decision = recoverDecision({
-        isOpen: isOpen || isPendingAck, age, maxDur, escrowRaw, feeRaw: estFee + TIP_RAW, force: FORCE,
+        isOpen, isPendingAck, age, maxDur, blockNow, ackDeadline,
+        escrowRaw, feeRaw: estFee + TIP_RAW, force: FORCE,
         statusOnly: STATUS_ONLY, paymentInfoOk,
       });
       if (decision.failClosed) failClosed++;
@@ -317,8 +410,10 @@ async function main() {
           skipped++;
           continue;
         }
-        const outcome = await submitRecoverTx(tx, 'OK');
-        if (outcome === 'landed') refunded++; else failed++;
+        const outcome = await submitRecoverTx(tx, isPendingAck ? 'EXPIRED_FORCE_OPEN' : 'OK');
+        if (outcome === 'landed') refunded++;
+        else if (outcome === 'deferred') skipped++;
+        else failed++;
       } catch (e) {
         // Submission may or may not have reached the pool; refetch
         // accountNextIndex for the next channel instead of guessing
