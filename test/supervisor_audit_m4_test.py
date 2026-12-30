@@ -101,6 +101,34 @@ class SupervisorAuditM4Test(unittest.TestCase):
         self.assertLess(after_lock.index("time.sleep(120)"),
                         after_lock.index("if need_claim:"))
 
+    def test_slot_scans_cover_orphan_high_slots_when_max_parallel_lowered(self):
+        # Running with a high MAX_PARALLEL (e.g. 16) and later dropping
+        # back to 2 must still see orphan high-slot journals and open
+        # intents for stagger, reservations, and local recover.
+        self.sup.MAX_PARALLEL = 2
+        miner15 = "5" + "H" * 47
+        cid16 = "0x" + "ab" * 32
+        with open(self.sup.journal_path(15), "w") as f:
+            json.dump({"state": "prepared", "miner": miner15,
+                       "operator": "op15", "channelId": None}, f)
+        with open(self.sup.journal_path(16), "w") as f:
+            json.dump({"state": "confirmed", "miner": "5" + "I" * 47,
+                       "operator": "op16", "channelId": cid16}, f)
+        self.sup.write_open_intent(14, [{"miner": "5" + "J" * 47,
+                                         "operator": "op14"}], escrow=6.0)
+        slots = list(self.sup.known_journal_slots())
+        self.assertIn(14, slots)
+        self.assertIn(15, slots)
+        self.assertIn(16, slots)
+        self.assertEqual(self.sup.other_slot_open_pending(0), 15)
+        miners, operators, _ = self.sup.reserved_miners_operators(
+            0, rows=[], external=[])
+        self.assertIn(miner15.lower(), miners)
+        self.assertIn("op15", operators)
+        self.assertIn("op14", operators)
+        self.assertIn(cid16, self.sup.local_recover_channel_ids())
+        self.assertTrue(self.sup.open_intent_blocks_auto_recover(14))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2278,3 +2278,20 @@ test('serving max queue: default 12, bounded opt-in, synced filters', () => {
       minerCapCandidate(miner({}), { maxEscrow: 1, maxQueue }), false);
   }
 });
+
+test('max-parallel and slot CLI flags have no upper cap while keeping floor clamps', () => {
+  for (const n of [1, 8, 10, 16, 100]) {
+    assert.equal(parseSpendArgs(['--max-parallel', String(n)]).maxParallel, n);
+  }
+  assert.equal(parseSpendArgs(['--max-parallel', '12.9']).maxParallel, 12);
+  assert.equal(parseSpendArgs(['--max-parallel', '0']).maxParallel, 1);
+  assert.equal(parseSpendArgs(['--max-parallel', '-5']).maxParallel, 1);
+  assert.equal(parseSpendArgs(['--max-parallel', 'abc']).maxParallel, null);
+
+  for (const s of [0, 9, 63, 70, 200]) {
+    assert.equal(parseSpendArgs(['--slot', String(s)]).slot, s);
+  }
+  assert.equal(parseSpendArgs(['--slot', '15.8']).slot, 15);
+  assert.equal(parseSpendArgs(['--slot', '-1']).slot, 0);
+  assert.equal(parseSpendArgs(['--slot', 'abc']).slot, null);
+});

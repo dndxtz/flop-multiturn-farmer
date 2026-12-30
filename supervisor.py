@@ -1035,6 +1035,24 @@ def metric(rec):
         with open(METRICS, "a") as f: f.write(json.dumps(rec) + "\n")
 
 def journal_path(slot): return f"{FLOP_DIR}/journal-w{slot}.json"
+def known_journal_slots():
+    """Return every slot index that may hold a live/orphan journal or
+    open-intent: at least 0..max(8, MAX_PARALLEL)-1, plus any higher
+    slot with an existing journal-w<N>.json or open-intent-w<N>.json."""
+    base = max(8, MAX_PARALLEL)
+    extras = set()
+    try:
+        for name in os.listdir(FLOP_DIR):
+            m = re.match(r"^(?:journal|open-intent)-w(\d+)\.json$", name)
+            if m:
+                idx = int(m.group(1))
+                if idx >= base:
+                    extras.add(idx)
+    except Exception:
+        pass
+    if not extras:
+        return range(base)
+    return list(range(base)) + sorted(extras)
 def journal_pending(slot):
     # slot 0 also honors the legacy open-journal.json
     paths = [journal_path(slot)] + ([f"{FLOP_DIR}/open-journal.json"] if slot == 0 else [])
@@ -3698,7 +3716,7 @@ def other_slot_open_pending(slot):
     Scan every configured slot (MAX_PARALLEL may exceed the
     historical eight) and keep covering the first eight slots, so
     an orphan from a wider earlier configuration stays visible."""
-    for s2 in range(max(8, MAX_PARALLEL)):
+    for s2 in known_journal_slots():
         if s2 == slot:
             continue
         state, channel_id = journal_state(s2)
@@ -4023,7 +4041,7 @@ def reserved_miners_operators(slot, rows=None, external=None, current_block=None
     external_slots = {p.get("slot") for p in external}
     # Same coverage as other_slot_open_pending: every configured
     # slot, plus the first eight for orphans from a wider config.
-    for s2 in range(max(8, MAX_PARALLEL)):
+    for s2 in known_journal_slots():
         if s2 == slot:
             continue
         j = journal_record(s2)
@@ -4403,7 +4421,7 @@ def local_recover_channel_ids(exclude_channel_ids=(), max_metrics=50):
         if re.match(r"^0x[0-9a-f]{64}$", low):
             seen.add(low)
             found.append(s)
-    for s in range(max(8, MAX_PARALLEL)):
+    for s in known_journal_slots():
         j = journal_record(s)
         if not j or not j.get("channelId"):
             continue
@@ -4436,7 +4454,7 @@ def reconcile_inactive_prepared_journals():
     (>= MAX_PARALLEL or in SKIP_SLOTS) using --resume-only so they
     cannot deadlock active slots and auto-recover forever."""
     reconciled = []
-    for s in range(max(8, MAX_PARALLEL)):
+    for s in known_journal_slots():
         if s < MAX_PARALLEL and s not in SKIP_SLOTS:
             continue
         state, channel_id = journal_state(s)
@@ -4491,7 +4509,7 @@ def auto_recover_once(runner=None, lock=None, pending_check=None):
             # intent whose journal is already confirmed is a live
             # channel in turns/allowance/close, not an open race.
             intent_slot = next(
-                (s for s in range(max(8, MAX_PARALLEL))
+                (s for s in known_journal_slots()
                  if open_intent_blocks_auto_recover(s)), None)
             if intent_slot is not None:
                 log("[auto-recover] skip: open intent "
