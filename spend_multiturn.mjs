@@ -19,7 +19,7 @@ import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
   adaptiveTurnPlan, mergeSignedOffersBySource, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, readJsonStrict, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
 } from './lib/common.mjs';
-import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceBudgetBlocks, allowanceDecision, allowanceWaitTimeoutMs, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
 import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision, terminalJournalRestoreState } from './lib/journal.mjs';
@@ -1369,6 +1369,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         claimedMeasuredRoot: u8aToHex(claim.claimedMeasuredRoot),
         ...(normalizeTurnRecords(turnRecords, turnsOk, totalGn)
           ? { turnRecords } : {}),
+        turnsDone: true,
         at: new Date().toISOString(),
       },
     });
@@ -1399,14 +1400,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   let lastKnownBlock = opened.openedAt;
   let lastLogAt = 0;
   let httpsFails = 0;
+  const allowanceWaitMaxMs = allowanceWaitTimeoutMs({ maxDuration: opened.maxDuration });
+  const allowanceWaitMaxMin = Math.round(allowanceWaitMaxMs / 60_000);
   const allowanceStart = Date.now();
   for (;;) {
-    if (Date.now() - allowanceStart > 60 * 60 * 1000) {
+    if (Date.now() - allowanceStart > allowanceWaitMaxMs) {
       // Never close before allowance is proven satisfied: the chain
       // rejects an early settle and the miner close then hangs into
       // retirement. Checkpoint is already journaled; resume retries
       // allowance/close without new escrow or turns.
-      throw new Error('allowance wait exceeded 60m without satisfaction — checkpoint preserved, resume will retry allowance/close (no early close)');
+      throw new Error(`allowance wait exceeded ${allowanceWaitMaxMin}m without satisfaction — checkpoint preserved, resume will retry allowance/close (no early close)`);
     }
     let snap;
     try {

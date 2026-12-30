@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { journalDecision, EXIT_UNKNOWN } from '../lib/journal.mjs';
+import { resumeTurnDecision } from '../lib/resume-turns.mjs';
 
 const J = { state: 'submitted', txHash: '0x' + 'ab'.repeat(32), accountNonce: '7', eraBirth: '100', eraPeriod: '64', channelId: null };
 
@@ -198,4 +199,62 @@ test('journal: confirmed/prepared on a closed channel -> closed-unverified (M1)'
     journal: { state: 'confirmed', channelId: '0xaa' },
     channelId: '0xcc', channelState: 'closed',
   }).outcome, 'unknown');
+});
+
+
+test('resumeCheckpointDecision preserves turnsDone and resumeTurnDecision skips when turnsDone is true', () => {
+  const chId = '0x' + '11'.repeat(32);
+  const root = '0x' + '22'.repeat(32);
+  const sig = '0x' + 'cd'.repeat(64);
+  const records = Array.from({ length: 10 }, (_, idx) => ({
+    leafVersion: 'V2',
+    turnIndex: idx,
+    hIn: '0x' + '11'.repeat(32),
+    hOut: '0x' + '22'.repeat(32),
+    gN: '1000000',
+    decodePolicyHash: '0x' + '33'.repeat(32),
+    minerRecvMs: String(1000 + idx),
+    minerDoneMs: String(2000 + idx),
+    latencyMs: '1000',
+    enclaveSig: sig,
+  }));
+  const mkJournal = (turnsDone) => ({
+    state: 'confirmed',
+    channelId: chId,
+    checkpoint: {
+      stage: 'allowance_close',
+      channelId: chId,
+      turnsOk: 10,
+      totalGn: '10000000',
+      finalRoot: root,
+      claimedMeasuredRoot: root,
+      turnRecords: records,
+      ...(turnsDone !== undefined ? { turnsDone } : {}),
+    },
+  });
+
+  const doneCp = resumeCheckpointDecision(mkJournal(true), chId);
+  assert.equal(doneCp.mode, 'allowance_close');
+  assert.equal(doneCp.turnsDone, true);
+  assert.equal(doneCp.turnRecords?.length, 10);
+  const skipDec = resumeTurnDecision({
+    checkpoint: doneCp,
+    effectiveMaxTurns: 120,
+    remainingBlocks: 2000n,
+    closeMarginBlocks: 800n,
+  });
+  assert.equal(skipDec.resume, false);
+  assert.match(skipDec.reason, /turns already completed/);
+
+  const notDoneCp = resumeCheckpointDecision(mkJournal(false), chId);
+  assert.equal(notDoneCp.mode, 'allowance_close');
+  assert.equal(notDoneCp.turnsDone, false);
+  assert.equal(notDoneCp.turnRecords?.length, 10);
+  const resumeDec = resumeTurnDecision({
+    checkpoint: notDoneCp,
+    effectiveMaxTurns: 120,
+    remainingBlocks: 2000n,
+    closeMarginBlocks: 800n,
+  });
+  assert.equal(resumeDec.resume, true);
 });
