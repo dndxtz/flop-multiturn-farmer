@@ -17,9 +17,10 @@ import {
   splitList,
 } from './lib/common.mjs';
 import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
-import { resolveAdaptiveTip } from './lib/auto-tip.mjs';
+import { recoverTipRaw, resolveAdaptiveTip } from './lib/auto-tip.mjs';
 import { channelStateName, finalizeDecision, settlingChallengeEnd } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
+import { listUnresolvedChannels } from './lib/recover-channels.mjs';
 import {
   RECOVER_STATUS_WAIT_MS, RECOVER_WAIT_CEILING_MS,
   canStartAnotherRecoverTx, mortalEraPeriod, recoverWaitBudgetMs,
@@ -50,7 +51,7 @@ function parseTipRaw() {
     process.exit(1);
   }
 }
-let TIP_RAW = parseTipRaw();
+const TIP_RAW = parseTipRaw();
 function parseTipMaxFlop() {
   const flag = getFlagValue(argv, '--tip-max');
   if (argv.includes('--tip-max') && flag === null) {
@@ -124,20 +125,12 @@ if (argv.includes('-h') || argv.includes('--help')) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const ACTIVE_READER_STATUSES = new Set(['open', 'pending_ack', 'pendingack', 'settling']);
-
 async function openChannels(agent) {
-  for (let i = 1; i <= 5; i++) {
-    try {
-      const reader = READERS[(i - 1) % READERS.length];
-      const r = await fetch(`${reader}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' }, signal: AbortSignal.timeout(20_000) });
-      const j = await r.json();
-      if (!Array.isArray(j.data)) throw new Error('unexpected reader response');
-      return j.data.filter((c) => ACTIVE_READER_STATUSES.has(String(c?.status || '').toLowerCase()));
-    } catch (e) {
-      console.log(`   reader ${i}/5 failed (${String(e.message).slice(0, 60)})...`);
-      await sleep(5000);
-    }
+  const { channels, pages, complete } = await listUnresolvedChannels(agent, READERS);
+  if (complete) return channels;
+  if (pages > 0) {
+    console.log(`   channel list incomplete (${pages} page(s) read); older channels wait for the next sweep`);
+    return channels;
   }
   if (EXTRA_CHANNELS.length > 0) {
     console.log('   reader unreachable; continuing with explicit --channel ids only');
@@ -191,6 +184,7 @@ async function main() {
     log: (line) => console.log(`   ${line}`),
   });
   console.log(`rpc   : ${rpcUrl}`);
+  let sweepTipRaw = TIP_RAW;
   if (!STATUS_ONLY && TIP_MAX_FLOP > 0) {
     const tipDecision = await resolveAdaptiveTip({
       api,
@@ -199,8 +193,17 @@ async function main() {
       targetCall: { section: 'computeChannel', method: 'timeout' },
       log: (line) => console.log(`   ${line}`),
     });
-    TIP_RAW = parseFlopToRaw(String(tipDecision.tipFlop));
+    sweepTipRaw = parseFlopToRaw(String(tipDecision.tipFlop));
   }
+  const tipForChannel = (feeRaw, escrowRaw) => {
+    const tipRaw = recoverTipRaw({
+      adaptiveTipRaw: sweepTipRaw, baseTipRaw: TIP_RAW, feeRaw, escrowRaw, force: FORCE,
+    });
+    if (tipRaw !== sweepTipRaw) {
+      console.log(`  [auto-tip] using base tip ${formatFlop(tipRaw)} FLOP: fee + adaptive tip ${formatFlop(sweepTipRaw)} would reach escrow`);
+    }
+    return tipRaw;
+  };
   // Serialize account nonce against slot opens / force-settle.
   const releaseNonceLock = STATUS_ONLY ? null : await acquireNonceLock();
   try {
@@ -214,7 +217,7 @@ async function main() {
     // this process staying alive, the supervisor open_lock) until
     // the tx is proven landed or provably dead. Never sign another
     // tx if remaining process budget cannot cover proof waiting.
-    const submitRecoverTx = async (tx, successLabel) => {
+    const submitRecoverTx = async (tx, successLabel, tipRaw) => {
       if (!canStartAnotherRecoverTx({
         eraPeriod: EFFECTIVE_ERA_PERIOD,
         elapsedSinceStartMs: Date.now() - PROCESS_STARTED_AT,
@@ -236,7 +239,7 @@ async function main() {
           done();
         }
       };
-      unsub = await tx.signAndSend(pair, { nonce, tip: TIP_RAW, era: EFFECTIVE_ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
+      unsub = await tx.signAndSend(pair, { nonce, tip: tipRaw, era: EFFECTIVE_ERA_PERIOD }, ({ status, dispatchError, txHash }) => {
         if (settled) return;
         if (dispatchError) {
           const msg = dispatchError.isModule
@@ -330,9 +333,12 @@ async function main() {
         console.log(`\n${c.channelId.slice(0, 16)}…  SETTLING escrow ${formatFlop(escrowRaw)} FLOP | challengeEnd ${challengeEnd}`);
         const ftx = api.tx.computeChannel.finalize(c.channelId);
         let fFee = 0n;
+        let fTipRaw = TIP_RAW;
         let fInfoOk = true;
         try {
-          fFee = toRawBigInt((await ftx.paymentInfo(agent)).partialFee.toString()) + TIP_RAW;
+          const fBaseFee = toRawBigInt((await ftx.paymentInfo(agent)).partialFee.toString());
+          fTipRaw = tipForChannel(fBaseFee, escrowRaw);
+          fFee = fBaseFee + fTipRaw;
         } catch (e) {
           fInfoOk = false;
           console.log(`  paymentInfo failed (${String(e?.message || e).slice(0, 100)}) — fail-closed`);
@@ -356,7 +362,7 @@ async function main() {
             skipped++;
             continue;
           }
-          const outcome = await submitRecoverTx(ftx, 'FINALIZED');
+          const outcome = await submitRecoverTx(ftx, 'FINALIZED', fTipRaw);
           if (outcome === 'landed') refunded++;
           else if (outcome === 'deferred') skipped++;
           else failed++;
@@ -409,22 +415,23 @@ async function main() {
         console.log(`  paymentInfo failed (${String(e?.message || e).slice(0, 100)}) — fail-closed, no refund for this channel`);
       }
 
+      const tipRaw = paymentInfoOk ? tipForChannel(estFee, escrowRaw) : TIP_RAW;
       const decision = recoverDecision({
         isOpen, isPendingAck, age, maxDur, blockNow, ackDeadline,
-        escrowRaw, feeRaw: estFee + TIP_RAW, force: FORCE,
+        escrowRaw, feeRaw: estFee + tipRaw, force: FORCE,
         statusOnly: STATUS_ONLY, paymentInfoOk,
       });
       if (decision.failClosed) failClosed++;
       if (decision.action === 'skip') {
         console.log(`  skip: ${decision.reason}` +
           (decision.reason.includes('anti-loss')
-            ? ` (fee+tip ~${formatFlop(estFee + TIP_RAW)} FLOP >= escrow ${formatFlop(escrowRaw)} FLOP) — wait for lower fees or pass --force`
+            ? ` (fee+tip ~${formatFlop(estFee + tipRaw)} FLOP >= escrow ${formatFlop(escrowRaw)} FLOP) — wait for lower fees or pass --force`
             : ''));
         skipped++;
         continue;
       }
       if (decision.action === 'eligible') {
-        const net = estFee > 0n ? ` | est fee+tip ~${formatFlop(estFee + TIP_RAW)} FLOP (net +${formatFlop(escrowRaw - estFee - TIP_RAW)} FLOP)` : '';
+        const net = estFee > 0n ? ` | est fee+tip ~${formatFlop(estFee + tipRaw)} FLOP (net +${formatFlop(escrowRaw - estFee - tipRaw)} FLOP)` : '';
         console.log(`  ELIGIBLE for ${formatFlop(escrowRaw)} FLOP refund${net}`);
         continue;
       }
@@ -432,12 +439,12 @@ async function main() {
       try {
         const acct = await api.query.system.account(pair.address);
         const freeBal = toRawBigInt(acct.data.free.toString());
-        if (freeBal <= estFee + TIP_RAW) {
-          console.log(`  skip: free balance (${formatFlop(freeBal)} FLOP) too low for timeout fee+tip (~${formatFlop(estFee + TIP_RAW)} FLOP)`);
+        if (freeBal <= estFee + tipRaw) {
+          console.log(`  skip: free balance (${formatFlop(freeBal)} FLOP) too low for timeout fee+tip (~${formatFlop(estFee + tipRaw)} FLOP)`);
           skipped++;
           continue;
         }
-        const outcome = await submitRecoverTx(tx, isPendingAck ? 'EXPIRED_FORCE_OPEN' : 'OK');
+        const outcome = await submitRecoverTx(tx, isPendingAck ? 'EXPIRED_FORCE_OPEN' : 'OK', tipRaw);
         if (outcome === 'landed') refunded++;
         else if (outcome === 'deferred') skipped++;
         else failed++;

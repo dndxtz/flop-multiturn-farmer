@@ -238,6 +238,10 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(
             p({"FLOP_ESCROW": "1.18", "FLOP_ESCROW_TIERS": "0.69,1.18"}),
             (0.69, 1.18))
+        # Up to 12 tiers and up to 50.0 FLOP accepted.
+        self.assertEqual(
+            p({"FLOP_ESCROW_TIERS": "0.69,1.18,3.0,4.0,5.0,6.0,8.0,10.0,20.0,50.0"}),
+            (0.69, 1.18, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 20.0, 50.0))
 
     def test_escrow_tiers_env_rejects_invalid(self):
         p = self.sup.parse_escrow_tiers_env
@@ -247,6 +251,8 @@ class SupervisorStateTest(unittest.TestCase):
                     {"FLOP_ESCROW_TIERS": "0.69,0.69"},   # duplicate
                     {"FLOP_ESCROW_TIERS": "abc"},
                     {"FLOP_ESCROW_TIERS": "0.69,,1.18"},
+                    {"FLOP_ESCROW_TIERS": "51"},          # above 50 FLOP cap
+                    {"FLOP_ESCROW_TIERS": "1,2,3,4,5,6,7,8,9,10,11,12,13"},  # >12 tiers
                     {"FLOP_ESCROW_TIERS": "99"},          # unreasonable cap
                     {"FLOP_ESCROW": "0"},
                     {"FLOP_ESCROW": "abc"}):
@@ -431,6 +437,27 @@ class SupervisorStateTest(unittest.TestCase):
             self.sup.log = original_log
         self.assertTrue(any("[miner-caps] warning" in x for x in logs))
 
+    def test_enrich_caps_timeout_logs_last_stage(self):
+        rows = [self._miner("mCandidate", 0.45, cap=648699, max_dur=3600)]
+        original_run, original_log = self.sup.subprocess.run, self.sup.log
+        logs = []
+        def hang(*a, **k):
+            raise self.sup.subprocess.TimeoutExpired(
+                a[0], k["timeout"],
+                stderr=b"noise\n[stage +5ms] verify ok\n"
+                       b"[stage +6ms] query caps+head start candidates=1\n")
+        try:
+            self.sup.subprocess.run = hang
+            self.sup.log = logs.append
+            self.assertIs(self.sup._enrich_miner_caps(rows), rows)
+        finally:
+            self.sup.subprocess.run = original_run
+            self.sup.log = original_log
+        self.assertEqual(len(logs), 1)
+        self.assertIn("TimeoutExpired after 90s", logs[0])
+        self.assertIn("query caps+head start candidates=1); rows", logs[0])
+        self.assertNotIn("noise", logs[0])
+
     def test_offer_failure_tier_escalation(self):
         nxt = self.sup.next_tier_offset
         tiers = (0.69, 0.96, 1.18)
@@ -595,6 +622,69 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertFalse(gate(announced, 0.8))  # offered != active
         own = self._miner("mOwn", 0.55); own["miner"] = self.sup.ADDR
         self.assertFalse(gate(own, 0.8))  # third-party only
+
+    def test_refill_cap_comes_from_live_faucet_limits(self):
+        import io
+        import urllib.request
+        sup = self.sup
+        calls = []
+        reply = {}
+        def fake_urlopen(req, timeout=None):
+            calls.append(req.full_url)
+            if reply.pop("fail_once", False):
+                raise TimeoutError("The read operation timed out")
+            if isinstance(reply["body"], Exception):
+                raise reply["body"]
+            return io.BytesIO(json.dumps(reply["body"]).encode())
+        def limits(cap):
+            return {"faucet": {"agent": {"rolling24HourCapFlop": cap}}}
+        def fresh(body):
+            reply["body"] = body
+            sup._faucet_cap_cache.update(at=None, value=100.0, ttl=0)
+            return sup.faucet_rolling_cap()
+        saved = (urllib.request.urlopen, sup.log, sup.settled_spend_total,
+                 sup.reconcile_finalized_claim)
+        gap = sup.FAUCET_CAP_ATTEMPT_GAP_SECONDS
+        sup.FAUCET_CAP_ATTEMPT_GAP_SECONDS = 0
+        logs = []
+        try:
+            urllib.request.urlopen = fake_urlopen
+            sup.log = logs.append
+            self.assertEqual(fresh(limits(10000)), 10000)
+            self.assertTrue(calls[-1].endswith("/limits"))
+            # Cached: a second read inside the TTL sends nothing.
+            count = len(calls)
+            self.assertEqual(sup.faucet_rolling_cap(), 10000)
+            self.assertEqual(len(calls), count)
+            self.assertEqual(logs, [])
+            # A slow cache miss is retried before falling back.
+            reply["fail_once"] = True
+            self.assertEqual(fresh(limits(10000)), 10000)
+            self.assertEqual(len(calls), count + 2)
+            self.assertEqual(logs, [])
+            # A zero cap is a real answer: claim nothing.
+            self.assertEqual(fresh(limits(0)), 0)
+            for bad in (OSError("down"), {}, [], limits(None), limits("x"),
+                        limits(True), limits(-5), limits(float("nan"))):
+                self.assertEqual(fresh(bad), 100, bad)
+            self.assertEqual(len(logs), 8)
+
+            # Live case 2026-12-31: 192 claimed, 62.9 settled since.
+            sup.settled_spend_total = lambda: 298.248
+            sup.reconcile_finalized_claim = lambda st: st
+            st = {"settledTotalAtLastClaim": 235.348,
+                  "claimHistory": [{"at": 1000.0, "amount": 192.0}]}
+            fresh(limits(10000))
+            est = sup.refill_state(st, now=2000.0)
+            self.assertEqual(est["amount"], 148)
+            self.assertEqual(est["capLeft"], 9808)
+            fresh(OSError("down"))
+            self.assertEqual(sup.refill_state(st, now=2000.0)["amount"], 0)
+        finally:
+            (urllib.request.urlopen, sup.log, sup.settled_spend_total,
+             sup.reconcile_finalized_claim) = saved
+            sup.FAUCET_CAP_ATTEMPT_GAP_SECONDS = gap
+            sup._faucet_cap_cache.update(at=None, value=100.0, ttl=0)
 
     def test_finish_tier_and_refill_estimate(self):
         outcomes = {"miners": {"5Signer": {"coopSettles": 2}},
@@ -1107,10 +1197,12 @@ class SupervisorStateTest(unittest.TestCase):
         parse = sup.parse_min_planned_escrow_env
         self.assertEqual(parse({}), -1.0)
         self.assertEqual(parse({"FLOP_MIN_PLANNED_ESCROW": "1.0"}), 1.0)
+        self.assertEqual(parse({"FLOP_MIN_PLANNED_ESCROW": "20.0"}), 20.0)
+        self.assertEqual(parse({"FLOP_MIN_PLANNED_ESCROW": "50.0"}), 50.0)
         with self.assertRaises(SystemExit):
             parse({"FLOP_MIN_PLANNED_ESCROW": "abc"})
         with self.assertRaises(SystemExit):
-            parse({"FLOP_MIN_PLANNED_ESCROW": "11"})
+            parse({"FLOP_MIN_PLANNED_ESCROW": "51"})
         src = open(sup.__file__).read()
         self.assertIn('job.get("plannedEscrow") or 0) < MIN_PLANNED_ESCROW', src)
         self.assertIn('"--min-planned-escrow", str(MIN_PLANNED_ESCROW)', src)
@@ -1122,7 +1214,10 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(
             parse({"FLOP_SLOT_ESCROW_TARGETS": ",,2.0"}, 3),
             (0.0, 0.0, 2.0))
-        for raw in ("1,2,3,4", "abc", "11", "-1"):
+        self.assertEqual(
+            parse({"FLOP_SLOT_ESCROW_TARGETS": "20.0,50.0,"}, 3),
+            (20.0, 50.0, 0.0))
+        for raw in ("1,2,3,4", "abc", "51", "-1"):
             with self.assertRaises(SystemExit):
                 parse({"FLOP_SLOT_ESCROW_TARGETS": raw}, 3)
         with self.assertRaises(SystemExit):
@@ -2798,6 +2893,18 @@ class AuditHardeningTest(unittest.TestCase):
             args = self.sup.spend_args()
             idx = args.index("--open-tip-max-flop")
             self.assertEqual(args[idx + 1], "1.2")
+        finally:
+            self.sup.OPEN_TIP_MAX_FLOP = orig
+
+    def test_channel_cost_prices_adaptive_tip_ceiling(self):
+        orig = self.sup.OPEN_TIP_MAX_FLOP
+        fee = self.sup.SIGNED_OFFER_FEE_EST
+        try:
+            for ceiling, tip in (("", 0.065), ("0", 0.065),
+                                 ("0.01", 0.065), ("2.5", 2.5)):
+                self.sup.OPEN_TIP_MAX_FLOP = ceiling
+                self.assertAlmostEqual(
+                    self.sup.channel_cost(10), 10 + fee + tip)
         finally:
             self.sup.OPEN_TIP_MAX_FLOP = orig
 

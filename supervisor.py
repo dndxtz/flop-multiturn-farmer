@@ -88,15 +88,15 @@ def parse_escrow_tiers_env(env):
             value = float(str(raw).strip())
         except ValueError:
             raise SystemExit(f"{name} must be a positive FLOP amount, got: {raw!r}")
-        if not 0 < value <= 10:
-            raise SystemExit(f"{name} must be >0 and <=10 FLOP, got: {raw!r}")
+        if not 0 < value <= 50:
+            raise SystemExit(f"{name} must be >0 and <=50 FLOP, got: {raw!r}")
         return value
     raw_tiers = env.get("FLOP_ESCROW_TIERS")
     if raw_tiers is not None and str(raw_tiers).strip() != "":
         parts = str(raw_tiers).split(",")
-        if len(parts) > 6 or any(part.strip() == "" for part in parts):
+        if len(parts) > 12 or any(part.strip() == "" for part in parts):
             raise SystemExit(
-                f"FLOP_ESCROW_TIERS must be 1-6 comma-separated numbers in ascending order, got: {raw_tiers!r}")
+                f"FLOP_ESCROW_TIERS must be 1-12 comma-separated numbers in ascending order, got: {raw_tiers!r}")
         tiers = tuple(_one(part, "FLOP_ESCROW_TIERS") for part in parts)
         if any(b <= a for a, b in zip(tiers, tiers[1:])):
             raise SystemExit(
@@ -124,8 +124,11 @@ def open_fee_estimate(m):
         return SIGNED_OFFER_FEE_EST
     return FORCE_OPEN_FEE_EST
 def channel_cost(escrow):
-    # Worst-path capital: escrow + signed-offer fee + tip.
-    return float(escrow) + SIGNED_OFFER_FEE_EST + float(OPEN_TIP_FLOP)
+    # Worst-path capital: escrow + signed-offer fee + tip. With the
+    # adaptive tip on, spend may pay up to OPEN_TIP_MAX_FLOP, so the
+    # reserve gate prices that ceiling, not the quiet-mempool base.
+    tip = max(float(OPEN_TIP_FLOP), float(OPEN_TIP_MAX_FLOP or 0))
+    return float(escrow) + SIGNED_OFFER_FEE_EST + tip
 MAX_TURNS_LIMIT = 256
 def parse_turns_env(env):
     """Adaptive turns: FLOP_TURNS is the ceiling, FLOP_MIN_TURNS the
@@ -198,10 +201,10 @@ def parse_open_transport_env(env):
     """Open era/tip for congested pools. Era 64/tip 0 died unincluded
     repeatedly at ~5k pending extrinsics (2026-12-24); era 256 + tip
     0.25 FLOP got a force-open included (block 232 of the era) and
-    mint-verified. Default tip is now 0.065: verified priority
-    ceilings at spec 1014058 are 0.041924 (forceOpen) and 0.057466
-    (signed/profiled offer), so 0.065 already saturates priority;
-    0.25 only overpaid. Tip is paid only on inclusion. Invalid values
+    mint-verified. Since spec 1014062 priority keeps rising with the
+    tip, so this is only the floor for a quiet pool; set
+    FLOP_OPEN_TIP_MAX_FLOP to let lib/auto-tip.mjs raise it under
+    congestion. Tip is paid only on inclusion. Invalid values
     refuse to start rather than silently signing a bad era/tip."""
     raw_era = str(env.get("FLOP_OPEN_ERA_PERIOD") or "0").strip() or "0"
     try:
@@ -302,10 +305,10 @@ def parse_min_planned_escrow_env(env):
         value = float(raw)
     except ValueError:
         raise SystemExit(
-            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..10, got: {raw!r}")
-    if not 0 <= value <= 10:
+            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..50, got: {raw!r}")
+    if not 0 <= value <= 50:
         raise SystemExit(
-            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..10, got: {raw!r}")
+            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..50, got: {raw!r}")
     return value
 
 
@@ -340,11 +343,11 @@ def parse_slot_escrow_targets_env(env, max_parallel, min_planned_escrow=0.0):
         except ValueError:
             raise SystemExit(
                 "FLOP_SLOT_ESCROW_TARGETS entries must be numbers "
-                f"0..10, got: {raw!r}")
-        if not 0 <= value <= 10:
+                f"0..50, got: {raw!r}")
+        if not 0 <= value <= 50:
             raise SystemExit(
                 "FLOP_SLOT_ESCROW_TARGETS entries must be numbers "
-                f"0..10, got: {raw!r}")
+                f"0..50, got: {raw!r}")
         if 0 < value < float(min_planned_escrow or 0):
             raise SystemExit(
                 "FLOP_SLOT_ESCROW_TARGETS positive entries must be "
@@ -492,6 +495,8 @@ READER_URLS = _env_list(
 FLOPMESH_MINERS_URL = str(
     os.environ.get("FLOP_FLOPMESH_MINERS_URL")
     or "https://flopmesh.com/api/miners?all=1")
+FAUCET_URL = str(os.environ.get("FLOP_FAUCET_URL")
+                 or "https://faucet.flop.network").rstrip("/")
 
 PROMPT_MODE = str(os.environ.get("FLOP_PROMPT_MODE") or "").lower()
 if PROMPT_MODE and PROMPT_MODE not in ("repeat", "natural"):
@@ -1413,11 +1418,57 @@ def claim_gate_decision(reason, bal, escrow, pending=False):
     return "run"
 
 READER_SETTLED_SPEND_SHARE = 0.85
-def refill_estimate(settled_since_last_claim, claimed_rolling_24h=0):
+# Rolling-24h refill cap per account. The faucet changes it (100 on
+# 2026-12-23, 10000 on 2026-12-31), so read it live; 100 is the
+# conservative fallback when /limits is unreadable.
+FAUCET_CAP_FALLBACK = 100.0
+FAUCET_CAP_TTL_SECONDS = 600
+FAUCET_CAP_RETRY_SECONDS = 60
+# /limits is edge-cached: a hit answers in ~0.1s, a miss can take over
+# 15s (live 2026-12-31). A second try usually lands on the fresh cache.
+FAUCET_CAP_ATTEMPTS = 2
+FAUCET_CAP_ATTEMPT_GAP_SECONDS = 3
+_faucet_cap_cache = {"at": None, "value": FAUCET_CAP_FALLBACK, "ttl": 0}
+_faucet_cap_lock = threading.Lock()
+
+def faucet_rolling_cap():
+    """Live faucet.agent.rolling24HourCapFlop from GET /limits
+    (read-only, no account data sent), or the fallback."""
+    import urllib.request
+    with _faucet_cap_lock:
+        at = _faucet_cap_cache["at"]
+        if at is not None and time.monotonic() - at < _faucet_cap_cache["ttl"]:
+            return _faucet_cap_cache["value"]
+        for attempt in range(1, FAUCET_CAP_ATTEMPTS + 1):
+            try:
+                req = urllib.request.Request(
+                    f"{FAUCET_URL}/limits",
+                    headers={"user-agent": "flop-supervisor/1.0"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    raw = json.load(r)["faucet"]["agent"]["rolling24HourCapFlop"]
+                value = None if isinstance(raw, bool) else _finite_nonnegative(raw)
+                if value is None:
+                    raise ValueError(f"invalid rolling24HourCapFlop {raw!r}")
+                ttl = FAUCET_CAP_TTL_SECONDS
+                break
+            except Exception as e:
+                if attempt < FAUCET_CAP_ATTEMPTS:
+                    time.sleep(FAUCET_CAP_ATTEMPT_GAP_SECONDS)
+                    continue
+                value, ttl = FAUCET_CAP_FALLBACK, FAUCET_CAP_RETRY_SECONDS
+                log(f"faucet /limits cap unreadable after {attempt} tries "
+                    f"({type(e).__name__}: {str(e)[:100]}); "
+                    f"using {value:.0f}/24h")
+        _faucet_cap_cache.update(at=time.monotonic(), value=value, ttl=ttl)
+        return value
+
+def refill_estimate(settled_since_last_claim, claimed_rolling_24h=0,
+                    cap_24h=FAUCET_CAP_FALLBACK):
     """Mirror of refillEstimate in lib/common.mjs. Faucet cycle
     (user 2026-12-23): claim, spend, settle, claim again. Refill =
     floor(2 x gross settled escrow since last claim), minimum 10,
-    capped 100 per rolling 24h. Reader inference-spend records
+    capped at cap_24h per rolling 24h (refill_state passes the
+    live faucet cap). Reader inference-spend records
     only the miner's 85% escrow share, so gross escrow is reader
     settled spend / 0.85. Proven live twice: reader delta 19.0485
     paid 44 (gross 22.410) and reader delta 18.020 paid 42 (gross
@@ -1428,7 +1479,7 @@ def refill_estimate(settled_since_last_claim, claimed_rolling_24h=0):
     vouchers mint in full per completed job and never decrease."""
     settled = float(settled_since_last_claim or 0)
     gross_settled_escrow = settled / READER_SETTLED_SPEND_SHARE
-    cap_left = max(0.0, 100.0 - float(claimed_rolling_24h or 0))
+    cap_left = max(0.0, float(cap_24h) - float(claimed_rolling_24h or 0))
     raw = int(2 * gross_settled_escrow + 1e-9)
     amount = 0 if settled < 0.425 else min(max(10, raw), cap_left)
     return {"eligible": settled >= 0.425 and cap_left > 0,
@@ -1607,7 +1658,8 @@ def refill_state(st=None, now=None):
     claimed24 = sum(float(c.get("amount") or 0)
                     for c in st.get("claimHistory") or []
                     if now - float(c.get("at") or 0) < 86400)
-    est = refill_estimate(max(0.0, total - float(baseline)), claimed24)
+    est = refill_estimate(max(0.0, total - float(baseline)), claimed24,
+                          cap_24h=faucet_rolling_cap())
     est["settledTotal"] = total
     est["baseline"] = float(baseline)
     est["claimedRolling24h"] = claimed24
@@ -2954,6 +3006,16 @@ def tier_offset_after_empty_scan(offset):
     """
     return 0
 
+def _split_miner_caps_stderr(stderr):
+    """(stage trace tail, other stderr) from lib/miner_caps.mjs."""
+    if isinstance(stderr, bytes):
+        # TimeoutExpired carries bytes even with text=True.
+        stderr = stderr.decode("utf-8", "replace")
+    lines = str(stderr or "").splitlines()
+    stages = [x for x in lines if x.startswith("[stage ")]
+    other = "\n".join(x for x in lines if not x.startswith("[stage "))
+    return " | ".join(x[:160] for x in stages[-4:]), other
+
 def _enrich_miner_caps(rows):
     """Verify calibration ACTIVE on-chain for every serving-gate
     candidate via lib/miner_caps.mjs (read-only, no passphrase),
@@ -2992,8 +3054,14 @@ def _enrich_miner_caps(rows):
             enriched = json.loads(r.stdout)
             if isinstance(enriched, list) and enriched:
                 return enriched
+        stages, other = _split_miner_caps_stderr(r.stderr)
         log(f"[miner-caps] warning: enrichment failed rc={r.returncode} "
-            f"stderr={str(r.stderr or '')[:160]!r}; rows unverified")
+            f"stderr={other[:160]!r}; stages: {stages or 'none'}; rows unverified")
+    except subprocess.TimeoutExpired as e:
+        stages, _ = _split_miner_caps_stderr(e.stderr)
+        log(f"[miner-caps] warning: enrichment unavailable "
+            f"(TimeoutExpired after {e.timeout}s; last stages: "
+            f"{stages or 'none'}); rows unverified")
     except Exception as e:
         log(f"[miner-caps] warning: enrichment unavailable "
             f"({type(e).__name__}: {str(e)[:160]}); rows unverified")
