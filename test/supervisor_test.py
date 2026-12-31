@@ -437,6 +437,27 @@ class SupervisorStateTest(unittest.TestCase):
             self.sup.log = original_log
         self.assertTrue(any("[miner-caps] warning" in x for x in logs))
 
+    def test_enrich_caps_timeout_logs_last_stage(self):
+        rows = [self._miner("mCandidate", 0.45, cap=648699, max_dur=3600)]
+        original_run, original_log = self.sup.subprocess.run, self.sup.log
+        logs = []
+        def hang(*a, **k):
+            raise self.sup.subprocess.TimeoutExpired(
+                a[0], k["timeout"],
+                stderr=b"noise\n[stage +5ms] verify ok\n"
+                       b"[stage +6ms] query caps+head start candidates=1\n")
+        try:
+            self.sup.subprocess.run = hang
+            self.sup.log = logs.append
+            self.assertIs(self.sup._enrich_miner_caps(rows), rows)
+        finally:
+            self.sup.subprocess.run = original_run
+            self.sup.log = original_log
+        self.assertEqual(len(logs), 1)
+        self.assertIn("TimeoutExpired after 90s", logs[0])
+        self.assertIn("query caps+head start candidates=1); rows", logs[0])
+        self.assertNotIn("noise", logs[0])
+
     def test_offer_failure_tier_escalation(self):
         nxt = self.sup.next_tier_offset
         tiers = (0.69, 0.96, 1.18)

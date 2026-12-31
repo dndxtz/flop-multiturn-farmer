@@ -15,7 +15,7 @@ import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
 } from '../lib/state.mjs';
 import { INITIAL_CONTEXT, PROMPTS, buildNaturalPrompt, estimateNaturalPromptTokens } from '../lib/dossier.mjs';
-import { enrichMinerCaps, minerCapCandidate } from '../lib/miner_caps.mjs';
+import { enrichMinerCaps, minerCapCandidate, stageLogger } from '../lib/miner_caps.mjs';
 
 test('dispatch-dead miner is banned in spend; offer log names source', () => {
   const spend = fs.readFileSync(new URL('../spend_multiturn.mjs', import.meta.url), 'utf8');
@@ -2316,4 +2316,11 @@ test('min-planned-escrow and escrow-target CLI flags allow up to 50 FLOP', () =>
   assert.equal(parseSpendArgs(['--escrow-target', '20']).escrowTarget, 20);
   assert.equal(parseSpendArgs(['--escrow-target', '50']).escrowTarget, 50);
   assert.equal(parseSpendArgs(['--escrow-target', '80']).escrowTarget, 50);
+});
+
+test('miner-caps stage trace keeps RPC hosts but drops paths and keys', () => {
+  const lines = [];
+  stageLogger((line) => lines.push(line))(
+    '[rpc] wss://user:pw@rpc.example/v1/SECRET?k=SECRET unavailable; next');
+  assert.match(lines[0], /^\[stage \+\d+ms\] \[rpc\] wss:\/\/rpc\.example unavailable; next\n$/);
 });

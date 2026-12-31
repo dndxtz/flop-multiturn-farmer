@@ -2954,6 +2954,16 @@ def tier_offset_after_empty_scan(offset):
     """
     return 0
 
+def _split_miner_caps_stderr(stderr):
+    """(stage trace tail, other stderr) from lib/miner_caps.mjs."""
+    if isinstance(stderr, bytes):
+        # TimeoutExpired carries bytes even with text=True.
+        stderr = stderr.decode("utf-8", "replace")
+    lines = str(stderr or "").splitlines()
+    stages = [x for x in lines if x.startswith("[stage ")]
+    other = "\n".join(x for x in lines if not x.startswith("[stage "))
+    return " | ".join(x[:160] for x in stages[-4:]), other
+
 def _enrich_miner_caps(rows):
     """Verify calibration ACTIVE on-chain for every serving-gate
     candidate via lib/miner_caps.mjs (read-only, no passphrase),
@@ -2992,8 +3002,14 @@ def _enrich_miner_caps(rows):
             enriched = json.loads(r.stdout)
             if isinstance(enriched, list) and enriched:
                 return enriched
+        stages, other = _split_miner_caps_stderr(r.stderr)
         log(f"[miner-caps] warning: enrichment failed rc={r.returncode} "
-            f"stderr={str(r.stderr or '')[:160]!r}; rows unverified")
+            f"stderr={other[:160]!r}; stages: {stages or 'none'}; rows unverified")
+    except subprocess.TimeoutExpired as e:
+        stages, _ = _split_miner_caps_stderr(e.stderr)
+        log(f"[miner-caps] warning: enrichment unavailable "
+            f"(TimeoutExpired after {e.timeout}s; last stages: "
+            f"{stages or 'none'}); rows unverified")
     except Exception as e:
         log(f"[miner-caps] warning: enrichment unavailable "
             f"({type(e).__name__}: {str(e)[:160]}); rows unverified")
