@@ -8,7 +8,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@flop-labs/sdk": "0.19.1",
+    "@flop-labs/sdk": "0.20.0",
     "@polkadot/keyring": "14.0.3",
     "@polkadot/util": "14.0.3",
     "@polkadot/util-crypto": "14.0.3"
