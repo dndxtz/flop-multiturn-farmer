@@ -2693,10 +2693,10 @@ class SupervisorStateTest(unittest.TestCase):
 
     def test_spend_timeout_covers_max_duration_plus_close(self):
         timeout = self.sup.spend_timeout_seconds
-        self.assertGreaterEqual(timeout(3600), 3600 + 3600)
-        self.assertGreaterEqual(timeout(14400), 14400 + 3600)
-        self.assertGreaterEqual(timeout(600), 5400)
-        self.assertGreaterEqual(timeout(0), 3600 + 3600)
+        self.assertEqual(timeout(3600), int(3600 * 2.5) + 3600)
+        self.assertEqual(timeout(14400), int(14400 * 2.5) + 3600)
+        self.assertEqual(timeout(600), 5400)
+        self.assertEqual(timeout(0), int(3600 * 2.5) + 3600)
         self.assertGreaterEqual(timeout(None), 5400)
         src = open(os.path.join(os.path.dirname(__file__), "..",
                                 "supervisor.py")).read()
@@ -2776,6 +2776,44 @@ class AuditHardeningTest(unittest.TestCase):
     def test_fresh_spend_failure_uses_actual_journal_state_class(self):
         self.assertEqual(self.sup.failure_class("spend terminal retired-cap0"), "retired-cap0")
         self.assertEqual(self.sup.failure_class("spend terminal expired-open"), "expired-open")
+
+
+    def test_parse_open_tip_max_env_and_forwarding(self):
+        self.assertEqual(self.sup.parse_open_tip_max_env({}), "")
+        self.assertEqual(self.sup.parse_open_tip_max_env({"FLOP_OPEN_TIP_MAX_FLOP": "  "}), "")
+        self.assertEqual(self.sup.parse_open_tip_max_env({"FLOP_OPEN_TIP_MAX_FLOP": "0"}), "0")
+        self.assertEqual(self.sup.parse_open_tip_max_env({"FLOP_OPEN_TIP_MAX_FLOP": "1.20"}), "1.2")
+        self.assertEqual(self.sup.parse_open_tip_max_env({"FLOP_RECOVER_TIP_MAX_FLOP": "5"}, "FLOP_RECOVER_TIP_MAX_FLOP"), "5")
+        for bad in ("-0.1", "5.01", "nan", "inf", "abc"):
+            with self.assertRaises(SystemExit):
+                self.sup.parse_open_tip_max_env({"FLOP_OPEN_TIP_MAX_FLOP": bad})
+
+        orig = self.sup.OPEN_TIP_MAX_FLOP
+        try:
+            self.sup.OPEN_TIP_MAX_FLOP = ""
+            self.assertNotIn("--open-tip-max-flop", self.sup.spend_args())
+            self.sup.OPEN_TIP_MAX_FLOP = "0"
+            self.assertNotIn("--open-tip-max-flop", self.sup.spend_args())
+            self.sup.OPEN_TIP_MAX_FLOP = "1.2"
+            args = self.sup.spend_args()
+            idx = args.index("--open-tip-max-flop")
+            self.assertEqual(args[idx + 1], "1.2")
+        finally:
+            self.sup.OPEN_TIP_MAX_FLOP = orig
+
+    def test_validate_strategy_config_checks_tip_max_envs(self):
+        env = dict(os.environ)
+        env.update({
+            "FLOP_OPEN_TIP_MAX_FLOP": "1.20",
+            "FLOP_RECOVER_TIP_MAX_FLOP": "1.00",
+        })
+        self.sup.validate_strategy_config(env)
+        bad_open = dict(env, FLOP_OPEN_TIP_MAX_FLOP="6")
+        with self.assertRaises(SystemExit):
+            self.sup.validate_strategy_config(bad_open)
+        bad_rec = dict(env, FLOP_RECOVER_TIP_MAX_FLOP="-0.5")
+        with self.assertRaises(SystemExit):
+            self.sup.validate_strategy_config(bad_rec)
 
 
 if __name__ == "__main__":

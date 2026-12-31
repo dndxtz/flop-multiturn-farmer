@@ -19,7 +19,7 @@ import {
   atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
   adaptiveTurnPlan, mergeSignedOffersBySource, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, readJsonStrict, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
 } from './lib/common.mjs';
-import { allowanceBudgetBlocks, allowanceDecision, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
+import { allowanceBudgetBlocks, allowanceDecision, allowanceWaitTimeoutMs, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
 import { gatherJournalEvidence, gatherPreflight, reconcileOpen } from './lib/reconcile.mjs';
 import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
 import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecision, retiredCap0Decision, retiredSessionDecision, terminalJournalRestoreState } from './lib/journal.mjs';
@@ -28,6 +28,7 @@ import { PROMPTS, buildRepeatPrompt, buildNaturalPrompt, estimateNaturalPromptTo
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
+import { resolveAdaptiveTip } from './lib/auto-tip.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
 import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision, hungLegExhaustedDecision } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
@@ -653,13 +654,21 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`);
     }
     const openApi = openHttpsApi || api;
+    const openTipDecision = await resolveAdaptiveTip({
+      api: openApi,
+      baseTipFlop: opts.openTipFlop || 0,
+      maxTipFlop: opts.openTipMaxFlop || 0,
+      targetCall: { section: 'computeChannel', method: openCall[0] },
+      log: (line) => console.log(`   ${line}`),
+    });
+    const effectiveOpenTipFlop = openTipDecision.tipFlop;
     const prepareOpen = () => {
       const [method, args] = openCall;
       return prepareMortalOpen({
         api: openApi, pair, method, args,
         assertFresh: assertFinalizedHeadFresh,
         eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
-        tipRaw: parseFlopToRaw(String(opts.openTipFlop || 0)),
+        tipRaw: parseFlopToRaw(String(effectiveOpenTipFlop)),
         // Signed-offer opens must die in the pool before the offer
         // itself expires: era 256 let tx 0xba391fdb... land 40
         // blocks past offer.expiry on 2026-12-29, reverting
@@ -709,7 +718,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       offerMaxTurns: signed ? signed.offer.maxTurns : forcePlan.maxTurns,
       openVia: signed ? 'offer' : 'force',
       openTransport: openHttpsApi ? 'https+main-rebroadcast' : 'main-rebroadcast',
-      openTipFlop: String(opts.openTipFlop || 0),
+      openTipFlop: String(effectiveOpenTipFlop),
       minTurns: opts.minTurns, maxTurns: opts.turns,
       seed: u8aToHex(seed), agentKey: u8aToHex(key.publicKey),
       txHash: prepared.txHash, accountNonce: String(prepared.accountNonce),
@@ -1369,6 +1378,7 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
         claimedMeasuredRoot: u8aToHex(claim.claimedMeasuredRoot),
         ...(normalizeTurnRecords(turnRecords, turnsOk, totalGn)
           ? { turnRecords } : {}),
+        turnsDone: true,
         at: new Date().toISOString(),
       },
     });
@@ -1399,14 +1409,16 @@ async function continueChannel(api, pair, target, opts, rt, identity, key, chann
   let lastKnownBlock = opened.openedAt;
   let lastLogAt = 0;
   let httpsFails = 0;
+  const allowanceWaitMaxMs = allowanceWaitTimeoutMs({ maxDuration: opened.maxDuration });
+  const allowanceWaitMaxMin = Math.round(allowanceWaitMaxMs / 60_000);
   const allowanceStart = Date.now();
   for (;;) {
-    if (Date.now() - allowanceStart > 60 * 60 * 1000) {
+    if (Date.now() - allowanceStart > allowanceWaitMaxMs) {
       // Never close before allowance is proven satisfied: the chain
       // rejects an early settle and the miner close then hangs into
       // retirement. Checkpoint is already journaled; resume retries
       // allowance/close without new escrow or turns.
-      throw new Error('allowance wait exceeded 60m without satisfaction — checkpoint preserved, resume will retry allowance/close (no early close)');
+      throw new Error(`allowance wait exceeded ${allowanceWaitMaxMin}m without satisfaction — checkpoint preserved, resume will retry allowance/close (no early close)`);
     }
     let snap;
     try {

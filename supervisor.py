@@ -219,6 +219,18 @@ def parse_open_transport_env(env):
         raise SystemExit(f"FLOP_OPEN_TIP_FLOP must be a number in 0..2, got: {raw_tip!r}")
     return era, (("%g" % tip) if raw_tip else "")
 OPEN_ERA_PERIOD, OPEN_TIP_FLOP = parse_open_transport_env(os.environ)
+def parse_open_tip_max_env(env, name="FLOP_OPEN_TIP_MAX_FLOP"):
+    raw = str(env.get(name) or "").strip()
+    if not raw:
+        return ""
+    try:
+        value = float(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number in 0..5, got: {raw!r}")
+    if not math.isfinite(value) or not 0 <= value <= 5:
+        raise SystemExit(f"{name} must be a number in 0..5, got: {raw!r}")
+    return "%g" % value
+OPEN_TIP_MAX_FLOP = parse_open_tip_max_env(os.environ)
 def parse_min_voucher_est_env(env):
     """First-pass voucher floor, default 0.20. Only when no
     candidate passes the core gate in the same scan does the
@@ -505,7 +517,7 @@ def spend_timeout_seconds(max_duration=None):
         duration = 0
     if duration < 1:
         duration = 3600
-    return max(5400, duration + 3600)
+    return max(5400, int(duration * 2.5) + 3600)
 MAX_FEE = float(os.environ.get("FLOP_MAX_FEE") or 0)
 GN_PER_TURN = int(os.environ.get("FLOP_GN_PER_TURN_REFERENCE") or 0)
 # Miner gate quality target: at least 16 turns of allowance potential.
@@ -528,6 +540,8 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--min-planned-escrow", str(MIN_PLANNED_ESCROW),
               "--open-era-period", str(OPEN_ERA_PERIOD),
               "--open-tip-flop", OPEN_TIP_FLOP]
+if OPEN_TIP_MAX_FLOP and float(OPEN_TIP_MAX_FLOP) > 0:
+    SPEND_ARGS.extend(["--open-tip-max-flop", OPEN_TIP_MAX_FLOP])
 # Parallel3 failure 2026-12-25: a 39-turn escrow-1.18 channel on a
 # 2400-block window had allowance satisfied with ~1236 blocks left,
 # then a hung close delivery + repeated machine restarts consumed
@@ -1035,6 +1049,24 @@ def metric(rec):
         with open(METRICS, "a") as f: f.write(json.dumps(rec) + "\n")
 
 def journal_path(slot): return f"{FLOP_DIR}/journal-w{slot}.json"
+def known_journal_slots():
+    """Return every slot index that may hold a live/orphan journal or
+    open-intent: at least 0..max(8, MAX_PARALLEL)-1, plus any higher
+    slot with an existing journal-w<N>.json or open-intent-w<N>.json."""
+    base = max(8, MAX_PARALLEL)
+    extras = set()
+    try:
+        for name in os.listdir(FLOP_DIR):
+            m = re.match(r"^(?:journal|open-intent)-w(\d+)\.json$", name)
+            if m:
+                idx = int(m.group(1))
+                if idx >= base:
+                    extras.add(idx)
+    except Exception:
+        pass
+    if not extras:
+        return range(base)
+    return list(range(base)) + sorted(extras)
 def journal_pending(slot):
     # slot 0 also honors the legacy open-journal.json
     paths = [journal_path(slot)] + ([f"{FLOP_DIR}/open-journal.json"] if slot == 0 else [])
@@ -3066,6 +3098,8 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             str(SLOT_ESCROW_TARGET_MIN_FINISH_TIER),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
+    if OPEN_TIP_MAX_FLOP and float(OPEN_TIP_MAX_FLOP) > 0:
+        args.extend(["--open-tip-max-flop", OPEN_TIP_MAX_FLOP])
     args.extend(["--open-mode", OPEN_MODE])
     return args
 def journal_escrow(slot):
@@ -3698,7 +3732,7 @@ def other_slot_open_pending(slot):
     Scan every configured slot (MAX_PARALLEL may exceed the
     historical eight) and keep covering the first eight slots, so
     an orphan from a wider earlier configuration stays visible."""
-    for s2 in range(max(8, MAX_PARALLEL)):
+    for s2 in known_journal_slots():
         if s2 == slot:
             continue
         state, channel_id = journal_state(s2)
@@ -4023,7 +4057,7 @@ def reserved_miners_operators(slot, rows=None, external=None, current_block=None
     external_slots = {p.get("slot") for p in external}
     # Same coverage as other_slot_open_pending: every configured
     # slot, plus the first eight for orphans from a wider config.
-    for s2 in range(max(8, MAX_PARALLEL)):
+    for s2 in known_journal_slots():
         if s2 == slot:
             continue
         j = journal_record(s2)
@@ -4403,7 +4437,7 @@ def local_recover_channel_ids(exclude_channel_ids=(), max_metrics=50):
         if re.match(r"^0x[0-9a-f]{64}$", low):
             seen.add(low)
             found.append(s)
-    for s in range(max(8, MAX_PARALLEL)):
+    for s in known_journal_slots():
         j = journal_record(s)
         if not j or not j.get("channelId"):
             continue
@@ -4436,7 +4470,7 @@ def reconcile_inactive_prepared_journals():
     (>= MAX_PARALLEL or in SKIP_SLOTS) using --resume-only so they
     cannot deadlock active slots and auto-recover forever."""
     reconciled = []
-    for s in range(max(8, MAX_PARALLEL)):
+    for s in known_journal_slots():
         if s < MAX_PARALLEL and s not in SKIP_SLOTS:
             continue
         state, channel_id = journal_state(s)
@@ -4491,7 +4525,7 @@ def auto_recover_once(runner=None, lock=None, pending_check=None):
             # intent whose journal is already confirmed is a live
             # channel in turns/allowance/close, not an open race.
             intent_slot = next(
-                (s for s in range(max(8, MAX_PARALLEL))
+                (s for s in known_journal_slots()
                  if open_intent_blocks_auto_recover(s)), None)
             if intent_slot is not None:
                 log("[auto-recover] skip: open intent "
@@ -5181,6 +5215,8 @@ def validate_strategy_config(env=None):
         invalid.append("FLOP_ESCROW_TIERS")
     # Optional knob: validated when present, default 12 otherwise.
     parse_serving_max_queue_env(env)
+    parse_open_tip_max_env(env, "FLOP_OPEN_TIP_MAX_FLOP")
+    parse_open_tip_max_env(env, "FLOP_RECOVER_TIP_MAX_FLOP")
     if parsed.get("FLOP_MIN_TURNS", 0) > parsed.get("FLOP_TURNS", 0):
         invalid.append("FLOP_MIN_TURNS")
     if parsed.get("FLOP_MIN_DURATION", 0) > parsed.get("FLOP_MAX_DURATION", 0):

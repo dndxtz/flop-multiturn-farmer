@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   preflightDecision, extractTxHash, reconcileDecision, circuitBreakerDecision,
-  stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate, pendingChannelDecision, recentOpenChannelCount,
+  allowanceWaitTimeoutMs, stageRetryDecision, channelAffordable, DEFAULT_MAX_DURATION_SECONDS, spendBalanceGate, pendingChannelDecision, recentOpenChannelCount,
 } from '../lib/guard.mjs';
 import { getConfig, resolveSessionTimeoutMs } from '../lib/common.mjs';
 import { extractChannelOpenEvent, parseReaderTxLookup, scanTxHttps, txScanRange } from '../lib/reconcile.mjs';
@@ -740,4 +740,22 @@ test('scanTxHttps parallel fallback: errors make unknown, all checked makes not_
   assert.equal(empty.totalBlocks, 0);
   assert.equal(empty.checkedBlocks, 0);
   assert.match(empty.error, /empty scan range/);
+});
+
+
+test('allowanceWaitTimeoutMs scales with maxDuration at 2.5s/block + 10m grace', () => {
+  const MIN = 60 * 1000;
+  assert.equal(allowanceWaitTimeoutMs({ maxDuration: 3600n }), 160 * MIN);
+  assert.equal(allowanceWaitTimeoutMs({ maxDuration: 2400 }), 110 * MIN);
+  assert.equal(allowanceWaitTimeoutMs({ maxDuration: 600 }), 60 * MIN);
+  assert.equal(allowanceWaitTimeoutMs({ maxDuration: 0 }), 60 * MIN);
+  assert.equal(allowanceWaitTimeoutMs({}), 60 * MIN);
+  assert.equal(allowanceWaitTimeoutMs({ maxDuration: 10000 }), 240 * MIN);
+
+  const spendSrc = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'spend_multiturn.mjs'),
+    'utf8',
+  );
+  assert.equal(spendSrc.includes('allowanceStart > 60 * 60 * 1000'), false);
+  assert.equal(spendSrc.includes('allowanceWaitTimeoutMs({ maxDuration: opened.maxDuration })'), true);
 });
