@@ -201,10 +201,10 @@ def parse_open_transport_env(env):
     """Open era/tip for congested pools. Era 64/tip 0 died unincluded
     repeatedly at ~5k pending extrinsics (2026-12-24); era 256 + tip
     0.25 FLOP got a force-open included (block 232 of the era) and
-    mint-verified. Default tip is now 0.065: verified priority
-    ceilings at spec 1014058 are 0.041924 (forceOpen) and 0.057466
-    (signed/profiled offer), so 0.065 already saturates priority;
-    0.25 only overpaid. Tip is paid only on inclusion. Invalid values
+    mint-verified. Since spec 1014062 priority keeps rising with the
+    tip, so this is only the floor for a quiet pool; set
+    FLOP_OPEN_TIP_MAX_FLOP to let lib/auto-tip.mjs raise it under
+    congestion. Tip is paid only on inclusion. Invalid values
     refuse to start rather than silently signing a bad era/tip."""
     raw_era = str(env.get("FLOP_OPEN_ERA_PERIOD") or "0").strip() or "0"
     try:
