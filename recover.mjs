@@ -20,6 +20,7 @@ import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
 import { recoverTipRaw, resolveAdaptiveTip } from './lib/auto-tip.mjs';
 import { channelStateName, finalizeDecision, settlingChallengeEnd } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
+import { listUnresolvedChannels } from './lib/recover-channels.mjs';
 import {
   RECOVER_STATUS_WAIT_MS, RECOVER_WAIT_CEILING_MS,
   canStartAnotherRecoverTx, mortalEraPeriod, recoverWaitBudgetMs,
@@ -124,20 +125,12 @@ if (argv.includes('-h') || argv.includes('--help')) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const ACTIVE_READER_STATUSES = new Set(['open', 'pending_ack', 'pendingack', 'settling']);
-
 async function openChannels(agent) {
-  for (let i = 1; i <= 5; i++) {
-    try {
-      const reader = READERS[(i - 1) % READERS.length];
-      const r = await fetch(`${reader}/api/compute-channels?agent=${agent}`, { headers: { 'user-agent': 'flop-recover-standalone/1.0' }, signal: AbortSignal.timeout(20_000) });
-      const j = await r.json();
-      if (!Array.isArray(j.data)) throw new Error('unexpected reader response');
-      return j.data.filter((c) => ACTIVE_READER_STATUSES.has(String(c?.status || '').toLowerCase()));
-    } catch (e) {
-      console.log(`   reader ${i}/5 failed (${String(e.message).slice(0, 60)})...`);
-      await sleep(5000);
-    }
+  const { channels, pages, complete } = await listUnresolvedChannels(agent, READERS);
+  if (complete) return channels;
+  if (pages > 0) {
+    console.log(`   channel list incomplete (${pages} page(s) read); older channels wait for the next sweep`);
+    return channels;
   }
   if (EXTRA_CHANNELS.length > 0) {
     console.log('   reader unreachable; continuing with explicit --channel ids only');
