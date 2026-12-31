@@ -2833,6 +2833,18 @@ class AuditHardeningTest(unittest.TestCase):
         finally:
             self.sup.OPEN_TIP_MAX_FLOP = orig
 
+    def test_channel_cost_prices_adaptive_tip_ceiling(self):
+        orig = self.sup.OPEN_TIP_MAX_FLOP
+        fee = self.sup.SIGNED_OFFER_FEE_EST
+        try:
+            for ceiling, tip in (("", 0.065), ("0", 0.065),
+                                 ("0.01", 0.065), ("2.5", 2.5)):
+                self.sup.OPEN_TIP_MAX_FLOP = ceiling
+                self.assertAlmostEqual(
+                    self.sup.channel_cost(10), 10 + fee + tip)
+        finally:
+            self.sup.OPEN_TIP_MAX_FLOP = orig
+
     def test_validate_strategy_config_checks_tip_max_envs(self):
         env = dict(os.environ)
         env.update({

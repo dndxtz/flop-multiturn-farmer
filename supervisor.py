@@ -124,8 +124,11 @@ def open_fee_estimate(m):
         return SIGNED_OFFER_FEE_EST
     return FORCE_OPEN_FEE_EST
 def channel_cost(escrow):
-    # Worst-path capital: escrow + signed-offer fee + tip.
-    return float(escrow) + SIGNED_OFFER_FEE_EST + float(OPEN_TIP_FLOP)
+    # Worst-path capital: escrow + signed-offer fee + tip. With the
+    # adaptive tip on, spend may pay up to OPEN_TIP_MAX_FLOP, so the
+    # reserve gate prices that ceiling, not the quiet-mempool base.
+    tip = max(float(OPEN_TIP_FLOP), float(OPEN_TIP_MAX_FLOP or 0))
+    return float(escrow) + SIGNED_OFFER_FEE_EST + tip
 MAX_TURNS_LIMIT = 256
 def parse_turns_env(env):
     """Adaptive turns: FLOP_TURNS is the ceiling, FLOP_MIN_TURNS the

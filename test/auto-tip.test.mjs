@@ -4,7 +4,9 @@ import {
   extractSignedExtrinsicTipFlop,
   computeAdaptiveTip,
   resolveAdaptiveTip,
+  recoverTipRaw,
 } from '../lib/auto-tip.mjs';
+import { parseFlopToRaw, recoverDecision } from '../lib/common.mjs';
 
 // Helper to encode unsigned BigInt in SCALE compact format for tests.
 function encodeCompact(n) {
@@ -272,4 +274,28 @@ test('resolveAdaptiveTip makes 0 RPC calls when disabled, adapts when enabled, a
   assert.equal(fallbackCalls, 2);
   assert.equal(foTimeoutRes.mode, 'adaptive');
   assert.equal(foTimeoutRes.tipFlop, 0.535);
+});
+
+test('recoverTipRaw keeps small-escrow refunds eligible during congestion', () => {
+  const raw = (v) => parseFlopToRaw(v);
+  const pick = (escrow, fee, force = false) => recoverTipRaw({
+    adaptiveTipRaw: raw('1.5'), baseTipRaw: raw('0.07'),
+    feeRaw: raw(fee), escrowRaw: raw(escrow), force,
+  });
+  const decide = (escrow, fee, tip) => recoverDecision({
+    isOpen: true, age: 5000, maxDur: 3600,
+    escrowRaw: raw(escrow), feeRaw: raw(fee) + tip,
+  }).action;
+
+  // The sweep-wide tip alone would skip this refund.
+  assert.equal(decide('1.18', '0.5', raw('1.5')), 'skip');
+  assert.equal(pick('1.18', '0.5'), raw('0.07'));
+  assert.equal(decide('1.18', '0.5', pick('1.18', '0.5')), 'refund');
+  // Large escrow keeps the adaptive tip; equality counts as a loss.
+  assert.equal(pick('6', '0.5'), raw('1.5'));
+  assert.equal(pick('2', '0.5'), raw('0.07'));
+  // Unprofitable even at the base tip: still skipped.
+  assert.equal(decide('0.5', '0.5', pick('0.5', '0.5')), 'skip');
+  // --force bypasses anti-loss, so it keeps the tip meant to land.
+  assert.equal(pick('1.18', '0.5', true), raw('1.5'));
 });
