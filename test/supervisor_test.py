@@ -631,6 +631,8 @@ class SupervisorStateTest(unittest.TestCase):
         reply = {}
         def fake_urlopen(req, timeout=None):
             calls.append(req.full_url)
+            if reply.pop("fail_once", False):
+                raise TimeoutError("The read operation timed out")
             if isinstance(reply["body"], Exception):
                 raise reply["body"]
             return io.BytesIO(json.dumps(reply["body"]).encode())
@@ -642,6 +644,8 @@ class SupervisorStateTest(unittest.TestCase):
             return sup.faucet_rolling_cap()
         saved = (urllib.request.urlopen, sup.log, sup.settled_spend_total,
                  sup.reconcile_finalized_claim)
+        gap = sup.FAUCET_CAP_ATTEMPT_GAP_SECONDS
+        sup.FAUCET_CAP_ATTEMPT_GAP_SECONDS = 0
         logs = []
         try:
             urllib.request.urlopen = fake_urlopen
@@ -652,6 +656,11 @@ class SupervisorStateTest(unittest.TestCase):
             count = len(calls)
             self.assertEqual(sup.faucet_rolling_cap(), 10000)
             self.assertEqual(len(calls), count)
+            self.assertEqual(logs, [])
+            # A slow cache miss is retried before falling back.
+            reply["fail_once"] = True
+            self.assertEqual(fresh(limits(10000)), 10000)
+            self.assertEqual(len(calls), count + 2)
             self.assertEqual(logs, [])
             # A zero cap is a real answer: claim nothing.
             self.assertEqual(fresh(limits(0)), 0)
@@ -674,6 +683,7 @@ class SupervisorStateTest(unittest.TestCase):
         finally:
             (urllib.request.urlopen, sup.log, sup.settled_spend_total,
              sup.reconcile_finalized_claim) = saved
+            sup.FAUCET_CAP_ATTEMPT_GAP_SECONDS = gap
             sup._faucet_cap_cache.update(at=None, value=100.0, ttl=0)
 
     def test_finish_tier_and_refill_estimate(self):

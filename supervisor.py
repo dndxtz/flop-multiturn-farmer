@@ -1424,6 +1424,10 @@ READER_SETTLED_SPEND_SHARE = 0.85
 FAUCET_CAP_FALLBACK = 100.0
 FAUCET_CAP_TTL_SECONDS = 600
 FAUCET_CAP_RETRY_SECONDS = 60
+# /limits is edge-cached: a hit answers in ~0.1s, a miss can take over
+# 15s (live 2026-12-31). A second try usually lands on the fresh cache.
+FAUCET_CAP_ATTEMPTS = 2
+FAUCET_CAP_ATTEMPT_GAP_SECONDS = 3
 _faucet_cap_cache = {"at": None, "value": FAUCET_CAP_FALLBACK, "ttl": 0}
 _faucet_cap_lock = threading.Lock()
 
@@ -1435,20 +1439,26 @@ def faucet_rolling_cap():
         at = _faucet_cap_cache["at"]
         if at is not None and time.monotonic() - at < _faucet_cap_cache["ttl"]:
             return _faucet_cap_cache["value"]
-        try:
-            req = urllib.request.Request(
-                f"{FAUCET_URL}/limits",
-                headers={"user-agent": "flop-supervisor/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                raw = json.load(r)["faucet"]["agent"]["rolling24HourCapFlop"]
-            value = None if isinstance(raw, bool) else _finite_nonnegative(raw)
-            if value is None:
-                raise ValueError(f"invalid rolling24HourCapFlop {raw!r}")
-            ttl = FAUCET_CAP_TTL_SECONDS
-        except Exception as e:
-            value, ttl = FAUCET_CAP_FALLBACK, FAUCET_CAP_RETRY_SECONDS
-            log(f"faucet /limits cap unreadable ({type(e).__name__}: "
-                f"{str(e)[:100]}); using {value:.0f}/24h")
+        for attempt in range(1, FAUCET_CAP_ATTEMPTS + 1):
+            try:
+                req = urllib.request.Request(
+                    f"{FAUCET_URL}/limits",
+                    headers={"user-agent": "flop-supervisor/1.0"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    raw = json.load(r)["faucet"]["agent"]["rolling24HourCapFlop"]
+                value = None if isinstance(raw, bool) else _finite_nonnegative(raw)
+                if value is None:
+                    raise ValueError(f"invalid rolling24HourCapFlop {raw!r}")
+                ttl = FAUCET_CAP_TTL_SECONDS
+                break
+            except Exception as e:
+                if attempt < FAUCET_CAP_ATTEMPTS:
+                    time.sleep(FAUCET_CAP_ATTEMPT_GAP_SECONDS)
+                    continue
+                value, ttl = FAUCET_CAP_FALLBACK, FAUCET_CAP_RETRY_SECONDS
+                log(f"faucet /limits cap unreadable after {attempt} tries "
+                    f"({type(e).__name__}: {str(e)[:100]}); "
+                    f"using {value:.0f}/24h")
         _faucet_cap_cache.update(at=time.monotonic(), value=value, ttl=ttl)
         return value
 
