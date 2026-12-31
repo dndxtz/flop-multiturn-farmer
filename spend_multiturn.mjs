@@ -656,6 +656,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     const openApi = openHttpsApi || api;
     const openTipDecision = await resolveAdaptiveTip({
       api: openApi,
+      fallbackApis: openHttpsApi && api && api !== openHttpsApi ? [api] : [],
       baseTipFlop: opts.openTipFlop || 0,
       maxTipFlop: opts.openTipMaxFlop || 0,
       targetCall: { section: 'computeChannel', method: openCall[0] },

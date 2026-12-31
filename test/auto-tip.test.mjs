@@ -139,27 +139,27 @@ test('computeAdaptiveTip static/disabled, quiet mempool, same-call vs all pool, 
   assert.equal(quiet.tipFlop, 0.065);
   assert.equal(quiet.pendingTotal, 24);
 
-  // Same-call pool (>= 10 matching targetCall) takes precedence over noisy other calls
-  const sameCallPending = [
-    ...Array.from({ length: 20 }, () => ({ tipFlop: 2.0, section: 'balances', method: 'transferKeepAlive' })),
-    ...Array.from({ length: 12 }, (_, i) => ({
-      tipFlop: Number((0.10 + i * 0.02).toFixed(4)), // 0.10 .. 0.32 (12 items; desc[min(14,11)] = 0.10)
+  // Always ranks against full signed mempool (poolScope === 'all') even when >= 10 low-tip calls match targetCall
+  const fullPoolPending = [
+    ...Array.from({ length: 20 }, () => ({ tipFlop: 0.6, section: 'computeChannel', method: 'forceOpen' })),
+    ...Array.from({ length: 15 }, () => ({
+      tipFlop: 0.05,
       section: 'computeChannel',
-      method: 'forceOpen',
+      method: 'openChannelWithProfiledOffer',
     })),
   ];
-  const sameRes = computeAdaptiveTip({
-    pending: sameCallPending,
+  const fullRes = computeAdaptiveTip({
+    pending: fullPoolPending,
     baseTipFlop: 0.065,
     maxTipFlop: 1.2,
-    targetCall: { section: 'computeChannel', method: 'forceOpen' },
+    targetCall: { section: 'computeChannel', method: 'openChannelWithProfiledOffer' },
   });
-  assert.equal(sameRes.poolScope, 'same-call');
-  assert.equal(sameRes.poolSize, 12);
-  assert.equal(sameRes.refTipFlop, 0.1);
-  // ceil((0.1 * 1.05 + 0.01) * 10000) / 10000 = 0.115
-  assert.equal(sameRes.tipFlop, 0.115);
-  assert.equal(sameRes.mode, 'adaptive');
+  assert.equal(fullRes.poolScope, 'all');
+  assert.equal(fullRes.poolSize, 35);
+  assert.equal(fullRes.refTipFlop, 0.6);
+  // ceil((0.6 * 1.05 + 0.01) * 10000) / 10000 = 0.64 (does NOT underbid at 0.065!)
+  assert.equal(fullRes.tipFlop, 0.64);
+  assert.equal(fullRes.mode, 'adaptive');
 
   // Fewer than 10 matching targetCall falls back to all signed pending
   const mixedPending = [
@@ -235,4 +235,41 @@ test('resolveAdaptiveTip makes 0 RPC calls when disabled, adapts when enabled, a
   const toRes = await resolveAdaptiveTip({ api: slowApi, baseTipFlop: 0.07, maxTipFlop: 1.0, timeoutMs: 25, log: () => {} });
   assert.equal(toRes.mode, 'fallback-error');
   assert.equal(toRes.tipFlop, 0.07);
+
+  // Primary RPC fails/times out -> failover to fallbackApis[0] returns adaptive tip
+  let fallbackCalls = 0;
+  const healthyFallback = {
+    rpc: {
+      author: {
+        pendingExtrinsics: async () => {
+          fallbackCalls += 1;
+          return Array.from({ length: 30 }, () => ({ tipFlop: 0.5, section: 'computeChannel', method: 'forceOpen' }));
+        },
+      },
+    },
+  };
+  const foErrRes = await resolveAdaptiveTip({
+    api: errApi,
+    fallbackApis: [healthyFallback],
+    baseTipFlop: 0.065,
+    maxTipFlop: 1.2,
+    timeoutMs: 25,
+    log: () => {},
+  });
+  assert.equal(fallbackCalls, 1);
+  assert.equal(foErrRes.mode, 'adaptive');
+  assert.equal(foErrRes.poolScope, 'all');
+  assert.equal(foErrRes.tipFlop, 0.535);
+
+  const foTimeoutRes = await resolveAdaptiveTip({
+    api: slowApi,
+    fallbackApis: [healthyFallback],
+    baseTipFlop: 0.065,
+    maxTipFlop: 1.2,
+    timeoutMs: 25,
+    log: () => {},
+  });
+  assert.equal(fallbackCalls, 2);
+  assert.equal(foTimeoutRes.mode, 'adaptive');
+  assert.equal(foTimeoutRes.tipFlop, 0.535);
 });
