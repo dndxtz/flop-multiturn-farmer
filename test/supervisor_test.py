@@ -623,6 +623,59 @@ class SupervisorStateTest(unittest.TestCase):
         own = self._miner("mOwn", 0.55); own["miner"] = self.sup.ADDR
         self.assertFalse(gate(own, 0.8))  # third-party only
 
+    def test_refill_cap_comes_from_live_faucet_limits(self):
+        import io
+        import urllib.request
+        sup = self.sup
+        calls = []
+        reply = {}
+        def fake_urlopen(req, timeout=None):
+            calls.append(req.full_url)
+            if isinstance(reply["body"], Exception):
+                raise reply["body"]
+            return io.BytesIO(json.dumps(reply["body"]).encode())
+        def limits(cap):
+            return {"faucet": {"agent": {"rolling24HourCapFlop": cap}}}
+        def fresh(body):
+            reply["body"] = body
+            sup._faucet_cap_cache.update(at=None, value=100.0, ttl=0)
+            return sup.faucet_rolling_cap()
+        saved = (urllib.request.urlopen, sup.log, sup.settled_spend_total,
+                 sup.reconcile_finalized_claim)
+        logs = []
+        try:
+            urllib.request.urlopen = fake_urlopen
+            sup.log = logs.append
+            self.assertEqual(fresh(limits(10000)), 10000)
+            self.assertTrue(calls[-1].endswith("/limits"))
+            # Cached: a second read inside the TTL sends nothing.
+            count = len(calls)
+            self.assertEqual(sup.faucet_rolling_cap(), 10000)
+            self.assertEqual(len(calls), count)
+            self.assertEqual(logs, [])
+            # A zero cap is a real answer: claim nothing.
+            self.assertEqual(fresh(limits(0)), 0)
+            for bad in (OSError("down"), {}, [], limits(None), limits("x"),
+                        limits(True), limits(-5), limits(float("nan"))):
+                self.assertEqual(fresh(bad), 100, bad)
+            self.assertEqual(len(logs), 8)
+
+            # Live case 2026-12-31: 192 claimed, 62.9 settled since.
+            sup.settled_spend_total = lambda: 298.248
+            sup.reconcile_finalized_claim = lambda st: st
+            st = {"settledTotalAtLastClaim": 235.348,
+                  "claimHistory": [{"at": 1000.0, "amount": 192.0}]}
+            fresh(limits(10000))
+            est = sup.refill_state(st, now=2000.0)
+            self.assertEqual(est["amount"], 148)
+            self.assertEqual(est["capLeft"], 9808)
+            fresh(OSError("down"))
+            self.assertEqual(sup.refill_state(st, now=2000.0)["amount"], 0)
+        finally:
+            (urllib.request.urlopen, sup.log, sup.settled_spend_total,
+             sup.reconcile_finalized_claim) = saved
+            sup._faucet_cap_cache.update(at=None, value=100.0, ttl=0)
+
     def test_finish_tier_and_refill_estimate(self):
         outcomes = {"miners": {"5Signer": {"coopSettles": 2}},
                     "operators": {"op-proven": {"coopSettles": 3}}}

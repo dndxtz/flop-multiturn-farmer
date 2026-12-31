@@ -495,6 +495,8 @@ READER_URLS = _env_list(
 FLOPMESH_MINERS_URL = str(
     os.environ.get("FLOP_FLOPMESH_MINERS_URL")
     or "https://flopmesh.com/api/miners?all=1")
+FAUCET_URL = str(os.environ.get("FLOP_FAUCET_URL")
+                 or "https://faucet.flop.network").rstrip("/")
 
 PROMPT_MODE = str(os.environ.get("FLOP_PROMPT_MODE") or "").lower()
 if PROMPT_MODE and PROMPT_MODE not in ("repeat", "natural"):
@@ -1416,11 +1418,47 @@ def claim_gate_decision(reason, bal, escrow, pending=False):
     return "run"
 
 READER_SETTLED_SPEND_SHARE = 0.85
-def refill_estimate(settled_since_last_claim, claimed_rolling_24h=0):
+# Rolling-24h refill cap per account. The faucet changes it (100 on
+# 2026-12-23, 10000 on 2026-12-31), so read it live; 100 is the
+# conservative fallback when /limits is unreadable.
+FAUCET_CAP_FALLBACK = 100.0
+FAUCET_CAP_TTL_SECONDS = 600
+FAUCET_CAP_RETRY_SECONDS = 60
+_faucet_cap_cache = {"at": None, "value": FAUCET_CAP_FALLBACK, "ttl": 0}
+_faucet_cap_lock = threading.Lock()
+
+def faucet_rolling_cap():
+    """Live faucet.agent.rolling24HourCapFlop from GET /limits
+    (read-only, no account data sent), or the fallback."""
+    import urllib.request
+    with _faucet_cap_lock:
+        at = _faucet_cap_cache["at"]
+        if at is not None and time.monotonic() - at < _faucet_cap_cache["ttl"]:
+            return _faucet_cap_cache["value"]
+        try:
+            req = urllib.request.Request(
+                f"{FAUCET_URL}/limits",
+                headers={"user-agent": "flop-supervisor/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw = json.load(r)["faucet"]["agent"]["rolling24HourCapFlop"]
+            value = None if isinstance(raw, bool) else _finite_nonnegative(raw)
+            if value is None:
+                raise ValueError(f"invalid rolling24HourCapFlop {raw!r}")
+            ttl = FAUCET_CAP_TTL_SECONDS
+        except Exception as e:
+            value, ttl = FAUCET_CAP_FALLBACK, FAUCET_CAP_RETRY_SECONDS
+            log(f"faucet /limits cap unreadable ({type(e).__name__}: "
+                f"{str(e)[:100]}); using {value:.0f}/24h")
+        _faucet_cap_cache.update(at=time.monotonic(), value=value, ttl=ttl)
+        return value
+
+def refill_estimate(settled_since_last_claim, claimed_rolling_24h=0,
+                    cap_24h=FAUCET_CAP_FALLBACK):
     """Mirror of refillEstimate in lib/common.mjs. Faucet cycle
     (user 2026-12-23): claim, spend, settle, claim again. Refill =
     floor(2 x gross settled escrow since last claim), minimum 10,
-    capped 100 per rolling 24h. Reader inference-spend records
+    capped at cap_24h per rolling 24h (refill_state passes the
+    live faucet cap). Reader inference-spend records
     only the miner's 85% escrow share, so gross escrow is reader
     settled spend / 0.85. Proven live twice: reader delta 19.0485
     paid 44 (gross 22.410) and reader delta 18.020 paid 42 (gross
@@ -1431,7 +1469,7 @@ def refill_estimate(settled_since_last_claim, claimed_rolling_24h=0):
     vouchers mint in full per completed job and never decrease."""
     settled = float(settled_since_last_claim or 0)
     gross_settled_escrow = settled / READER_SETTLED_SPEND_SHARE
-    cap_left = max(0.0, 100.0 - float(claimed_rolling_24h or 0))
+    cap_left = max(0.0, float(cap_24h) - float(claimed_rolling_24h or 0))
     raw = int(2 * gross_settled_escrow + 1e-9)
     amount = 0 if settled < 0.425 else min(max(10, raw), cap_left)
     return {"eligible": settled >= 0.425 and cap_left > 0,
@@ -1610,7 +1648,8 @@ def refill_state(st=None, now=None):
     claimed24 = sum(float(c.get("amount") or 0)
                     for c in st.get("claimHistory") or []
                     if now - float(c.get("at") or 0) < 86400)
-    est = refill_estimate(max(0.0, total - float(baseline)), claimed24)
+    est = refill_estimate(max(0.0, total - float(baseline)), claimed24,
+                          cap_24h=faucet_rolling_cap())
     est["settledTotal"] = total
     est["baseline"] = float(baseline)
     est["claimedRolling24h"] = claimed24
