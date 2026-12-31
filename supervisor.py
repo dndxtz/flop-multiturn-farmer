@@ -88,15 +88,15 @@ def parse_escrow_tiers_env(env):
             value = float(str(raw).strip())
         except ValueError:
             raise SystemExit(f"{name} must be a positive FLOP amount, got: {raw!r}")
-        if not 0 < value <= 10:
-            raise SystemExit(f"{name} must be >0 and <=10 FLOP, got: {raw!r}")
+        if not 0 < value <= 50:
+            raise SystemExit(f"{name} must be >0 and <=50 FLOP, got: {raw!r}")
         return value
     raw_tiers = env.get("FLOP_ESCROW_TIERS")
     if raw_tiers is not None and str(raw_tiers).strip() != "":
         parts = str(raw_tiers).split(",")
-        if len(parts) > 6 or any(part.strip() == "" for part in parts):
+        if len(parts) > 12 or any(part.strip() == "" for part in parts):
             raise SystemExit(
-                f"FLOP_ESCROW_TIERS must be 1-6 comma-separated numbers in ascending order, got: {raw_tiers!r}")
+                f"FLOP_ESCROW_TIERS must be 1-12 comma-separated numbers in ascending order, got: {raw_tiers!r}")
         tiers = tuple(_one(part, "FLOP_ESCROW_TIERS") for part in parts)
         if any(b <= a for a, b in zip(tiers, tiers[1:])):
             raise SystemExit(
@@ -302,10 +302,10 @@ def parse_min_planned_escrow_env(env):
         value = float(raw)
     except ValueError:
         raise SystemExit(
-            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..10, got: {raw!r}")
-    if not 0 <= value <= 10:
+            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..50, got: {raw!r}")
+    if not 0 <= value <= 50:
         raise SystemExit(
-            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..10, got: {raw!r}")
+            f"FLOP_MIN_PLANNED_ESCROW must be a number 0..50, got: {raw!r}")
     return value
 
 
@@ -340,11 +340,11 @@ def parse_slot_escrow_targets_env(env, max_parallel, min_planned_escrow=0.0):
         except ValueError:
             raise SystemExit(
                 "FLOP_SLOT_ESCROW_TARGETS entries must be numbers "
-                f"0..10, got: {raw!r}")
-        if not 0 <= value <= 10:
+                f"0..50, got: {raw!r}")
+        if not 0 <= value <= 50:
             raise SystemExit(
                 "FLOP_SLOT_ESCROW_TARGETS entries must be numbers "
-                f"0..10, got: {raw!r}")
+                f"0..50, got: {raw!r}")
         if 0 < value < float(min_planned_escrow or 0):
             raise SystemExit(
                 "FLOP_SLOT_ESCROW_TARGETS positive entries must be "

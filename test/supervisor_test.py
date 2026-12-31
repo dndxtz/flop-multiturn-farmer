@@ -238,6 +238,10 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(
             p({"FLOP_ESCROW": "1.18", "FLOP_ESCROW_TIERS": "0.69,1.18"}),
             (0.69, 1.18))
+        # Up to 12 tiers and up to 50.0 FLOP accepted.
+        self.assertEqual(
+            p({"FLOP_ESCROW_TIERS": "0.69,1.18,3.0,4.0,5.0,6.0,8.0,10.0,20.0,50.0"}),
+            (0.69, 1.18, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 20.0, 50.0))
 
     def test_escrow_tiers_env_rejects_invalid(self):
         p = self.sup.parse_escrow_tiers_env
@@ -247,6 +251,8 @@ class SupervisorStateTest(unittest.TestCase):
                     {"FLOP_ESCROW_TIERS": "0.69,0.69"},   # duplicate
                     {"FLOP_ESCROW_TIERS": "abc"},
                     {"FLOP_ESCROW_TIERS": "0.69,,1.18"},
+                    {"FLOP_ESCROW_TIERS": "51"},          # above 50 FLOP cap
+                    {"FLOP_ESCROW_TIERS": "1,2,3,4,5,6,7,8,9,10,11,12,13"},  # >12 tiers
                     {"FLOP_ESCROW_TIERS": "99"},          # unreasonable cap
                     {"FLOP_ESCROW": "0"},
                     {"FLOP_ESCROW": "abc"}):
@@ -1107,10 +1113,12 @@ class SupervisorStateTest(unittest.TestCase):
         parse = sup.parse_min_planned_escrow_env
         self.assertEqual(parse({}), -1.0)
         self.assertEqual(parse({"FLOP_MIN_PLANNED_ESCROW": "1.0"}), 1.0)
+        self.assertEqual(parse({"FLOP_MIN_PLANNED_ESCROW": "20.0"}), 20.0)
+        self.assertEqual(parse({"FLOP_MIN_PLANNED_ESCROW": "50.0"}), 50.0)
         with self.assertRaises(SystemExit):
             parse({"FLOP_MIN_PLANNED_ESCROW": "abc"})
         with self.assertRaises(SystemExit):
-            parse({"FLOP_MIN_PLANNED_ESCROW": "11"})
+            parse({"FLOP_MIN_PLANNED_ESCROW": "51"})
         src = open(sup.__file__).read()
         self.assertIn('job.get("plannedEscrow") or 0) < MIN_PLANNED_ESCROW', src)
         self.assertIn('"--min-planned-escrow", str(MIN_PLANNED_ESCROW)', src)
@@ -1122,7 +1130,10 @@ class SupervisorStateTest(unittest.TestCase):
         self.assertEqual(
             parse({"FLOP_SLOT_ESCROW_TARGETS": ",,2.0"}, 3),
             (0.0, 0.0, 2.0))
-        for raw in ("1,2,3,4", "abc", "11", "-1"):
+        self.assertEqual(
+            parse({"FLOP_SLOT_ESCROW_TARGETS": "20.0,50.0,"}, 3),
+            (20.0, 50.0, 0.0))
+        for raw in ("1,2,3,4", "abc", "51", "-1"):
             with self.assertRaises(SystemExit):
                 parse({"FLOP_SLOT_ESCROW_TARGETS": raw}, 3)
         with self.assertRaises(SystemExit):

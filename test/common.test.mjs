@@ -2308,3 +2308,12 @@ test('open-tip-max-flop CLI flag is optional and clamped to 0..5', () => {
   const missing = missingSpendOptions(parseSpendArgs([]));
   assert.equal(missing.includes('--open-tip-max-flop'), false);
 });
+
+test('min-planned-escrow and escrow-target CLI flags allow up to 50 FLOP', () => {
+  assert.equal(parseSpendArgs(['--min-planned-escrow', '20']).minPlannedEscrow, 20);
+  assert.equal(parseSpendArgs(['--min-planned-escrow', '50']).minPlannedEscrow, 50);
+  assert.equal(parseSpendArgs(['--min-planned-escrow', '80']).minPlannedEscrow, 50);
+  assert.equal(parseSpendArgs(['--escrow-target', '20']).escrowTarget, 20);
+  assert.equal(parseSpendArgs(['--escrow-target', '50']).escrowTarget, 50);
+  assert.equal(parseSpendArgs(['--escrow-target', '80']).escrowTarget, 50);
+});
