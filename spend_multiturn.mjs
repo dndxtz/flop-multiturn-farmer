@@ -28,6 +28,7 @@ import { PROMPTS, buildRepeatPrompt, buildNaturalPrompt, estimateNaturalPromptTo
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
+import { resolveAdaptiveTip } from './lib/auto-tip.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
 import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision, hungLegExhaustedDecision } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
@@ -653,13 +654,21 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`);
     }
     const openApi = openHttpsApi || api;
+    const openTipDecision = await resolveAdaptiveTip({
+      api: openApi,
+      baseTipFlop: opts.openTipFlop || 0,
+      maxTipFlop: opts.openTipMaxFlop || 0,
+      targetCall: { section: 'computeChannel', method: openCall[0] },
+      log: (line) => console.log(`   ${line}`),
+    });
+    const effectiveOpenTipFlop = openTipDecision.tipFlop;
     const prepareOpen = () => {
       const [method, args] = openCall;
       return prepareMortalOpen({
         api: openApi, pair, method, args,
         assertFresh: assertFinalizedHeadFresh,
         eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
-        tipRaw: parseFlopToRaw(String(opts.openTipFlop || 0)),
+        tipRaw: parseFlopToRaw(String(effectiveOpenTipFlop)),
         // Signed-offer opens must die in the pool before the offer
         // itself expires: era 256 let tx 0xba391fdb... land 40
         // blocks past offer.expiry on 2026-12-29, reverting
@@ -709,7 +718,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       offerMaxTurns: signed ? signed.offer.maxTurns : forcePlan.maxTurns,
       openVia: signed ? 'offer' : 'force',
       openTransport: openHttpsApi ? 'https+main-rebroadcast' : 'main-rebroadcast',
-      openTipFlop: String(opts.openTipFlop || 0),
+      openTipFlop: String(effectiveOpenTipFlop),
       minTurns: opts.minTurns, maxTurns: opts.turns,
       seed: u8aToHex(seed), agentKey: u8aToHex(key.publicKey),
       txHash: prepared.txHash, accountNonce: String(prepared.accountNonce),

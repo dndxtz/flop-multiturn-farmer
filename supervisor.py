@@ -219,6 +219,18 @@ def parse_open_transport_env(env):
         raise SystemExit(f"FLOP_OPEN_TIP_FLOP must be a number in 0..2, got: {raw_tip!r}")
     return era, (("%g" % tip) if raw_tip else "")
 OPEN_ERA_PERIOD, OPEN_TIP_FLOP = parse_open_transport_env(os.environ)
+def parse_open_tip_max_env(env, name="FLOP_OPEN_TIP_MAX_FLOP"):
+    raw = str(env.get(name) or "").strip()
+    if not raw:
+        return ""
+    try:
+        value = float(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number in 0..5, got: {raw!r}")
+    if not math.isfinite(value) or not 0 <= value <= 5:
+        raise SystemExit(f"{name} must be a number in 0..5, got: {raw!r}")
+    return "%g" % value
+OPEN_TIP_MAX_FLOP = parse_open_tip_max_env(os.environ)
 def parse_min_voucher_est_env(env):
     """First-pass voucher floor, default 0.20. Only when no
     candidate passes the core gate in the same scan does the
@@ -528,6 +540,8 @@ SPEND_ARGS = ["--escrow", str(ESCROW), "--turns", str(TURNS),
               "--min-planned-escrow", str(MIN_PLANNED_ESCROW),
               "--open-era-period", str(OPEN_ERA_PERIOD),
               "--open-tip-flop", OPEN_TIP_FLOP]
+if OPEN_TIP_MAX_FLOP and float(OPEN_TIP_MAX_FLOP) > 0:
+    SPEND_ARGS.extend(["--open-tip-max-flop", OPEN_TIP_MAX_FLOP])
 # Parallel3 failure 2026-12-25: a 39-turn escrow-1.18 channel on a
 # 2400-block window had allowance satisfied with ~1236 blocks left,
 # then a hung close delivery + repeated machine restarts consumed
@@ -3084,6 +3098,8 @@ def spend_args(escrow=None, max_turns=None, min_turns=None,
             str(SLOT_ESCROW_TARGET_MIN_FINISH_TIER),
             "--open-era-period", str(OPEN_ERA_PERIOD),
             "--open-tip-flop", OPEN_TIP_FLOP]
+    if OPEN_TIP_MAX_FLOP and float(OPEN_TIP_MAX_FLOP) > 0:
+        args.extend(["--open-tip-max-flop", OPEN_TIP_MAX_FLOP])
     args.extend(["--open-mode", OPEN_MODE])
     return args
 def journal_escrow(slot):
@@ -5199,6 +5215,8 @@ def validate_strategy_config(env=None):
         invalid.append("FLOP_ESCROW_TIERS")
     # Optional knob: validated when present, default 12 otherwise.
     parse_serving_max_queue_env(env)
+    parse_open_tip_max_env(env, "FLOP_OPEN_TIP_MAX_FLOP")
+    parse_open_tip_max_env(env, "FLOP_RECOVER_TIP_MAX_FLOP")
     if parsed.get("FLOP_MIN_TURNS", 0) > parsed.get("FLOP_TURNS", 0):
         invalid.append("FLOP_MIN_TURNS")
     if parsed.get("FLOP_MIN_DURATION", 0) > parsed.get("FLOP_MAX_DURATION", 0):

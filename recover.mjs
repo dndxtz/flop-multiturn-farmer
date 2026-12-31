@@ -17,6 +17,7 @@ import {
   splitList,
 } from './lib/common.mjs';
 import { connectVerifiedRpc, rpcUrlsForScheme } from './lib/rpc.mjs';
+import { resolveAdaptiveTip } from './lib/auto-tip.mjs';
 import { channelStateName, finalizeDecision, settlingChallengeEnd } from './lib/force-settle.mjs';
 import { acquireNonceLock } from './lib/nonce-lock.mjs';
 import {
@@ -49,7 +50,23 @@ function parseTipRaw() {
     process.exit(1);
   }
 }
-const TIP_RAW = parseTipRaw();
+let TIP_RAW = parseTipRaw();
+function parseTipMaxFlop() {
+  const flag = getFlagValue(argv, '--tip-max');
+  if (argv.includes('--tip-max') && flag === null) {
+    console.error('Invalid --tip-max: missing value (expected a FLOP amount in 0..5).');
+    process.exit(1);
+  }
+  const raw = flag ?? process.env.FLOP_RECOVER_TIP_MAX_FLOP;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return 0;
+  const val = Number(String(raw).trim());
+  if (!Number.isFinite(val) || val < 0 || val > 5) {
+    console.error(`Invalid --tip-max ${JSON.stringify(raw)}: expected a number in 0..5.`);
+    process.exit(1);
+  }
+  return val;
+}
+const TIP_MAX_FLOP = parseTipMaxFlop();
 const ERA_PERIOD = (() => {
   const flag = getFlagValue(argv, '--era');
   if (argv.includes('--era') && flag === null) {
@@ -174,6 +191,16 @@ async function main() {
     log: (line) => console.log(`   ${line}`),
   });
   console.log(`rpc   : ${rpcUrl}`);
+  if (!STATUS_ONLY && TIP_MAX_FLOP > 0) {
+    const tipDecision = await resolveAdaptiveTip({
+      api,
+      baseTipFlop: Number(TIP_RAW) / 1e18,
+      maxTipFlop: TIP_MAX_FLOP,
+      targetCall: { section: 'computeChannel', method: 'timeout' },
+      log: (line) => console.log(`   ${line}`),
+    });
+    TIP_RAW = parseFlopToRaw(String(tipDecision.tipFlop));
+  }
   // Serialize account nonce against slot opens / force-settle.
   const releaseNonceLock = STATUS_ONLY ? null : await acquireNonceLock();
   try {
