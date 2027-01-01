@@ -24,6 +24,8 @@ def load_supervisor(tmp):
     })
     os.environ.update({
         "FLOP_ESCROW_TIERS": "0.8,0.96,1.18",
+        # Worker tests must not depend on the RAM of this machine.
+        "FLOP_MIN_FREE_MEMORY_MB": "0",
         "FLOP_MAX_PARALLEL": "2",
         "FLOP_RESERVE": "5.0",
         "FLOP_MIN_VOUCHER_EST": "0.20",
@@ -971,7 +973,7 @@ class SupervisorStateTest(unittest.TestCase):
         import inspect
         worker_src = inspect.getsource(self.sup.worker)
         self.assertIn("open_tx_dispatch_cooldown_miner(", worker_src)
-        self.assertIn("min_cooldown_seconds=1800", worker_src)
+        self.assertIn("min_cooldown_seconds=min_cooldown", worker_src)
 
     def test_parse_spend_capacity_reservation_reasons(self):
         for reason in ("fully_reserved", "no_cap",
@@ -2797,7 +2799,9 @@ class SupervisorStateTest(unittest.TestCase):
                                 "supervisor.py")).read()
         self.assertNotIn("timeout=5400", src)
         self.assertNotIn("timeout=3600)", src)
-        self.assertEqual(src.count("timeout=spend_timeout_seconds()"), 2)
+        # Resume and new opens both budget for the channel's own window.
+        self.assertIn("cmd, timeout=resume_timeout)", src)
+        self.assertIn("timeout=spend_timeout_seconds(\n", src)
 
 
 class AuditHardeningTest(unittest.TestCase):

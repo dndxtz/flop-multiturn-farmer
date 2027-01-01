@@ -9,7 +9,7 @@ import {
   applyHiddenInputChunk, atomicWriteJson, buildChildEnv, allowanceCapEstimate, allowanceRatioEstimate, candidateOrder, canonicalJobPlan, backgroundClaimDecision, claimDecision, claimPollDecision, claimPollWaitMs, claimReconcileDecision,
   createLineReader, effectiveChannelDuration, endpointHostBlocked, filterAndRankMiners, forceOpenPlan, formatFlop, getConfig, getFlagValue, hasSessionChallenge, isMinerSessionFailure, isSafeEndpoint, minerFinishTier, minerHistoryFactor, minerServingGate,
   adaptiveTurnPlan, dedupeSignedOffers, mergeSignedOffersBySource, isPinnedTestnetGenesis, parseOfferIndexerUrls, signedOfferMatches, validateSessionInfoProof, isValidClaimReceipt, minerAllowanceGate, nextClaimNonce, recipeTargetGn, numArg, offerSupportsTurns,
-  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, staleReceiptPollExit, CLAIM_STALE_RECEIPT_MIN_AGE_MS, TESTNET_GENESIS_HASH, MAX_TURNS_LIMIT, parseServingMaxQueueEnv, SERVING_GATE, DEFAULT_SERVING_MAX_QUEUE,
+  adaptiveOutcomeProbability, cycleSustainabilityFactor, estimatedTurnsToTarget, gnPerTurnEstimate, jobEfficiencyScore, jobSizedEscrow, MIN_VOUCHER_ESTIMATE, liveOfferDecision, minerOutcomeRiskFactor, missingSpendOptions, normalizeHostname, parseFlopToRaw, parseSpendArgs, readJsonSafe, resolveOpenMode, resolveSpendOpenMode, recoverDecision, refillClaimDecision, refillEstimate, resolveChannelEscrowRaw, channelSettleOutcome, settlementVerification, servingJobPlan, servingRiskFactor, shouldClearClaimState, staleReceiptDecision, claimStaleReceiptMinAgeMs, nextNonJson502Count, staleReceiptPollExit, CLAIM_STALE_RECEIPT_MIN_AGE_MS, TESTNET_GENESIS_HASH, MAX_TURNS_LIMIT, parseServingMaxQueueEnv, SERVING_GATE, DEFAULT_SERVING_MAX_QUEUE,
 } from '../lib/common.mjs';
 import {
   farmStateResumable, loadClaimState, resolveClaimNonce, saveClaimState,
@@ -500,6 +500,29 @@ test('verify on-chain: mint delta / 2e-8 is aggregateGn, zero delta is not settl
   assert.equal(capped.cappedByEscrow, true);
   assert.equal(capped.aggregateGnFromMint, 40000000);
   assert.equal(settlementVerification({}).verdict, 'unknown');
+  // Another slot's mint in the same window proves nothing here.
+  assert.equal(settlementVerification({
+    voucherBeforeRaw: 0n, voucherAfterRaw: raw(3.25871784), escrowRaw: raw(6), clientGn: 32000000,
+  }).verdict, 'unknown');
+  // The channel's own record overrides the wallet delta (real records).
+  const record = (x) => ({ observationHead: 'finalized', escrow: '6000000000000000000', ...x });
+  const both = { voucherBeforeRaw: 0n, voucherAfterRaw: raw(3.25871784), escrowRaw: raw(6), clientGn: 32000000 };
+  const lost = settlementVerification({ ...both, channelRecord: record({ status: 'timedout' }) });
+  assert.equal(lost.verdict, 'not-settled');
+  assert.equal(lost.mintDelta, 0);
+  assert.equal(settlementVerification({ ...both, channelRecord: record({ status: 'settling' }) }).verdict, 'not-settled');
+  assert.equal(settlementVerification({ ...both,
+    channelRecord: record({ status: 'settled', cooperative: false, aggregateGn: '97496250' }) }).verdict, 'not-settled');
+  const own = settlementVerification({ ...both, voucherAfterRaw: 0n,
+    channelRecord: record({ status: 'settled', cooperative: true, aggregateGn: '97496250' }) });
+  assert.equal(own.verdict, 'settled-verified');
+  assert.equal(own.mintDelta, 1.949925);
+  assert.equal(own.aggregateGnFromMint, 97496250);
+  // Not final yet: wait, do not conclude.
+  assert.equal(channelSettleOutcome(record({ status: 'settled', cooperative: true,
+    aggregateGn: '1', observationHead: 'best' })), 'pending');
+  assert.equal(channelSettleOutcome(record({ status: 'open' })), 'pending');
+  assert.equal(channelSettleOutcome(null), 'pending');
   // Agent stream only: unrelated streams cannot mask zero delta.
   const totals = parseVoucherTotals({ streams: [
     { source: 'Agent', mints: 24, totalUnits: '2467917120000000120' },
@@ -865,7 +888,7 @@ test('liveOfferDecision defers force-open only inside probe budget', () => {
   assert.equal(parseSpendArgs(['--force-open']).openMode, 'force');
   assert.equal(parseSpendArgs(['--open-mode', 'bogus']).openMode, null);
   assert.ok(missingSpendOptions(parseSpendArgs(['--open-mode', 'bogus']))
-    .includes('--open-mode <offer|force>'));
+    .includes('--open-mode <offer|force|direct>'));
   assert.equal(resolveOpenMode({}), 'force');
   assert.equal(resolveOpenMode({ legacyOfferOnly: true }), 'offer');
   assert.equal(resolveOpenMode({ envMode: 'force', legacyOfferOnly: true }), 'force');
@@ -881,7 +904,7 @@ test('liveOfferDecision defers force-open only inside probe budget', () => {
     opts.openMode = resolveSpendOpenMode(opts, {});
     assert.equal(opts.openMode, null, argv.join(' '));
     assert.ok(missingSpendOptions(opts)
-      .includes('--open-mode <offer|force>'), argv.join(' '));
+      .includes('--open-mode <offer|force|direct>'), argv.join(' '));
   }
   const dry = parseSpendArgs(['--open-mode', '--dry-run']);
   assert.equal(dry.dryRun, true);
