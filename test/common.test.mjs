@@ -2236,7 +2236,7 @@ test('audit 926e792: proof skip, fail-soft mailbox offers', () => {
   // even when the reason contains "not ready".
   assert.ok(spend.includes(
     'e?.channelOpened || (e?.channelOpened !== false && ' +
-    '/Channel dibuka|not ready|tidak kunjung/i.test(msg))'));
+    '/not ready/i.test(msg))'));
   // HIGH: mailbox offers are fail-soft inside the parallel fetch,
   // so one indexer error cannot cancel the other sources.
   assert.ok(spend.includes('rt.offers(identity).catch((e) => {'));
