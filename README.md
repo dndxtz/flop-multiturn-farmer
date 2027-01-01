@@ -124,6 +124,15 @@ export FLOP_FLOPSCAN_SHADOW_MAX_LAST_LONG_PAID_AGE_MINUTES="<MAX_LAST_LONG_PAID_
 export FLOP_FLOPSCAN_SHADOW_MAX_BAD_END_RATIO="<MAXIMUM_6H_DROPPED_PLUS_REFUNDED_RATIO_0_TO_1>"
 export FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER="<MINIMUM_6H_MEDIAN_PAID_VOUCHER>"
 export FLOP_OPEN_MODE="<offer-or-force>"
+export FLOP_DIRECT_SLOTS="<COMMA_SEPARATED_SLOTS_FOR_DIRECT_OPENS>"
+export FLOP_DIRECT_MINERS="<COMMA_SEPARATED_MINER_ADDRESSES>"
+export FLOP_DIRECT_MAX_DURATION="<DIRECT_WINDOW_CEILING_BLOCKS_600_TO_14400>"
+export FLOP_DIRECT_MIN_DURATION="<DIRECT_WINDOW_FLOOR_BLOCKS_600_TO_14400>"
+export FLOP_DIRECT_TURNS="<DIRECT_TURN_CEILING>"
+export FLOP_DIRECT_MIN_VOUCHER_EST="<DIRECT_VOUCHER_FLOOR_0_TO_2>"
+export FLOP_DIRECT_OPEN_TIP_FLOP="<DIRECT_BASE_TIP_0_TO_2>"
+export FLOP_DIRECT_WAIT_SECONDS="<DIRECT_WATCH_SECONDS_0_TO_900>"
+export FLOP_MIN_FREE_MEMORY_MB="<FREE_MEMORY_FLOOR_MB_0_DISABLES>"
 export FLOP_OFFER_INDEXER_URLS="<COMMA_SEPARATED_HTTPS_OFFER_INDEXERS>"
 export FLOP_AUTO_RECOVER="<0-or-1>"
 export FLOP_AUTO_RECOVER_INTERVAL_SECONDS="<AUTO_RECOVER_INTERVAL_60_TO_3600>"
@@ -132,7 +141,13 @@ export FLOP_SERVING_MAX_QUEUE="<SERVING_QUEUE_CEILING_1_TO_128>"
 
 Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and overall 6-hour on-chain paid/long-paid/dropped/refunded/fresh-locked/stale-locked/open counts, last long-paid age, and median paid voucher and duration are recorded for shortlisted miners, including would-skip reasons when a threshold above is crossed. The stale-locked ratio excludes fresh in-flight locked channels from its denominator, so opening many new channels cannot dilute a stale majority among settled-age sessions. Shadow results never change gate, ranking, or picks unless `FLOP_FLOPSCAN_GATE=1` is explicitly set: then shortlisted miners whose 6-hour summary crosses a threshold are filtered out before any spend spawns and cooled down, and if every candidate is rejected nothing spawns. Miners whose Flopscan record is unavailable are kept by default (fail-soft) and are rejected only with `FLOP_FLOPSCAN_GATE_FAIL_CLOSED=1`; unavailable miners are never cooled down.
 
-`FLOP_OPEN_MODE` selects how a fresh channel may open and defaults to `force`: `offer` requires a live signed offer and skips or re-picks a miner when none is available, while `force` probes for signed offers first and then permits a force-open fallback. The `--open-mode <offer|force>` command-line option overrides the environment setting, and invalid values fail closed.
+`FLOP_OPEN_MODE` selects how a fresh channel may open and defaults to `force`: `offer` requires a live signed offer and skips or re-picks a miner when none is available, while `force` probes for signed offers first and then permits a force-open fallback. The `--open-mode <offer|force|direct>` command-line option overrides the environment setting, and invalid values fail closed.
+
+`FLOP_DIRECT_SLOTS` makes the listed slots open long channels with a bare `openChannel` instead, whatever `FLOP_OPEN_MODE` says; without it nothing changes. Each listed slot needs a `FLOP_SLOT_ESCROW_TARGETS` entry, which is the exact escrow it locks. `FLOP_DIRECT_MINERS` is required: only those miners are used, and never an offer or a force-open. Durations are in blocks and default to a window of 10000 to 12000 (about 5 to 6 hours); the other defaults are 240 turns, a 2 FLOP voucher estimate, the `FLOP_OPEN_TIP_FLOP` base tip, and a 240 second watch. Invalid values refuse to start.
+
+A direct slot prepares its miners first (signed session-info proof, model identity, calibration, and an enclave key that at least two other agents' open channels confirm), then watches on-chain capacity on every WSS RPC and opens on the first one with room. Room usually lasts a few seconds and other wallets compete for it. A lost race moves no escrow but still costs the transaction fee plus tip, up to three times per run, so set the tips with that in mind. The tip follows recent `openChannel` tips up to `FLOP_OPEN_TIP_MAX_FLOP`. After the slot stop-loss trips, a direct slot opens nothing for six hours and then gets one new try; it does not fall back to normal opens. For one channel by hand, use `--open-mode direct` with `--miner` or `--miner-candidates` and `--direct-wait <SECONDS>`.
+
+`FLOP_MIN_FREE_MEMORY_MB` (default 500, 0 disables) holds new opens while available memory minus swap in use is below it. Each running channel is its own Node process of roughly 275 MB, so ten slots need about 4 GB. Running channels are not affected, and the check is skipped where `/proc/meminfo` does not exist.
 
 Fresh opens merge signed offers from the runtime mailbox, `FLOP_OFFER_INDEXER_URLS` (default `https://mailbox.testnet.flop.network,https://flopmesh.com,https://hayesfloptribe.com`; `--offer-indexer-urls` overrides), and a direct `POST <endpoint>/session/offer` quote when the endpoint passes the public-HTTPS safety check. Discovery is fail-soft per source, deduplicated by miner and nonce, and every offer still passes the signed-term, expiry, and used-nonce filters. Before any journal write or open signature, a fresh open also requires `requestSessionInfoProof` to report ready with a matching model hash; resume is never blocked by this proof check.
 

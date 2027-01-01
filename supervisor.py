@@ -633,11 +633,152 @@ def parse_open_mode_env(env):
                    "force-open": "force", "fallback": "force"}
         if raw not in aliases:
             raise SystemExit(
-                f"FLOP_OPEN_MODE must be offer or force, got: {raw!r}")
+                f"FLOP_OPEN_MODE must be offer or force, got: {raw!r}"
+                + (" (use FLOP_DIRECT_SLOTS for direct opens)"
+                   if raw == "direct" else ""))
         return aliases[raw]
     return "offer" if str(env.get("FLOP_OFFER_ONLY") or "").strip() == "1" else "force"
 OPEN_MODE = parse_open_mode_env(os.environ)
 OFFER_ONLY = OPEN_MODE == "offer"
+
+
+def parse_min_free_memory_mb(env):
+    """RAM that must stay free before a new open; 0 turns the check off."""
+    raw = str(env.get("FLOP_MIN_FREE_MEMORY_MB") or "").strip() or "500"
+    if not re.fullmatch(r"[0-9]{1,6}", raw):
+        raise SystemExit(
+            f"FLOP_MIN_FREE_MEMORY_MB must be a whole number of MB, got: {raw!r}")
+    return int(raw)
+
+
+MIN_FREE_MEMORY_MB = parse_min_free_memory_mb(os.environ)
+
+
+def free_memory_mb(path="/proc/meminfo"):
+    """Available RAM minus swap in use, in MB. None when unknown.
+
+    Swap counts against it: with most of the spends swapped out,
+    MemAvailable still looked healthy while they stalled on memory
+    (2 GB WSL, six channels, 2027-01-01)."""
+    try:
+        with open(path) as f:
+            kb = {k: int(v.split()[0]) for k, v in
+                  (line.split(":", 1) for line in f if ":" in line)}
+        return (kb["MemAvailable"] - kb.get("SwapTotal", 0)
+                + kb.get("SwapFree", 0)) // 1024
+    except (OSError, KeyError, ValueError, IndexError):
+        return None
+
+
+def memory_too_low():
+    """Free MB when a new open must wait for memory, else None."""
+    if not MIN_FREE_MEMORY_MB:
+        return None
+    free = free_memory_mb()
+    return free if free is not None and free < MIN_FREE_MEMORY_MB else None
+
+
+def parse_direct_env(env, max_parallel, targets):
+    """Slots that open long channels with a bare openChannel.
+
+    Off unless FLOP_DIRECT_SLOTS lists slot numbers. Those slots only
+    open on FLOP_DIRECT_MINERS, in that order, with the slot's escrow
+    target as the exact escrow; the runtime converts it to a window
+    (lib/direct-open.mjs). Durations are BLOCKS. Any invalid value
+    refuses to start: a typo must not turn into a 10 FLOP bet."""
+    raw = str(env.get("FLOP_DIRECT_SLOTS") or "").strip()
+    if not raw:
+        return None
+
+    def number(name, default, low, high, kind=int):
+        try:
+            value = kind(str(env.get(name) or default).strip())
+        except ValueError:
+            value = None
+        if value is None or not low <= value <= high:
+            raise SystemExit(f"{name} must be a number {low}..{high}, "
+                             f"got: {env.get(name)!r}")
+        return value
+    try:
+        slots = frozenset(int(part) for part in raw.split(","))
+    except ValueError:
+        slots = frozenset({-1})
+    if any(not 0 <= s < max_parallel or not targets[s] for s in slots):
+        raise SystemExit(
+            "FLOP_DIRECT_SLOTS must list slot numbers that have a "
+            f"FLOP_SLOT_ESCROW_TARGETS entry, got: {raw!r}")
+    miners = tuple(dict.fromkeys(
+        m.strip() for m in str(env.get("FLOP_DIRECT_MINERS") or "").split(",")
+        if m.strip()))
+    if not miners or any(
+            not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{47,48}", m) for m in miners):
+        raise SystemExit(
+            "FLOP_DIRECT_MINERS must list miner addresses, comma separated")
+    cfg = {
+        "slots": slots, "miners": miners,
+        "maxDuration": number("FLOP_DIRECT_MAX_DURATION", 12000, 600, 14400),
+        "minDuration": number("FLOP_DIRECT_MIN_DURATION", 10000, 600, 14400),
+        "turns": number("FLOP_DIRECT_TURNS", 240, 1, MAX_TURNS_LIMIT),
+        "minVoucher": number("FLOP_DIRECT_MIN_VOUCHER_EST", 2.0, 0, 2, float),
+        # Base tip; the adaptive tip can still go above it.
+        "tip": number("FLOP_DIRECT_OPEN_TIP_FLOP",
+                      env.get("FLOP_OPEN_TIP_FLOP") or 0, 0, 2, float),
+        "wait": number("FLOP_DIRECT_WAIT_SECONDS", 240, 0, 900),
+    }
+    if cfg["minDuration"] > cfg["maxDuration"]:
+        raise SystemExit("FLOP_DIRECT_MIN_DURATION exceeds the maximum")
+    return cfg
+
+
+DIRECT = parse_direct_env(os.environ, MAX_PARALLEL, SLOT_ESCROW_TARGETS)
+DIRECT_CANDIDATES = 64  # spend's --miner-candidates limit
+
+
+def direct_slot(slot):
+    """True for a new direct open: configured, and its escrow target not
+    disabled by the slot stop-loss."""
+    return bool(DIRECT and slot in DIRECT["slots"]
+                and active_slot_escrow_target(slot))
+
+
+DIRECT_STOP_LOSS_HOLD_SECONDS = 6 * 3600
+
+
+def direct_slot_held(slot):
+    """True while the stop-loss holds a direct slot. It opens nothing
+    then: a normal open would earn a small voucher instead."""
+    return bool(DIRECT and slot in DIRECT["slots"]
+                and not active_slot_escrow_target(slot))
+
+
+def direct_spend_args():
+    """Appended after spend_args(): the last value of a flag wins."""
+    return ["--open-mode", "direct",
+            "--max-duration", str(DIRECT["maxDuration"]),
+            "--min-duration", str(DIRECT["minDuration"]),
+            "--turns", str(DIRECT["turns"]),
+            "--min-voucher-est", str(DIRECT["minVoucher"]),
+            # A stale open can only land on a miner that filled up.
+            "--open-era-period", str(min(128, OPEN_ERA_PERIOD)),
+            "--open-tip-flop", str(DIRECT["tip"]),
+            "--direct-wait", str(DIRECT["wait"])]
+
+
+def direct_candidates(rows, escrow, excluded):
+    """Listed miners this slot may watch, in configured order. Room is
+    not checked here: it lasts seconds, so spend watches the chain
+    itself (openDirect in spend_multiturn.mjs)."""
+    by_miner = {m.get("miner"): m for m in rows}
+
+    def usable(m):
+        try:
+            return (m.get("ready") and not m.get("gasPaused")
+                    and float(m.get("minEscrowFlop")) <= escrow)
+        except (TypeError, ValueError):
+            return False
+    return [by_miner[m] for m in DIRECT["miners"]
+            if m in by_miner and m.lower() not in excluded
+            and usable(by_miner[m])][:DIRECT_CANDIDATES]
 def _parse_bounded_int_env(env, name, default, low, high):
     raw = env.get(name)
     if raw is None or str(raw).strip() == "":
@@ -867,7 +1008,43 @@ def endpoint_host_blocked(endpoint):
 
 state_lock = threading.RLock()  # RLock: save/load re-enter under callers holding it
 claim_lock = threading.Lock()
-open_lock = threading.Lock()  # stagger opens (account nonce)
+class QueuedLock:
+    """threading.Lock that knows whether anyone is waiting. A direct
+    watch can hold open_lock for minutes, so direct slots start one
+    only when no other opener or sweep is queued."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._count_lock = threading.Lock()
+        self._waiting = 0
+
+    def acquire(self, blocking=True, timeout=-1):
+        with self._count_lock:
+            self._waiting += 1
+        try:
+            return self._lock.acquire(blocking, timeout)
+        finally:
+            with self._count_lock:
+                self._waiting -= 1
+
+    def release(self):
+        self._lock.release()
+
+    def locked(self):
+        return self._lock.locked()
+
+    def waiting(self):
+        return self._waiting > 0
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.release()
+
+
+open_lock = QueuedLock()
 log_lock = threading.Lock()
 miner_cache_lock = threading.Lock()
 _miner_cache = {"at": 0.0, "rows": None}
@@ -982,7 +1159,15 @@ def active_slot_escrow_target(slot, state=None):
     target = configured_slot_escrow_target(slot)
     if target <= 0:
         return 0.0
-    if slot_escrow_target_state(slot, state).get("disabled"):
+    entry = slot_escrow_target_state(slot, state)
+    if entry.get("disabled"):
+        # A held direct slot has no other way to earn the settle that
+        # clears the stop-loss, so it gets one new try after the hold.
+        # Another failure starts a new hold.
+        if (DIRECT and slot in DIRECT["slots"]
+                and time.time() - float(entry.get("lastOutcomeAt") or 0)
+                >= DIRECT_STOP_LOSS_HOLD_SECONDS):
+            return target
         return 0.0
     return target
 
@@ -995,7 +1180,8 @@ def record_slot_escrow_outcome(slot, escrow, settled, channel_id=None,
     configured target count. Success resets the streak; two
     consecutive terminal failures disable only that slot's target
     profile (the slot then returns to normal tiers). Channel-id
-    dedupe makes supervisor restarts safe.
+    dedupe makes supervisor restarts safe. A direct slot is held
+    instead (direct_slot_held).
     """
     target = configured_slot_escrow_target(slot)
     try:
@@ -1042,8 +1228,10 @@ def record_slot_escrow_outcome(slot, escrow, settled, channel_id=None,
             f"escrow={locked} settled={str(bool(settled)).lower()} "
             f"consecutiveFailures={failures} "
             f"disabled={str(disabled).lower()}"
-            + ("; stop-loss reached, slot returns to normal tiers"
-               if disabled_now else ""))
+            + ("" if not disabled_now else
+               "; stop-loss reached, "
+               + ("direct slot held" if DIRECT and slot in DIRECT["slots"]
+                  else "slot returns to normal tiers")))
     return disabled
 
 
@@ -1110,6 +1298,11 @@ def open_tx_dispatch_cooldown_miner(parsed, journal, journal_is_pending):
     if not isinstance(journal, dict) or journal.get("state") != "dead":
         return None
     return journal.get("miner") or None
+
+def dispatch_cooldown_seconds(journal):
+    """Minimum cooldown after a dispatch failure; 0 = the base one."""
+    return 0 if (journal or {}).get("openVia") == "direct" else 1800
+
 
 def external_process(script, needle=None):
     """PID of a script process that is NOT a child of this supervisor
@@ -3835,13 +4028,16 @@ def journal_state(slot):
     except Exception:
         return None, None
 
-def journal_record(slot):
+def _read_json_dict(path):
     try:
-        with open(journal_path(slot)) as f:
+        with open(path) as f:
             j = json.load(f)
         return j if isinstance(j, dict) else None
     except Exception:
         return None
+
+def journal_record(slot):
+    return _read_json_dict(journal_path(slot))
 
 def _journal_is_terminal(j):
     return not j or j.get("state") in TERMINAL_FAIL_STATES or \
@@ -4186,7 +4382,7 @@ def reserved_miners_operators(slot, rows=None, external=None, current_block=None
             continue
         proc_miners = [str(x).lower() for x in p.get("miners") or []]
         ext_journal = journal_record(p.get("slot")) \
-            if p.get("slot") is not None else None
+            if p.get("slot") is not None else _read_json_dict(p.get("journal"))
         if ext_journal and ext_journal.get("state") == "confirmed" \
                 and ext_journal.get("channelId") \
                 and ext_journal.get("miner"):
@@ -4378,12 +4574,14 @@ def record_channel_failure(slot, reason, channel_id=None,
     return tripped
 
 def spend_cmd(slot, miner=None, escrow=None, candidates=None,
-              min_voucher_est=None, escrow_target=0.0, resume_only=False):
+              min_voucher_est=None, escrow_target=0.0, resume_only=False,
+              direct=False):
     if escrow is None:
         escrow = journal_escrow(slot)
     cmd = ["node", "spend_multiturn.mjs",
            *spend_args(escrow, min_voucher_est=min_voucher_est,
                        escrow_target=escrow_target),
+           *(direct_spend_args() if direct and DIRECT else []),
            "--slot", str(slot), "--journal", journal_path(slot)]
     if resume_only:
         cmd.append("--resume-only")
@@ -4395,6 +4593,8 @@ def spend_cmd(slot, miner=None, escrow=None, candidates=None,
         # outside the set (2026-12-24 unranked fallthrough ack timeout
         # is why the set is explicit, not open preference).
         cmd += ["--miner", cand[0], "--miner-candidates", ",".join(cand)]
+    elif miner and direct:
+        cmd += ["--miner", miner]
     elif miner:
         # Strict single: exact pick, no fallthrough. A strict pick
         # that flaps out of the gate fails pre-open and the
@@ -4459,6 +4659,45 @@ def open_intent_blocks_auto_recover(slot, intent=_UNSET, journal=_UNSET):
             and journal.get("channelId"):
         return False
     return True
+
+
+def clear_stale_open_intents(external=None, now_ts=None):
+    """Drop intents a dead supervisor left behind. Call with open_lock.
+
+    Worker scans do this too, but none scan under OPEN_PAUSED, so one
+    leftover stopped every recovery sweep. Only intents that can no
+    longer lead to an open go: not written by this process, older than
+    15 minutes, no spend running for the slot, and a journal that is
+    absent or finished."""
+    now_ts = time.time() if now_ts is None else now_ts
+    cleared = []
+    for slot in known_journal_slots():
+        intent = read_open_intent(slot)
+        if not intent or intent.get("supervisorPid") == os.getpid():
+            continue
+        try:
+            age = now_ts - float(intent.get("createdAt") or 0)
+        except (TypeError, ValueError):
+            continue
+        if age <= 900:
+            continue
+        # An unreadable journal proves nothing; journal_record() would
+        # report it like an absent one.
+        if os.path.exists(journal_path(slot)):
+            journal = journal_record(slot)
+            if not journal or not _journal_is_terminal(journal):
+                continue
+        if external is None:
+            external = external_spend_processes()
+        # A spend that names neither slot nor journal could be anyone's.
+        if any(p.get("slot") == slot
+               or (p.get("slot") is None and not p.get("journal"))
+               for p in external):
+            continue
+        clear_open_intent(slot)
+        cleared.append(slot)
+        log(f"w{slot} cleared an open intent left by an earlier supervisor")
+    return cleared
 
 
 def active_slot_channel_ids():
@@ -4575,7 +4814,10 @@ def auto_recover_once(runner=None, lock=None, pending_check=None):
         if runner is None and external_process("recover.mjs"):
             log("[auto-recover] skip: external recover.mjs already running")
             return "external-running"
-        if not open_lock.acquire(blocking=False):
+        # A direct watch can hold the lock for minutes, so queue behind
+        # it instead of skipping every sweep.
+        if not (open_lock.acquire(timeout=DIRECT["wait"] + 120)
+                if DIRECT else open_lock.acquire(blocking=False)):
             log("[auto-recover] skip: open_lock busy")
             return "open-lock-busy"
         try:
@@ -4589,6 +4831,7 @@ def auto_recover_once(runner=None, lock=None, pending_check=None):
             if pending is not None:
                 log(f"[auto-recover] skip: open pending slot={pending}")
                 return "open-pending"
+            clear_stale_open_intents()
             # Only a genuinely unproven open blocks the sweep: an
             # intent whose journal is already confirmed is a live
             # channel in turns/allowance/close, not an open race.
@@ -4663,6 +4906,17 @@ def worker(slot):
                 log(f"w{slot} OPEN_PAUSED: new opens paused, "
                     f"resume/close still run; recheck in 300s")
                 time.sleep(300); continue
+            if not pending:
+                free = memory_too_low()
+                if free is not None:
+                    log(f"w{slot} open held: free memory {free} MB < "
+                        f"FLOP_MIN_FREE_MEMORY_MB={MIN_FREE_MEMORY_MB}; "
+                        "resume/close still run; recheck in 120s")
+                    time.sleep(120); continue
+                if direct_slot_held(slot):
+                    log(f"w{slot} direct: stop-loss reached, no new opens "
+                        "for now; recheck in 300s")
+                    time.sleep(300); continue
             if pending:
                 jr = journal_record(slot) or {}
                 # Expired-session park: probe spacing survives
@@ -4683,7 +4937,11 @@ def worker(slot):
                         resume_target = 0.0
                 except Exception:
                     resume_target = 0.0
-                cmd = spend_cmd(slot, escrow_target=resume_target, resume_only=True) \
+                resume_direct = jr.get("openVia") == "direct"
+                resume_timeout = spend_timeout_seconds(
+                    14400 if resume_direct else None)
+                cmd = spend_cmd(slot, escrow_target=resume_target, resume_only=True,
+                                direct=resume_direct) \
                     if pending == journal_path(slot) else \
                     ["node", "spend_multiturn.mjs", *spend_args(), "--resume-only"]
                 # Persist operator reservation for the whole resume
@@ -4696,7 +4954,7 @@ def worker(slot):
                 }], escrow=jr.get("escrow"))
                 try:
                     ec, text = run_segment(
-                        f"resume-w{slot}", cmd, timeout=spend_timeout_seconds())
+                        f"resume-w{slot}", cmd, timeout=resume_timeout)
                 finally:
                     clear_open_intent(slot)
                 r = parse_spend(text); r.update({"kind": "resume", "slot": slot, "exit": ec})
@@ -4795,6 +5053,7 @@ def worker(slot):
             chosen_rows = []
             gate_floor = MIN_VOUCHER_EST
             escrow_target = active_slot_escrow_target(slot)
+            direct = direct_slot(slot)
             data = []
             try:
                 data = fetch_miners()
@@ -4828,11 +5087,31 @@ def worker(slot):
                     reserved_ops = set(reserved_ops) | priority_ops
                 scan_tiers = ((escrow_target,) if escrow_target
                               else ESCROW_TIERS[tier_offset:])
-                tier, pool, skipped, gate_floor = select_escrow_tier(
-                    data, scan_tiers, banned,
-                    exclude_miners=reserved_miners,
-                    exclude_operators=reserved_ops,
-                    escrow_target=escrow_target)
+                if direct:
+                    # The allowlist plus on-chain room replaces the
+                    # directory gate. Miners stay exclusive per slot;
+                    # operators do not, since most proven long-channel
+                    # miners belong to one operator.
+                    reserved_ops = set()
+                    pool = direct_candidates(
+                        data, escrow_target, reserved_miners | banned)
+                    # While another slot holds the lock its watch has
+                    # reserved most of the list: pick after it ends.
+                    if (not pool or open_lock.locked()
+                            or open_lock.waiting()):
+                        log(f"w{slot} direct: "
+                            + ("yielding the open lock" if pool else
+                               "no listed miner is usable")
+                            + f"; rescan in {SCAN_INTERVAL_SECONDS}s")
+                        time.sleep(SCAN_INTERVAL_SECONDS); continue
+                    tier, skipped, gate_floor = \
+                        escrow_target, [], DIRECT["minVoucher"]
+                else:
+                    tier, pool, skipped, gate_floor = select_escrow_tier(
+                        data, scan_tiers, banned,
+                        exclude_miners=reserved_miners,
+                        exclude_operators=reserved_ops,
+                        escrow_target=escrow_target)
                 ready = [m for m in data if m.get("ready") and not m.get("gasPaused")]
                 lowest = min((float(m.get("minEscrowFlop", 9)) for m in ready), default=None)
                 if tier is None:
@@ -4855,7 +5134,7 @@ def worker(slot):
                             "reject": breakdown})
                     time.sleep(SCAN_INTERVAL_SECONDS); continue
                 escrow = tier  # ceiling handed to spend; it job-sizes
-                band = candidate_band_from_pool(
+                band = pool if direct else candidate_band_from_pool(
                     pool, tier, slot, attempt,
                     exclude=reserved_miners,
                     exclude_operators=reserved_ops,
@@ -4872,7 +5151,7 @@ def worker(slot):
                 # kept unless fail-closed was explicitly enabled.
                 shadow_summaries = []
                 try:
-                    shadow_summaries = flopscan_shadow_observe(
+                    shadow_summaries = [] if direct else flopscan_shadow_observe(
                         slot, band, pool, escrow,
                         outcomes=load_miner_outcomes(),
                         escrow_target=escrow_target)
@@ -4882,7 +5161,7 @@ def worker(slot):
                         + ("gate evaluation"
                            if FLOPSCAN_SHADOW["gateEnabled"]
                            else "pick unchanged"))
-                if FLOPSCAN_SHADOW["gateEnabled"]:
+                if FLOPSCAN_SHADOW["gateEnabled"] and not direct:
                     band, gate_rejected = \
                         filter_band_by_flopscan_gate(
                             band, shadow_summaries)
@@ -4913,7 +5192,7 @@ def worker(slot):
                 skip_note = (f"tiers {skipped} skipped: 0 miners pass the gate; "
                              if skipped else "")
                 pick_outcomes = load_miner_outcomes()
-                planned_max = max(
+                planned_max = escrow if direct else max(
                     (_job_efficiency(
                         m, escrow, pick_outcomes,
                         escrow_target=escrow_target)
@@ -4924,7 +5203,10 @@ def worker(slot):
                     escrow_target=escrow_target) or {}
                 pick_expected = pick_plan.get("expected") or {}
                 pick_gate = pick_plan.get("gate") or {}
-                log(f"w{slot} escrow ceiling {escrow} planned<={planned_max} selected; {skip_note}"
+                if direct:
+                    log(f"w{slot} direct open: escrow {escrow}, "
+                        f"watching {len(chosen_candidates)} listed miner(s)")
+                else: log(f"w{slot} escrow ceiling {escrow} planned<={planned_max} selected; {skip_note}"
                     f"miner {pick.get('endpoint')} operator={pick.get('operator')} "
                     f"reservedOps={sorted(reserved_ops)} "
                     f"minEscrow={pick.get('minEscrowFlop')} "
@@ -4973,6 +5255,8 @@ def worker(slot):
                     exclude_operators=reserved_ops)
                 if priority_ops:
                     reserved_ops = set(reserved_ops) | priority_ops
+                if direct:
+                    reserved_ops = set()
                 if chosen_rows:
                     flap_cooldown = strict_flap_cooldown_miners()
                     chosen_rows = [
@@ -4995,6 +5279,10 @@ def worker(slot):
                     raise RepickMiner(chosen_miner)
                 if other_slot_open_pending(slot) is not None:
                     raise RepickMiner("other-slot-open-pending")
+                # Slots queue here: the one before may have used the
+                # memory that was free when this slot checked.
+                if memory_too_low() is not None:
+                    raise RepickMiner("memory-low")
                 bal = balance()
                 if bal is None:
                     # No open is in flight and no intent has been
@@ -5019,6 +5307,10 @@ def worker(slot):
                         journal_before_open = journal_state(slot)
                         write_open_intent(
                             slot,
+                            # A watch list spans most operators; hold only
+                            # its miners until one is opened.
+                            [{"miner": m.get("miner")} for m in chosen_rows]
+                            if direct else
                             chosen_rows or [{"miner": chosen_miner}],
                             escrow=planned_max)
                         # Run spend on this thread but release open_lock once
@@ -5028,7 +5320,9 @@ def worker(slot):
                             proc_holder["res"] = run_segment(f"spend-w{slot}", spend_cmd(slot, chosen_miner, escrow,
                                               candidates=chosen_candidates,
                                               min_voucher_est=gate_floor,
-                                              escrow_target=escrow_target), timeout=spend_timeout_seconds())
+                                              escrow_target=escrow_target, direct=direct),
+                                timeout=spend_timeout_seconds(
+                                    DIRECT["maxDuration"] if direct else None))
                         t = threading.Thread(target=run_spend, daemon=True)
                         spend_thread = t
                         t.start()
@@ -5123,10 +5417,14 @@ def worker(slot):
                 # Guarded to all-candidates-failed + dead journal +
                 # nothing pending, so a later candidate's channel
                 # failure still reaches record_channel_failure.
+                # A direct open usually just lost the race for room, so
+                # its miner gets the short cooldown. That one still
+                # doubles when the same miner keeps failing.
+                min_cooldown = dispatch_cooldown_seconds(dispatch_journal)
                 cooled = record_strict_flap(
-                    [failed_miner], min_cooldown_seconds=1800)
+                    [failed_miner], min_cooldown_seconds=min_cooldown)
                 log(f"w{slot} open tx dispatch failed on chain; "
-                    f"cooldown>=1800s miner="
+                    f"cooldown>={min_cooldown or STRICT_FLAP_COOLDOWN_SECONDS}s miner="
                     f"{','.join(m[:14] for m in cooled) or '?'}; "
                     f"re-pick {SCAN_INTERVAL_SECONDS}s")
                 time.sleep(SCAN_INTERVAL_SECONDS); continue
@@ -5177,10 +5475,12 @@ def worker(slot):
             record_channel_failure(
                 slot, f"spend terminal {jstate or 'unknown'}", jchannel)
             time.sleep(300)
-        except RepickMiner:
+        except RepickMiner as e:
             if spend_thread is None or not spend_thread.is_alive():
                 clear_open_intent(slot)
-            log(f"w{slot} pick taken by another slot inside open_lock; re-pick in {SCAN_INTERVAL_SECONDS}s")
+            log(f"w{slot} re-pick in {SCAN_INTERVAL_SECONDS}s: "
+                + (str(e) if str(e) == "memory-low" else
+                   "pick taken by another slot inside open_lock"))
             time.sleep(SCAN_INTERVAL_SECONDS)
         except Exception as e:
             if spend_thread is None or not spend_thread.is_alive():

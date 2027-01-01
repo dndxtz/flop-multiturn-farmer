@@ -16,7 +16,7 @@ import { Keyring } from '@polkadot/keyring';
 import { cryptoWaitReady, decodeAddress, randomAsU8a } from '@polkadot/util-crypto';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import {
-  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, expandHome, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, settlementVerification,
+  atomicWriteJson, candidateOrder, debugLog, effectiveChannelDuration, endpointHostBlocked, expandHome, fetchChannelRecord, fetchVoucherTotals, canonicalJobPlan, filterAndRankMiners, formatFlop, getConfig, hasSessionChallenge, isMinerSessionFailure, liveOfferDecision, minerFinishTier, minerServingGate, SERVING_GATE, channelSettleOutcome, settlementVerification,
   adaptiveTurnPlan, mergeSignedOffersBySource, forceOpenPlan, getPassphrase, isSafeEndpoint, numArg, offerSupportsTurns, missingSpendOptions, parseSpendArgs, resolveSpendOpenMode, parseFlopToRaw, readJsonSafe, readJsonStrict, resolveChannelEscrowRaw, resolveSessionTimeoutMs, signedOfferMatches, splitList, toRawBigInt, validateSessionInfoProof,
 } from './lib/common.mjs';
 import { allowanceBudgetBlocks, allowanceDecision, allowanceWaitTimeoutMs, BRAKE_BLOCK_SECONDS_EST, channelAffordable, closeDeliveryBudget, closeEscalationDecision, closeFailureDecision, closeScanFromBlock, DEFAULT_MAX_DURATION_SECONDS, effectiveAllowanceCap, effectiveTurnTarget, estimateCurrentBlock, extractTxHash, formatChannelWindow, pendingChannelDecision, preflightDecision, recentOpenChannelCount, preTurnCapDecision, spendBalanceGate, stageRetryDecision } from './lib/guard.mjs';
@@ -26,6 +26,9 @@ import { EXIT_UNKNOWN, isTerminalJournal, journalDecision, resumeCheckpointDecis
 import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt, buildNaturalPrompt, estimateNaturalPromptTokens } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
+import {
+  corroborateEnclaveKey, directOpenConstants, directOpenPlan, directProofExpectation, directRowGate, findRoom, nextBlockCapacity, outbidTip, recentDirectTips,
+} from './lib/direct-open.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
 import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { resolveAdaptiveTip } from './lib/auto-tip.mjs';
@@ -49,11 +52,11 @@ const { forceSettlePayable, receiptMessage, turnAckMessage, MerkleAccumulator, r
 const { createDirectSessionRuntime } = cc.directSessionChain;
 const { renderDirectChat } = cc.directChat;
 const { assertFeeMultiplierWithin } = cc.feeGuard;
-const { offerOpenCall, forceOpenCall } = cc.chain;
+const { offerOpenCall, forceOpenCall, bareOpenCall } = cc.chain;
 const { assertFinalizedHeadFresh, SPEND_ERA_PERIOD } = cc.flopSubmitter;
-const { readMinerCapacity } = cc.capacityReservation;
+const { readMinerCapacity, readMinerCapacityState, minerCapacity } = cc.capacityReservation;
 const { offerFromRow } = cc.offerRow;
-const { requestSessionInfoProof } = cc.peerInfo;
+const { requestSessionInfoProof, verifyProvenSessionInfo } = cc.peerInfo;
 
 // Endpoint config: env defaults, CLI flags override in parseArgs/main.
 const config = getConfig();
@@ -68,6 +71,7 @@ let PENDING_OPEN_PATH = path.join(os.homedir(), '.flop', 'pending-open.json');
 let JOURNAL_PATH = path.join(os.homedir(), '.flop', 'open-journal.json');
 let BLACKLIST = config.blacklist;
 const BAN_CACHE_PATH = path.join(os.homedir(), '.flop', 'miner-bans.json');
+const DIRECT_KEYS_PATH = path.join(os.homedir(), '.flop', 'direct-enclave-keys.json');
 
 function loadBannedMiners() {
   try {
@@ -397,7 +401,10 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   // Adaptive duration: request this miner's own window capped by the
   // recipe ceiling, so an 1800 miner gets an 1800 channel its signed
   // offer can support (gate already proved allowance fits at 1800).
-  const effDuration = effectiveChannelDuration(target, opts.maxDuration);
+  // A direct open has no offer to fit: its plan already set the window.
+  const direct = opts.directPlan || null;
+  const effDuration = direct ? direct.blocks
+    : effectiveChannelDuration(target, opts.maxDuration);
   const makeRt = (curApi) => createDirectSessionRuntime({
     api: curApi,
     signer: pair,
@@ -411,10 +418,13 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     indexerUrl: INDEXER_URL,
     maxFeeMultiplierRaw: maxFeeRaw,
   });
+  // Direct mode did the slow checks before the miner had room.
+  const prep = opts.directPrep || null;
   let rt = await makeRt(liveApi);
 
-  const identity = await stage('resolve-identity', () => rt.resolveIdentity());
-  const structuredOnly = await stage('structured-chat-check', () => rt.structuredChatOnly(identity));
+  const identity = prep ? prep.identity : await stage('resolve-identity', () => rt.resolveIdentity());
+  const structuredOnly = prep ? prep.structuredOnly
+    : await stage('structured-chat-check', () => rt.structuredChatOnly(identity));
   const wireVersion = structuredOnly ? STRUCTURED_CHAT_TURN_VERSION : 'flop.chat-turn.v1';
   const rendered = wireVersion === STRUCTURED_CHAT_TURN_VERSION;
 
@@ -433,7 +443,10 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     const err = new Error('session-info proof skipped: unsafe miner endpoint; no escrow opened');
     err.code = 'SESSION_INFO_PROOF_REJECTED'; err.channelOpened = false; throw err;
   }
-  try {
+  if (direct && rt.maxDuration !== BigInt(direct.blocks)) {
+    throw new Error(`direct window ${direct.blocks} blocks became ${rt.maxDuration}`);
+  }
+  if (!direct) try {
     const proof = await requestSessionInfoProof(
       target.endpoint, fetch, AbortSignal.timeout(8000));
     const verdict = validateSessionInfoProof(proof, identity.modelHash);
@@ -481,7 +494,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       });
     } catch { return []; }
   };
-  const [mailboxOffers, indexerGroups, directOffers] = await Promise.all([
+  const [mailboxOffers, indexerGroups, directOffers] = direct ? [[], [], []] : await Promise.all([
     // Fail-soft per source: a mailbox 503/timeout must not cancel
     // the indexer and direct-quote results gathered in parallel.
     rt.offers(identity).catch((e) => {
@@ -523,7 +536,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   // advertised one, no live matching offer, force-opened
   // 2026-12-24). Log why mailbox offers did not match so the
   // next audit sees the exact filter instead of guessing.
-  if (!offers.length) {
+  if (!offers.length && !direct) {
     const mine = discoveredOffers.filter(({ offer }) =>
       sameSessionAccount(offer.miner, target.miner));
     const why = { forward: 0, model: 0, precision: 0, minEscrow: 0, duration: 0, turns: 0 };
@@ -560,8 +573,8 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     err.channelOpened = false;
     throw err;
   }
-  let forcePlan = signed ? null : forceOpenPlan(target, opts);
-  if (!signed && !forcePlan) {
+  let forcePlan = signed || direct ? null : forceOpenPlan(target, opts);
+  if (!signed && !forcePlan && !direct) {
     throw new Error(`Miner has no matching live signed offer for this escrow/duration/${opts.minTurns} min turns`);
   }
   // Live-offer probe: directory signed_offer is only an announcement.
@@ -569,7 +582,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   // gated candidates remain unprobed, defer force-open (no escrow, no
   // journal) and let the caller probe the next candidate for a signed
   // open first. Deferred candidates stay as force-open fallback.
-  const offerDecision = liveOfferDecision({
+  const offerDecision = direct ? 'open-direct' : liveOfferDecision({
     hasSignedOffer: Boolean(signed),
     strict: !opts.deferForceOpen,
     probesUsed: opts.offerProbesUsed || 0,
@@ -587,12 +600,19 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   if (signed) {
     console.log(`[offers] live signed offer miner=${target.miner} source=${signed.source || '?'} maxTurns=${signed.offer.maxTurns} maxDuration=${signed.offer.maxDuration} minEscrow=${signed.offer.minEscrow}`);
   }
-  let forceNonce = forcePlan ? BigInt(u8aToHex(randomAsU8a(8))) : null;
+  let forceNonce = forcePlan || direct ? BigInt(u8aToHex(randomAsU8a(8))) : null;
   if (forcePlan) {
     console.log(`No signed offer; force-open fallback (maxTurns=${forcePlan.maxTurns}, duration=${effDuration}, escrow=${opts.escrow})`);
   }
 
-  let openCall = signed ? (() => {
+  let openCall = direct ? bareOpenCall({
+    miner: target.miner, modelHash: identity.modelHash,
+    measuredRoot: identity.measuredRoot,
+    decodePolicyHash: identity.decodePolicyHash,
+    precision: identity.precision, enclaveKey: prep.enclaveKey,
+    agentKey: key.publicKey, escrow: maxFlop, maxTurns: direct.maxTurns,
+    maxDuration: rt.maxDuration, reattestEvery: 1, nonce: forceNonce,
+  }) : signed ? (() => {
     const accepted = {
       agent: rt.agentAddress,
       offer: signed.offer,
@@ -616,10 +636,19 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   });
 
   // Check miner calibration on-chain first (free, 0 gas) — skip cap=0 / calibrationBlocked miners
-  if (!await rt.minerCalibrated()) {
+  if (!direct && !await rt.minerCalibrated()) {
     throw new Error('Miner calibration inactive / cap=0 (skipped before channel open)');
   }
   assertFeeMultiplierWithin(await rt.nextFeeMultiplier?.(), maxFeeRaw, 'multi-turn open');
+
+  if (direct && opts.dryRun) {
+    // Every check above ran for real; price the exact call unsigned.
+    const [method, args] = openCall;
+    const info = await api.tx.computeChannel[method](...args).paymentInfo(rt.agentAddress);
+    console.log(`[dry-run] ${method} would cost fee ${formatFlop(toRawBigInt(String(info.partialFee)))} FLOP + tip`);
+    console.log('[dry-run] OK — no channel opened, no transaction sent.');
+    return { dryRun: true };
+  }
 
   // C3: snapshot existing open channels before submitting, so an error
   // during submit can be reconciled: if a new channel appeared (or the
@@ -630,7 +659,9 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     return new Set(chRes.data.filter((c) => c.status === 'open').map((c) => String(c.channelId)));
   };
   let preOpenIds = null;
-  try { preOpenIds = await openChannelIds(); } catch (e) { debugLog('spend-open-reconcile', e); }
+  // Only a fallback for an open without a journal; the slow reader call
+  // would cost a direct open its room.
+  if (!direct) try { preOpenIds = await openChannelIds(); } catch (e) { debugLog('spend-open-reconcile', e); }
 
   console.log(`Opening 1 compute channel on-chain (journaled mortal-era prepare era=${opts.openEraPeriod || 64} tip=${opts.openTipFlop || 0} FLOP, HTTPS+main rebroadcast)...`);
   let openedTx;
@@ -646,7 +677,8 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     // rebroadcast over HTTPS author_submitExtrinsic + WSS until
     // finalized evidence proves opened/dead/unknown. Same hash, same
     // nonce, same era -- rebroadcast can never open a second channel.
-    try {
+    if (prep) openHttpsApi = prep.httpsApi;
+    else try {
       openHttpsApi = (await connectVerifiedRpc(
         rpcUrlsForScheme(RPCS, 'https'),
         { log: (line) => console.log(`   ${line}`) })).api;
@@ -654,7 +686,9 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`);
     }
     const openApi = openHttpsApi || api;
-    const openTipDecision = await resolveAdaptiveTip({
+    // A direct open signs on the node that showed the room first.
+    const signApi = prep ? prep.api : openApi;
+    const openTipDecision = prep ? prep.tip : await resolveAdaptiveTip({
       api: openApi,
       fallbackApis: openHttpsApi && api && api !== openHttpsApi ? [api] : [],
       baseTipFlop: opts.openTipFlop || 0,
@@ -666,7 +700,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     const prepareOpen = () => {
       const [method, args] = openCall;
       return prepareMortalOpen({
-        api: openApi, pair, method, args,
+        api: signApi, pair, method, args,
         assertFresh: assertFinalizedHeadFresh,
         eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
         tipRaw: parseFlopToRaw(String(effectiveOpenTipFlop)),
@@ -709,6 +743,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       });
       prepared = await prepareOpen();
     }
+    if (prep) console.log(`   [direct-open] signed ${Date.now() - prep.seenAt}ms after the block that showed room`);
     // Write-ahead journal BEFORE broadcast: seed + tx identity + era.
     atomicWriteJson(JOURNAL_PATH, {
       state: 'prepared', address: rt.agentAddress, miner: target.miner,
@@ -716,8 +751,9 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       model: target.model, endpoint: target.endpoint,
       escrow: String(opts.escrow),
       offerNonce: String(signed ? signed.offer.nonce : forceNonce),
-      offerMaxTurns: signed ? signed.offer.maxTurns : forcePlan.maxTurns,
-      openVia: signed ? 'offer' : 'force',
+      offerMaxTurns: direct ? direct.maxTurns
+        : signed ? signed.offer.maxTurns : forcePlan.maxTurns,
+      openVia: direct ? 'direct' : signed ? 'offer' : 'force',
       openTransport: openHttpsApi ? 'https+main-rebroadcast' : 'main-rebroadcast',
       openTipFlop: String(effectiveOpenTipFlop),
       minTurns: opts.minTurns, maxTurns: opts.turns,
@@ -729,6 +765,8 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     const submitters = [
       ...(openHttpsApi ? [{ name: 'https', submit: (bytes) => openHttpsApi.rpc.author.submitExtrinsic(bytes) }] : []),
       { name: 'main-rpc', submit: (bytes) => api.rpc.author.submitExtrinsic(bytes) },
+      ...(prep ? prep.feeds.filter((feed) => feed.api !== api).map((feed) => ({
+        name: feed.name, submit: (bytes) => feed.api.rpc.author.submitExtrinsic(bytes) })) : []),
     ];
     const result = await broadcastSignedOpen({
       prepared, submitters,
@@ -745,8 +783,10 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
         // offer). Ban the exact miner that failed dispatch now, even
         // if the candidate loop continues to another miner: the
         // supervisor only sees the final journal, which by then may
-        // name a different miner.
-        banMiner(target.miner, 30);
+        // name a different miner. A direct open only lost a race for
+        // room: the miner is fine, and openDirect already drops it for
+        // the rest of this run.
+        if (!direct) banMiner(target.miner, 30);
       }
       throw new Error(`open tx provably dead (${result.reason}, tx ${prepared.txHash}, broadcasts=${result.broadcasts}); no escrow opened`);
     }
@@ -819,11 +859,12 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
     // Success, dead, unknown, and reconcile-return paths all
     // release the HTTPS open API; channel work continues on the
     // main api/runtime, never on openHttpsApi.
-    if (openHttpsApi) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
+    if (openHttpsApi && !prep) await Promise.race([openHttpsApi.disconnect().catch(() => {}), sleep(2000)]);
     await releaseNonceLock();
   }
   const channelId = openedTx.channelId;
   console.log(`Channel opened : ${u8aToHex(channelId)}`);
+  prep?.release();
   return continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi, wireVersion, rendered);
 }
 
@@ -1888,7 +1929,7 @@ async function main() {
   opts.openMode = resolveSpendOpenMode(opts, process.env);
   opts.offerOnly = opts.openMode === 'offer';
   if (opts.help) {
-    console.log('Usage: node spend_multiturn.mjs --escrow <FLOP> --turns <N> --min-turns <N> --max-tokens <N> --max-fee <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural> [--miner SS58] [--open-mode <offer|force>] [--dry-run]');
+    console.log('Usage: node spend_multiturn.mjs --escrow <FLOP> --turns <N> --min-turns <N> --max-tokens <N> --max-fee <N> --max-duration <SECONDS> --min-duration <SECONDS> --safe-blocks <N> --close-margin-blocks <N> --open-era-period <N> --open-tip-flop <FLOP> --min-voucher-est <N> --fallback-min-voucher-est <N> --min-planned-escrow <FLOP> --max-parallel <N> --prompt-tokens <N> --prompt-mode <repeat|natural> [--miner SS58] [--open-mode <offer|force|direct>] [--dry-run]');
     process.exit(0);
   }
   const missingOptions = missingSpendOptions(opts);
@@ -2138,6 +2179,10 @@ async function main() {
         : { ...opts, escrow: resumeEscrow };
       result = await runMultiTurnChannel(api, pair, target, resumeOpts, resume);
     }
+    if (!result && opts.openMode === 'direct') {
+      result = await openDirect(api, pair, opts, address);
+      if (result?.dryRun) return;
+    }
     const miners = result ? [] : await discoverMiners(opts, api, address);
     if (!result && !miners.length) throw new Error(`No ready miners pass escrow/cap gate (targetGn=${opts.targetGn}, maxDuration=${opts.maxDuration}, closeMarginBlocks=${opts.closeMarginBlocks})`);
 
@@ -2331,26 +2376,28 @@ async function main() {
     await sleep(6000);
     const balEnd = await getFreeBalanceRaw(api, address).catch((e) => { debugLog('spend-balance', e); return balStart; });
     let vou = null; let vouError = null;
-    // Poll through reader lag: mint delta is the proof, and a lagging
-    // reader must not read as zero. Still zero after polling means
-    // NOT settled, whatever the session/client claimed.
-    for (let attempt = 1; attempt <= 6; attempt++) {
+    // Poll through reader lag until this channel's own record is final.
+    // The wallet voucher delta is only the fallback: other slots mint
+    // into the same total.
+    let channelRecord = null;
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      channelRecord = await fetchChannelRecord({
+        readers: READERS, channelId: result.channelId, fetchJson, sleep }) || channelRecord;
       try {
         vou = await fetchVoucherTotals({ readers: READERS, address, fetchJson, sleep });
         vouError = null;
       } catch (e) { vouError = e; debugLog('spend-vouchers', e); }
-      const delta = vou && voucherBefore ? vou.unitsRaw - voucherBefore.unitsRaw : null;
-      if (delta !== null && delta > 0n) break;
-      if (attempt < 6) await sleep(10_000);
+      if (channelSettleOutcome(channelRecord) !== 'pending') break;
+      if (attempt < 12) await sleep(10_000);
     }
     const jDone = readJsonSafe(JOURNAL_PATH);
     const verification = settlementVerification({
       voucherBeforeRaw: voucherBefore?.unitsRaw ?? null,
       voucherAfterRaw: vou?.unitsRaw ?? null,
       escrowRaw: parseFlopToRaw(String(jDone?.escrow || opts.escrow)),
-      clientGn: result.totalGn,
+      clientGn: result.totalGn, channelRecord,
     });
-    console.log(`[onchain-verify] verdict=${verification.verdict} mintDelta=${verification.mintDelta ?? 'unknown'} aggregateGnFromMint=${verification.aggregateGnFromMint ?? 'unknown'} clientGn=${result.totalGn} cappedByEscrow=${verification.cappedByEscrow ?? false}`);
+    console.log(`[onchain-verify] verdict=${verification.verdict} mintDelta=${verification.mintDelta ?? 'unknown'} aggregateGnFromMint=${verification.aggregateGnFromMint ?? 'unknown'} clientGn=${result.totalGn} cappedByEscrow=${verification.cappedByEscrow ?? false} source=${verification.source || 'none'} channelStatus=${channelRecord?.status || 'unavailable'}`);
     // Attribution hygiene: coop-settle (finishTier 4 evidence) is
     // recorded ONLY here, after mintDelta > 0 proof, never on
     // channel.state !== 'Open' or close-delivery return alone.
@@ -2383,7 +2430,7 @@ async function main() {
       });
     }
     if (verification.verdict !== 'settled-verified') {
-      console.error('STOP: session finished but Agent voucher mint delta is ' +
+      console.error('STOP: session finished but this channel\'s voucher is ' +
         `${verification.mintDelta ?? 'unknown'} — NOT settled on-chain. ` +
         'Journal left close-unverified for state check/reconcile; do not claim refill, do not recover blind.');
       process.exitCode = EXIT_UNKNOWN;
@@ -2404,6 +2451,212 @@ async function main() {
     console.log('======================================================');
   } finally {
     await Promise.race([api.disconnect().catch((e) => debugLog('spend-rpc', e)), sleep(3000)]);
+  }
+}
+
+// Everything about a direct miner that does not depend on room: signed
+// session-info proof, model identity, calibration, and the enclave key.
+// Costs nothing and signs nothing. Throws when the miner is unusable.
+async function prepareDirectMiner(api, pair, row, opts, address) {
+  const challenge = await sessionChallengeCheck(row.endpoint);
+  if (!challenge.ok) throw new Error(`no fast session challenge (${challenge.ms}ms)`);
+  const rt = await createDirectSessionRuntime({
+    api, signer: pair, miner: row.miner, model: row.model, endpoint: row.endpoint,
+    maxFlop: parseFlopToRaw(String(opts.escrow)), maxTokens: opts.maxTokens,
+    maxDurationSeconds: opts.maxDuration, via: 'auto', indexerUrl: INDEXER_URL,
+    maxFeeMultiplierRaw: parseFlopToRaw(String(opts.maxFee)),
+  });
+  const identity = await rt.resolveIdentity();
+  const structuredOnly = await rt.structuredChatOnly(identity);
+  if (!await rt.minerCalibrated()) throw new Error('calibration inactive / cap=0');
+  const proof = await requestSessionInfoProof(row.endpoint, fetch, AbortSignal.timeout(8000));
+  const verdict = validateSessionInfoProof(proof, identity.modelHash);
+  if (!verdict.ok) throw new Error(verdict.reason);
+  // Signature over our fresh challenge, for this miner and model.
+  const expected = directProofExpectation({
+    proof: proof.proof, identity, genesisHash: rt.genesisHash,
+    account: decodeAddress(row.miner), minerAddress: row.miner, hexToU8a, u8aEq,
+  });
+  verifyProvenSessionInfo(proof, expected);
+  const keyHex = u8aToHex(expected.enclaveKey);
+  // The reader call is slow and rate limited, and the key is stable, so
+  // a corroborated key is remembered. A changed key is checked anew.
+  const known = readJsonSafe(DIRECT_KEYS_PATH) || {};
+  if (known[row.miner] !== keyHex) {
+    const rows = await fetchVouchedJson(
+      `${READER}/api/compute-channels?miner=${row.miner}&status=open&limit=100`);
+    await corroborateEnclaveKey({
+      api, miner: row.miner, enclaveKeyHex: keyHex, channels: rows?.data, selfAddress: address,
+    });
+    withFileLockSync(DIRECT_KEYS_PATH, () => atomicWriteJson(DIRECT_KEYS_PATH, {
+      ...(readJsonSafe(DIRECT_KEYS_PATH) || {}), [row.miner]: keyHex }));
+  }
+  return { identity, structuredOnly, enclaveKey: expected.enclaveKey, at: Date.now() };
+}
+
+// The reader answers 503 "capacity exhausted" for moments at a time.
+async function fetchVouchedJson(url) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await fetchJson(url); } catch (e) {
+      if (attempt >= 6) throw e;
+      await sleep(700);
+    }
+  }
+}
+
+// Direct mode: room on a good miner lasts a few seconds (measured
+// 2027-01-01: usually 3-6 s), so every check runs first, then the named
+// miners are watched together and the first one with room is opened at
+// once. A lost race costs its fee, so attempts per run are few. Throws when none opens; never falls
+// through to an offer, a force-open, or a miner that was not named.
+const DIRECT_MAX_ATTEMPTS = 3;
+async function openDirect(api, pair, opts, address) {
+  const wanted = [...new Set([opts.miner, ...(opts.minerCandidates || [])].filter(Boolean))];
+  const directory = new Map(((await fetchJson(FLOPMESH_MINERS)).data || [])
+    .map((row) => [row.miner, row]));
+  const banned = loadBannedMiners();
+  const constants = directOpenConstants(api);
+  const escrowRaw = parseFlopToRaw(String(opts.escrow));
+  // SDK freshness is a quarter of the era: 64 blocks refused to sign at
+  // an ordinary 17 s finality lag (2027-01-01).
+  opts = { ...opts, openEraPeriod: Math.max(128, opts.openEraPeriod || 0) };
+  const skips = {};
+  const skip = (miner, reason) => { skips[miner] = String(reason).slice(0, 120); };
+  const ready = new Map();
+  const queue = [];
+  for (const miner of wanted) {
+    const row = directory.get(miner);
+    const id = miner.toLowerCase();
+    const reason = directRowGate(row, { selfMiner: address, escrow: Number(opts.escrow) }) ||
+      (BLACKLIST.has(id) || banned.has(id) ? 'banned' : null) ||
+      (!isSafeEndpoint(row.endpoint) || endpointHostBlocked(row.endpoint, config.endpointBlacklist)
+        ? 'endpoint blocked' : null);
+    if (reason) skip(miner, reason); else queue.push({ ...row, miner });
+  }
+  const planFor = (miner, capacity) => directOpenPlan({
+    capacity, constants, escrowRaw, maxDuration: opts.maxDuration,
+    minDuration: opts.minDuration, turns: opts.turns,
+    closeMarginBlocks: opts.closeMarginBlocks,
+    minVoucherEstimate: opts.minVoucherEstimate,
+    model: directory.get(miner).model, promptTokens: opts.promptTokens,
+  });
+  let httpsApi = null;
+  let tip = null;
+  const refreshTip = async () => {
+    tip = await resolveAdaptiveTip({
+      api, fallbackApis: httpsApi ? [httpsApi] : [],
+      baseTipFlop: opts.openTipFlop || 0, maxTipFlop: opts.openTipMaxFlop || 0,
+      targetCall: { section: 'computeChannel', method: 'openChannel' },
+      log: () => {},
+    });
+    try {
+      const rivals = await recentDirectTips(api);
+      const outbid = outbidTip({ rivals, baseTip: tip.tipFlop, maxTip: opts.openTipMaxFlop || 0 });
+      if (outbid > tip.tipFlop) tip = { ...tip, tipFlop: outbid };
+    } catch (e) { debugLog('direct-rival-tips', e); }
+  };
+  try {
+    httpsApi = (await connectVerifiedRpc(rpcUrlsForScheme(RPCS, 'https'), { log: () => {} })).api;
+  } catch (e) { console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`); }
+  const total = queue.length;
+  const workers = Array.from({ length: 6 }, async () => {
+    while (queue.length) {
+      const row = queue.shift();
+      try { ready.set(row.miner, { row, prep: await prepareDirectMiner(api, pair, row, opts, address) }); }
+      catch (e) { skip(row.miner, e?.message || e); }
+    }
+  });
+  const prepared = Promise.all(workers);
+  // Every WSS node, because the first one configured can be seconds
+  // behind the others (6.3 s median, measured 2027-01-01).
+  const feeds = [{ name: 'main', api }];
+  await Promise.all(rpcUrlsForScheme(RPCS, 'wss').map(async (url) => {
+    try {
+      const feed = await Promise.race([
+        connectVerifiedRpc([url], { log: () => {} }),
+        sleep(15_000).then(() => { throw new Error('connect timeout'); }),
+      ]);
+      feeds.push({ name: new URL(url).host, api: feed.api });
+    } catch (e) { debugLog('direct-feed', e); }
+  }));
+  const unsubscribes = [];
+  const releaseFeeds = () => {
+    for (const stop of unsubscribes.splice(0)) { try { stop(); } catch { /* connection already gone */ } }
+    for (const feed of feeds.splice(1)) feed.api.disconnect().catch(() => {});
+  };
+  try {
+    await Promise.all([refreshTip(), Promise.race([prepared, sleep(20_000)])]);
+    // The supervisor queues other slots behind this wait. A short list is
+    // what another slot's watch left over: give the turn back quickly.
+    const waitSeconds = Math.min(opts.directWait || 0, total < 6 ? 30 : Infinity);
+    console.log(`[direct-open] watching ${ready.size}/${total} prepared miners on ${feeds.length} nodes for up to ${waitSeconds}s, tip=${tip.tipFlop} FLOP`);
+    const deadline = Date.now() + waitSeconds * 1000;
+    let tipAt = Date.now();
+    let head = null;
+    await Promise.all(feeds.map(async (feed) => {
+      try {
+        unsubscribes.push(await feed.api.rpc.chain.subscribeNewHeads((header) => {
+          const number = header.number.toNumber();
+          if (!head || number > head.number) head = { number, hash: header.hash, feed };
+        }));
+      } catch (e) { debugLog('direct-feed', e); }
+    }));
+    let seen = null;
+    let rounds = 0;
+    let attempts = 0;
+    for (;;) {
+      if (head && head !== seen && ready.size) {
+        seen = head;
+        const seenAt = Date.now();
+        // A node dropping out mid-read costs one block, not the run.
+        const { room } = await findRoom({
+          api: seen.feed.api, head: seen.hash, miners: [...ready.keys()], planFor,
+          readCapacity: async (pinned, miner) =>
+            nextBlockCapacity(await readMinerCapacityState(pinned, miner), minerCapacity),
+        }).catch((e) => { debugLog('direct-room', e); return { room: [] }; });
+        rounds++;
+        if (room.length) {
+          const { miner, plan } = room[0];
+          const { row, prep } = ready.get(miner);
+          attempts++;
+          console.log(`[direct-open] miner=${miner} operator=${row.operator || '?'} model=${row.model} escrow=${opts.escrow} (floor ${formatFlop(plan.floorRaw)}) blocks=${plan.blocks} turns<=${plan.maxTurns} rate=${plan.rate} voucherEst=${plan.voucherEstimate.toFixed(2)} atBlock=${seen.number} via=${seen.feed.name} watchedBlocks=${rounds} attempt=${attempts}/${DIRECT_MAX_ATTEMPTS}`);
+          try {
+            return await runMultiTurnChannel(api, pair, row, {
+              ...opts, directPlan: plan, directPrep: {
+                ...prep, tip, httpsApi, seenAt, api: seen.feed.api, feeds: [...feeds], release: releaseFeeds,
+              },
+            });
+          } catch (e) {
+            const msg = String(e?.message || e);
+            console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
+            if (e?.channelOpened && isMinerSessionFailure(msg) && !e?.outcomeRecorded) {
+              recordMinerOutcome(row, 'session-fail', 0, { channelId: e?.channelId || null });
+              banMiner(miner, 6 * 60);
+            }
+            if (e?.channelOpened) {
+              console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
+              process.exit(e?.unreconciledOpen ? EXIT_UNKNOWN : 1);
+            }
+            // Another wallet was faster. The fee is spent; each miner gets
+            // one attempt per run.
+            ready.delete(miner);
+            if (attempts >= DIRECT_MAX_ATTEMPTS) break;
+          }
+        }
+      }
+      if (Date.now() >= deadline) break;
+      if (Date.now() - tipAt > 30_000) { tipAt = Date.now(); refreshTip().catch((e) => debugLog('direct-tip', e)); }
+      await sleep(25);
+    }
+    const why = {};
+    for (const reason of Object.values(skips)) why[reason] = (why[reason] || 0) + 1;
+    console.log(`[direct-open] nothing opened: attempts=${attempts} watched=${ready.size} blocks=${rounds} unusable=${JSON.stringify(why).slice(0, 400)}`);
+    // supervisor.py reads this wording as a pre-open failure.
+    throw new Error('All candidate miners failed before opening a channel (direct mode)');
+  } finally {
+    queue.length = 0;
+    releaseFeeds();
+    if (httpsApi) await Promise.race([httpsApi.disconnect().catch(() => {}), sleep(2000)]);
   }
 }
 

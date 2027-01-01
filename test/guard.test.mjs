@@ -750,7 +750,8 @@ test('allowanceWaitTimeoutMs scales with maxDuration at 2.5s/block + 10m grace',
   assert.equal(allowanceWaitTimeoutMs({ maxDuration: 600 }), 60 * MIN);
   assert.equal(allowanceWaitTimeoutMs({ maxDuration: 0 }), 60 * MIN);
   assert.equal(allowanceWaitTimeoutMs({}), 60 * MIN);
-  assert.equal(allowanceWaitTimeoutMs({ maxDuration: 10000 }), 240 * MIN);
+  assert.equal(allowanceWaitTimeoutMs({ maxDuration: 14400 }), 610 * MIN);
+  assert.equal(allowanceWaitTimeoutMs({ maxDuration: 100000 }), 660 * MIN);
 
   const spendSrc = fs.readFileSync(
     path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'spend_multiturn.mjs'),
