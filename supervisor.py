@@ -53,6 +53,12 @@ def open_paused(path=None):
     (ack/session failures) or a host restarting mid-ack:
     pause new opens, never resume/close of proven channels."""
     return os.path.exists(path or OPEN_PAUSED_FILE)
+def wait_while_paused(limit=300, step=5, sleep=time.sleep):
+    """Wait until OPEN_PAUSED is removed, at most `limit` seconds."""
+    for _ in range(int(limit / step)):
+        if not open_paused():
+            return
+        sleep(step)
 ADDR = os.environ.get("FLOP_ADDRESS", "").strip()  # required, your own
 RESERVE = float(os.environ.get("FLOP_RESERVE") or 0)
 MAX_PARALLEL = int(os.environ.get("FLOP_MAX_PARALLEL") or 0)
@@ -229,9 +235,9 @@ def parse_open_tip_max_env(env, name="FLOP_OPEN_TIP_MAX_FLOP"):
     try:
         value = float(raw)
     except ValueError:
-        raise SystemExit(f"{name} must be a number in 0..5, got: {raw!r}")
-    if not math.isfinite(value) or not 0 <= value <= 5:
-        raise SystemExit(f"{name} must be a number in 0..5, got: {raw!r}")
+        raise SystemExit(f"{name} must be a number in 0..12, got: {raw!r}")
+    if not math.isfinite(value) or not 0 <= value <= 12:
+        raise SystemExit(f"{name} must be a number in 0..12, got: {raw!r}")
     return "%g" % value
 OPEN_TIP_MAX_FLOP = parse_open_tip_max_env(os.environ)
 def parse_min_voucher_est_env(env):
@@ -4904,8 +4910,9 @@ def worker(slot):
                 time.sleep(300); continue
             if not pending and open_paused():
                 log(f"w{slot} OPEN_PAUSED: new opens paused, "
-                    f"resume/close still run; recheck in 300s")
-                time.sleep(300); continue
+                    f"resume/close still run; resumes once it is removed")
+                wait_while_paused()
+                continue
             if not pending:
                 free = memory_too_low()
                 if free is not None:

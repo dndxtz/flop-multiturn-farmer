@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -2046,6 +2047,17 @@ class SupervisorStateTest(unittest.TestCase):
         # OPEN_PAUSED still only gates new opens, not resume/park.
         self.assertIn("OPEN_PAUSED: new opens paused", src)
 
+    def test_wait_while_paused_ends_with_the_pause(self):
+        naps = []
+        states = iter([True, True, False])
+        with mock.patch.object(self.sup, "open_paused", lambda: next(states)):
+            self.sup.wait_while_paused(sleep=naps.append)
+        self.assertEqual(naps, [5, 5])
+        naps.clear()
+        with mock.patch.object(self.sup, "open_paused", lambda: True):
+            self.sup.wait_while_paused(limit=20, sleep=naps.append)
+        self.assertEqual(naps, [5] * 4)
+
     def test_flopscan_shadow_env_defaults_and_validation(self):
         parse = self.sup.parse_flopscan_shadow_env
         self.assertEqual(parse({}), {
@@ -2883,7 +2895,7 @@ class AuditHardeningTest(unittest.TestCase):
         self.assertEqual(self.sup.parse_open_tip_max_env({"FLOP_OPEN_TIP_MAX_FLOP": "0"}), "0")
         self.assertEqual(self.sup.parse_open_tip_max_env({"FLOP_OPEN_TIP_MAX_FLOP": "1.20"}), "1.2")
         self.assertEqual(self.sup.parse_open_tip_max_env({"FLOP_RECOVER_TIP_MAX_FLOP": "5"}, "FLOP_RECOVER_TIP_MAX_FLOP"), "5")
-        for bad in ("-0.1", "5.01", "nan", "inf", "abc"):
+        for bad in ("-0.1", "12.01", "nan", "inf", "abc"):
             with self.assertRaises(SystemExit):
                 self.sup.parse_open_tip_max_env({"FLOP_OPEN_TIP_MAX_FLOP": bad})
 
@@ -2919,7 +2931,7 @@ class AuditHardeningTest(unittest.TestCase):
             "FLOP_RECOVER_TIP_MAX_FLOP": "1.00",
         })
         self.sup.validate_strategy_config(env)
-        bad_open = dict(env, FLOP_OPEN_TIP_MAX_FLOP="6")
+        bad_open = dict(env, FLOP_OPEN_TIP_MAX_FLOP="12.5")
         with self.assertRaises(SystemExit):
             self.sup.validate_strategy_config(bad_open)
         bad_rec = dict(env, FLOP_RECOVER_TIP_MAX_FLOP="-0.5")
