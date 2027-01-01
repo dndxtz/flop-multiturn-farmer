@@ -2688,6 +2688,8 @@ async function openDirect(api, pair, opts, address) {
               },
             });
           } catch (e) {
+            // No channel goes on with it: releaseFeeds may close it again.
+            channelApi = api;
             const msg = String(e?.message || e);
             console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
             if (e?.channelOpened && isMinerSessionFailure(msg) && !e?.outcomeRecorded) {

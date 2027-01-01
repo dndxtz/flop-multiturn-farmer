@@ -64,6 +64,21 @@ test('recover accepts a valid --tip/--era (help exits cleanly)', () => {
   assert.match(out.stdout, /Usage: node recover\.mjs/);
 });
 
+test('recover takes a tip ceiling up to 12, by flag and by env', () => {
+  const blank = { FLOP_RECOVER_TIP_MAX_FLOP: '' };
+  for (const [args, env] of [
+    [['--tip-max', '12'], blank], [[], { FLOP_RECOVER_TIP_MAX_FLOP: '12' }]]) {
+    const out = runRecover([...args, '--help'], env);
+    assert.equal(out.status, 0, out.stderr);
+  }
+  for (const [args, env] of [
+    [['--tip-max', '13'], blank], [[], { FLOP_RECOVER_TIP_MAX_FLOP: '13' }]]) {
+    const out = runRecover([...args, '--help'], env);
+    assert.equal(out.status, 1, out.stderr);
+    assert.match(out.stderr, /Invalid --tip-max.*0\.\.12/);
+  }
+});
+
 test('recover rejects invalid --exclude-channel before doing any work', () => {
   for (const args of [
     ['--exclude-channel', 'nope', '--status', '--agent', '5Agent'],

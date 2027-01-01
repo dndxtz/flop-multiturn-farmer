@@ -105,6 +105,30 @@ test('many miners emptied at once is a bad read, one is room', async () => {
   assert.deepEqual(watch.rooms(planFor).room.map((x) => x.miner), ['a']);
 });
 
+test('a feed removed while it is being added leaves no subscription', async () => {
+  for (const stage of ['storage', 'heads']) {
+    const watch = createRoomWatch({ miners: ['a'], minerCapacity, states: new Map([['a', {}]]) });
+    const feed = fakeFeed();
+    const [owner, name] = stage === 'storage'
+      ? [feed.api.query.computeChannel.minerCapacityReservations, 'multi']
+      : [feed.api.rpc.chain, 'subscribeNewHeads'];
+    const subscribe = owner[name];
+    let started = 0;
+    let arrive;
+    const arrival = new Promise((resolve) => { arrive = resolve; });
+    owner[name] = async (...args) => { started++; await arrival; return subscribe(...args); };
+    const adding = watch.add(feed);
+    await settled();
+    assert.equal(started, 1, stage);
+    watch.remove(feed);
+    arrive();
+    await adding;
+    // The heads are never subscribed when the storage leg was already late.
+    assert.equal(feed.stopped, stage === 'storage' ? 1 : 2, stage);
+    assert.equal(feed.block === undefined, stage === 'storage', stage);
+  }
+});
+
 test('pushedReservations reads both storage layouts', () => {
   const item = { channelId: '0x1', rateGnPerSec: 5, lapsesAt: 9 };
   assert.deepEqual(pushedReservations([item], 'list'), { reservations: busyUntil(9) });

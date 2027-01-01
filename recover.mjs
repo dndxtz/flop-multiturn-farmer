@@ -55,14 +55,14 @@ const TIP_RAW = parseTipRaw();
 function parseTipMaxFlop() {
   const flag = getFlagValue(argv, '--tip-max');
   if (argv.includes('--tip-max') && flag === null) {
-    console.error('Invalid --tip-max: missing value (expected a FLOP amount in 0..5).');
+    console.error('Invalid --tip-max: missing value (expected a FLOP amount in 0..12).');
     process.exit(1);
   }
   const raw = flag ?? process.env.FLOP_RECOVER_TIP_MAX_FLOP;
   if (raw === undefined || raw === null || String(raw).trim() === '') return 0;
   const val = Number(String(raw).trim());
-  if (!Number.isFinite(val) || val < 0 || val > 5) {
-    console.error(`Invalid --tip-max ${JSON.stringify(raw)}: expected a number in 0..5.`);
+  if (!Number.isFinite(val) || val < 0 || val > 12) {
+    console.error(`Invalid --tip-max ${JSON.stringify(raw)}: expected a number in 0..12.`);
     process.exit(1);
   }
   return val;
