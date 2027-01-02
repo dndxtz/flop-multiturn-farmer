@@ -27,10 +27,11 @@ import { loadSdkInternal } from './lib/sdk.mjs';
 import { PROMPTS, buildRepeatPrompt, buildNaturalPrompt, estimateNaturalPromptTokens } from './lib/dossier.mjs';
 import { enrichMinerCaps } from './lib/miner_caps.mjs';
 import {
-  corroborateEnclaveKey, directOpenConstants, directOpenPlan, directProofExpectation, directRowGate, findRoom, nextBlockCapacity, outbidTip, recentDirectTips,
+  batchedStorageApi, corroborateEnclaveKey, directOpenConstants, directOpenPlan, directProofExpectation, directRowGate, outbidTip, recentDirectTips,
 } from './lib/direct-open.mjs';
+import { createRoomWatch } from './lib/direct-watch.mjs';
 import { withFileLockSync } from './lib/file-lock.mjs';
-import { prepareMortalOpen, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
+import { prepareMortalOpen, readSigningContext, broadcastSignedOpen, makeOpenEvidence } from './lib/open-transport.mjs';
 import { resolveAdaptiveTip } from './lib/auto-tip.mjs';
 import { wrapAckTransport } from './lib/ack-retry.mjs';
 import { attemptForceSettle, earlyForceSettleTrigger, forceSettleFallbackEnabled, forceSettleYieldDecision, hungLegExhaustedDecision } from './lib/force-settle.mjs';
@@ -51,7 +52,7 @@ const { decodeTextTurnOutput } = cc.transportHttp;
 const { forceSettlePayable, receiptMessage, turnAckMessage, MerkleAccumulator, reconstructLeafVersioned } = cc.transcript;
 const { createDirectSessionRuntime } = cc.directSessionChain;
 const { renderDirectChat } = cc.directChat;
-const { assertFeeMultiplierWithin } = cc.feeGuard;
+const { assertFeeMultiplierWithin, readNextFeeMultiplier } = cc.feeGuard;
 const { offerOpenCall, forceOpenCall, bareOpenCall } = cc.chain;
 const { assertFinalizedHeadFresh, SPEND_ERA_PERIOD } = cc.flopSubmitter;
 const { readMinerCapacity, readMinerCapacityState, minerCapacity } = cc.capacityReservation;
@@ -420,7 +421,10 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   });
   // Direct mode did the slow checks before the miner had room.
   const prep = opts.directPrep || null;
-  let rt = await makeRt(liveApi);
+  // Setting up a runtime costs two round trips. Until the open is sent, a
+  // direct open only needs the prepared one with its own window; the
+  // channel then goes on with a fresh runtime.
+  let rt = prep?.rt ? { ...prep.rt, maxDuration: BigInt(direct.blocks) } : await makeRt(liveApi);
 
   const identity = prep ? prep.identity : await stage('resolve-identity', () => rt.resolveIdentity());
   const structuredOnly = prep ? prep.structuredOnly
@@ -639,7 +643,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   if (!direct && !await rt.minerCalibrated()) {
     throw new Error('Miner calibration inactive / cap=0 (skipped before channel open)');
   }
-  assertFeeMultiplierWithin(await rt.nextFeeMultiplier?.(), maxFeeRaw, 'multi-turn open');
+  assertFeeMultiplierWithin(prep?.signing ? prep.signing.feeMultiplier : await rt.nextFeeMultiplier?.(), maxFeeRaw, 'multi-turn open');
 
   if (direct && opts.dryRun) {
     // Every check above ran for real; price the exact call unsigned.
@@ -702,6 +706,7 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       return prepareMortalOpen({
         api: signApi, pair, method, args,
         assertFresh: assertFinalizedHeadFresh,
+        context: prep?.signing || null,
         eraPeriod: BigInt(opts.openEraPeriod || Number(SPEND_ERA_PERIOD)),
         tipRaw: parseFlopToRaw(String(effectiveOpenTipFlop)),
         // Signed-offer opens must die in the pool before the offer
@@ -743,7 +748,16 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
       });
       prepared = await prepareOpen();
     }
-    if (prep) console.log(`   [direct-open] signed ${Date.now() - prep.seenAt}ms after the block that showed room`);
+    if (prep) {
+      const ms = Date.now() - prep.seenAt;
+      console.log(`   [direct-open] signed ${ms}ms after the block that showed room`);
+      // Room is taken in the very next block. Once that one exists, an open
+      // can only burn its fee.
+      if (!prep.inTime()) {
+        const err = new Error(`signed too late to win the room (${ms}ms); not sent, no fee`);
+        err.code = 'DIRECT_TOO_SLOW'; err.channelOpened = false; throw err;
+      }
+    }
     // Write-ahead journal BEFORE broadcast: seed + tx identity + era.
     atomicWriteJson(JOURNAL_PATH, {
       state: 'prepared', address: rt.agentAddress, miner: target.miner,
@@ -865,6 +879,10 @@ async function runMultiTurnChannel(api, pair, target, opts, resume = null) {
   const channelId = openedTx.channelId;
   console.log(`Channel opened : ${u8aToHex(channelId)}`);
   prep?.release();
+  // The channel is open: a failed setup must not look like a failed open.
+  if (prep?.rt) {
+    try { rt = await makeRt(liveApi); } catch (e) { debugLog('direct-runtime', e); }
+  }
   return continueChannel(api, pair, target, opts, rt, identity, key, channelId, makeRt, liveApi, wireVersion, rendered);
 }
 
@@ -2332,7 +2350,7 @@ async function main() {
           recordMinerOutcome(target, 'session-fail', 0, { channelId: e?.channelId || null });
           banMiner(target.miner, 6 * 60);
         }
-        if (e?.channelOpened || (e?.channelOpened !== false && /Channel dibuka|not ready|tidak kunjung/i.test(msg))) {
+        if (e?.channelOpened || (e?.channelOpened !== false && /not ready/i.test(msg))) {
           console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
           process.exit(e?.unreconciledOpen ? EXIT_UNKNOWN : 1);
         }
@@ -2491,7 +2509,7 @@ async function prepareDirectMiner(api, pair, row, opts, address) {
     withFileLockSync(DIRECT_KEYS_PATH, () => atomicWriteJson(DIRECT_KEYS_PATH, {
       ...(readJsonSafe(DIRECT_KEYS_PATH) || {}), [row.miner]: keyHex }));
   }
-  return { identity, structuredOnly, enclaveKey: expected.enclaveKey, at: Date.now() };
+  return { rt, identity, structuredOnly, enclaveKey: expected.enclaveKey, at: Date.now() };
 }
 
 // The reader answers 503 "capacity exhausted" for moments at a time.
@@ -2550,7 +2568,7 @@ async function openDirect(api, pair, opts, address) {
       log: () => {},
     });
     try {
-      const rivals = await recentDirectTips(api);
+      const rivals = await recentDirectTips(api.isConnected || !httpsApi ? api : httpsApi);
       const outbid = outbidTip({ rivals, baseTip: tip.tipFlop, maxTip: opts.openTipMaxFlop || 0 });
       if (outbid > tip.tipFlop) tip = { ...tip, tipFlop: outbid };
     } catch (e) { debugLog('direct-rival-tips', e); }
@@ -2559,6 +2577,7 @@ async function openDirect(api, pair, opts, address) {
     httpsApi = (await connectVerifiedRpc(rpcUrlsForScheme(RPCS, 'https'), { log: () => {} })).api;
   } catch (e) { console.log(`   [open-transport] HTTPS connect failed (${String(e.message).slice(0, 80)}); WSS leg only`); }
   const total = queue.length;
+  const watched = queue.map((row) => row.miner);
   const workers = Array.from({ length: 6 }, async () => {
     while (queue.length) {
       const row = queue.shift();
@@ -2570,63 +2589,107 @@ async function openDirect(api, pair, opts, address) {
   // Every WSS node, because the first one configured can be seconds
   // behind the others (6.3 s median, measured 2027-01-01).
   const feeds = [{ name: 'main', api }];
-  await Promise.all(rpcUrlsForScheme(RPCS, 'wss').map(async (url) => {
+  const wssUrls = rpcUrlsForScheme(RPCS, 'wss');
+  const connecting = new Set();
+  let released = false;
+  const connectFeed = async (url) => {
+    if (connecting.has(url)) return null;
+    connecting.add(url);
     try {
       const feed = await Promise.race([
         connectVerifiedRpc([url], { log: () => {} }),
         sleep(15_000).then(() => { throw new Error('connect timeout'); }),
       ]);
-      feeds.push({ name: new URL(url).host, api: feed.api });
-    } catch (e) { debugLog('direct-feed', e); }
-  }));
-  const unsubscribes = [];
+      if (released) { feed.api.disconnect().catch(() => {}); return null; }
+      const added = { name: new URL(url).host, url, api: feed.api };
+      feeds.push(added);
+      return added;
+    } catch (e) { debugLog('direct-feed', e); return null; } finally { connecting.delete(url); }
+  };
+  await Promise.all(wssUrls.map(connectFeed));
+  let channelApi = api; // the connection the opened channel goes on with
+  const states = new Map();
+  const watch = createRoomWatch({ miners: watched, states, minerCapacity });
+  const refreshStates = async () => {
+    const source = feeds.find((feed) => feed.api.isConnected)?.api;
+    if (!source) return;
+    const pinned = batchedStorageApi(source, await source.rpc.chain.getBlockHash());
+    await Promise.all(watched.map(async (miner) => {
+      try {
+        const state = await readMinerCapacityState(pinned, miner);
+        if (state) states.set(miner, state);
+      } catch (e) { debugLog('direct-state', e); }
+    }));
+  };
+  const addFeed = (feed) => watch.add(feed).catch((e) => debugLog('direct-feed', e));
+  // Read ahead what a signature needs, from the first node that answers.
+  let signing = null;
+  const refreshSigning = async () => {
+    for (const feed of feeds.filter((x) => x.api.isConnected)) {
+      try {
+        const next = await Promise.race([(async () => {
+          const at = Date.now();
+          const [context, feeMultiplier] = await Promise.all([
+            readSigningContext(feed.api, address), readNextFeeMultiplier(feed.api)]);
+          await assertFinalizedHeadFresh(feed.api, context.head, Date.now(), BigInt(opts.openEraPeriod));
+          return { ...context, feeMultiplier, at };
+        })(), sleep(5000).then(() => { throw new Error('signing context timeout'); })]);
+        signing = next;
+        return;
+      } catch (e) { debugLog('direct-signing', e); }
+    }
+  };
   const releaseFeeds = () => {
-    for (const stop of unsubscribes.splice(0)) { try { stop(); } catch { /* connection already gone */ } }
-    for (const feed of feeds.splice(1)) feed.api.disconnect().catch(() => {});
+    released = true;
+    for (const feed of feeds) watch.remove(feed);
+    for (const feed of feeds.splice(1)) if (feed.api !== channelApi) feed.api.disconnect().catch(() => {});
   };
   try {
-    await Promise.all([refreshTip(), Promise.race([prepared, sleep(20_000)])]);
+    await Promise.all([refreshTip(), refreshSigning(), refreshStates(),
+      Promise.race([Promise.all(feeds.map(addFeed)), sleep(20_000)]),
+      Promise.race([prepared, sleep(20_000)])]);
     // The supervisor queues other slots behind this wait. A short list is
     // what another slot's watch left over: give the turn back quickly.
     const waitSeconds = Math.min(opts.directWait || 0, total < 6 ? 30 : Infinity);
     console.log(`[direct-open] watching ${ready.size}/${total} prepared miners on ${feeds.length} nodes for up to ${waitSeconds}s, tip=${tip.tipFlop} FLOP`);
     const deadline = Date.now() + waitSeconds * 1000;
     let tipAt = Date.now();
-    let head = null;
-    await Promise.all(feeds.map(async (feed) => {
-      try {
-        unsubscribes.push(await feed.api.rpc.chain.subscribeNewHeads((header) => {
-          const number = header.number.toNumber();
-          if (!head || number > head.number) head = { number, hash: header.hash, feed };
-        }));
-      } catch (e) { debugLog('direct-feed', e); }
-    }));
-    let seen = null;
-    let rounds = 0;
+    let signingAt = Date.now();
+    let statesAt = Date.now();
+    let feedsAt = Date.now();
+    let seen = 0; // newest block whose room was tried
+    const firstBlock = watch.head();
     let attempts = 0;
     for (;;) {
-      if (head && head !== seen && ready.size) {
-        seen = head;
-        const seenAt = Date.now();
-        // A node dropping out mid-read costs one block, not the run.
-        const { room } = await findRoom({
-          api: seen.feed.api, head: seen.hash, miners: [...ready.keys()], planFor,
-          readCapacity: async (pinned, miner) =>
-            nextBlockCapacity(await readMinerCapacityState(pinned, miner), minerCapacity),
-        }).catch((e) => { debugLog('direct-room', e); return { room: [] }; });
-        rounds++;
-        if (room.length) {
+      // A lone node may be seconds behind with nothing to show it.
+      const enoughNodes = feeds.filter((x) => x.url && x.api.isConnected).length >= Math.min(2, wssUrls.length);
+      if (enoughNodes && watch.head() > seen && ready.size) {
+        const found = watch.rooms(planFor, [...ready.keys()]);
+        if (found) {
+          const { feed, number, room } = found;
+          const seenAt = Date.now();
+          seen = number;
           const { miner, plan } = room[0];
           const { row, prep } = ready.get(miner);
           attempts++;
-          console.log(`[direct-open] miner=${miner} operator=${row.operator || '?'} model=${row.model} escrow=${opts.escrow} (floor ${formatFlop(plan.floorRaw)}) blocks=${plan.blocks} turns<=${plan.maxTurns} rate=${plan.rate} voucherEst=${plan.voucherEstimate.toFixed(2)} atBlock=${seen.number} via=${seen.feed.name} watchedBlocks=${rounds} attempt=${attempts}/${DIRECT_MAX_ATTEMPTS}`);
+          console.log(`[direct-open] miner=${miner} operator=${row.operator || '?'} model=${row.model} escrow=${opts.escrow} (floor ${formatFlop(plan.floorRaw)}) blocks=${plan.blocks} turns<=${plan.maxTurns} rate=${plan.rate} voucherEst=${plan.voucherEstimate.toFixed(2)} atBlock=${number} via=${feed.name} attempt=${attempts}/${DIRECT_MAX_ATTEMPTS}`);
+          // The first connection can drop during the watch, and every open
+          // on it then failed unsigned (2027-01-01: two rooms lost).
+          channelApi = api.isConnected ? api : feed.api;
           try {
-            return await runMultiTurnChannel(api, pair, row, {
+            return await runMultiTurnChannel(channelApi, pair, row, {
               ...opts, directPlan: plan, directPrep: {
-                ...prep, tip, httpsApi, seenAt, api: seen.feed.api, feeds: [...feeds], release: releaseFeeds,
+                ...prep, rt: channelApi === api ? prep.rt : null,
+                // Too old: runMultiTurnChannel reads its own.
+                signing: signing && Date.now() - signing.at < 20_000 ? signing : null,
+                tip, httpsApi, seenAt, api: feed.api, release: releaseFeeds,
+                feeds: feeds.filter((x) => x.api.isConnected),
+                inTime: () => watch.head() <= number,
               },
             });
           } catch (e) {
+            // No channel goes on with it: releaseFeeds may close it again.
+            channelApi = api;
             const msg = String(e?.message || e);
             console.log(`   Failed on this miner: ${msg.slice(0, 200)}`);
             if (e?.channelOpened && isMinerSessionFailure(msg) && !e?.outcomeRecorded) {
@@ -2637,20 +2700,38 @@ async function openDirect(api, pair, opts, address) {
               console.error('STOP: Channel was already opened — stopping to avoid opening a second channel.');
               process.exit(e?.unreconciledOpen ? EXIT_UNKNOWN : 1);
             }
-            // Another wallet was faster. The fee is spent; each miner gets
-            // one attempt per run.
-            ready.delete(miner);
+            if (e?.code === 'DIRECT_TOO_SLOW') {
+              attempts--; // nothing was sent; the miner may still have room
+            } else {
+              // Our nonce moved on with the lost open.
+              signing = null;
+              await refreshSigning();
+              // Another wallet was faster. The fee is spent; each miner gets
+              // one attempt per run.
+              ready.delete(miner);
+            }
             if (attempts >= DIRECT_MAX_ATTEMPTS) break;
           }
         }
       }
       if (Date.now() >= deadline) break;
       if (Date.now() - tipAt > 30_000) { tipAt = Date.now(); refreshTip().catch((e) => debugLog('direct-tip', e)); }
-      await sleep(25);
+      if (Date.now() - signingAt > 6_000) { signingAt = Date.now(); refreshSigning().catch((e) => debugLog('direct-signing', e)); }
+      if (Date.now() - statesAt > 60_000) { statesAt = Date.now(); refreshStates().catch((e) => debugLog('direct-state', e)); }
+      if (Date.now() - feedsAt > 15_000) {
+        feedsAt = Date.now();
+        for (const url of wssUrls) {
+          const old = feeds.find((feed) => feed.url === url);
+          if (old?.api.isConnected) continue;
+          if (old) { watch.remove(old); feeds.splice(feeds.indexOf(old), 1); }
+          connectFeed(url).then((feed) => feed && addFeed(feed));
+        }
+      }
+      await sleep(5);
     }
     const why = {};
     for (const reason of Object.values(skips)) why[reason] = (why[reason] || 0) + 1;
-    console.log(`[direct-open] nothing opened: attempts=${attempts} watched=${ready.size} blocks=${rounds} unusable=${JSON.stringify(why).slice(0, 400)}`);
+    console.log(`[direct-open] nothing opened: attempts=${attempts} watched=${ready.size} blocks=${watch.head() - firstBlock} unusable=${JSON.stringify(why).slice(0, 400)}`);
     // supervisor.py reads this wording as a pre-open failure.
     throw new Error('All candidate miners failed before opening a channel (direct mode)');
   } finally {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
-  corroborateEnclaveKey, directOpenConstants, directOpenPlan, directProofExpectation, directRowGate, findRoom, nextBlockCapacity, outbidTip,
+  batchedStorageApi, corroborateEnclaveKey, directOpenConstants, directOpenPlan, directProofExpectation, directRowGate, outbidTip,
 } from '../lib/direct-open.mjs';
 import { missingSpendOptions, parseSpendArgs, resolveSpendOpenMode } from '../lib/common.mjs';
 
@@ -107,36 +107,20 @@ test('direct mode is opt-in and needs a named miner', () => {
   assert.match(spend, /openVia: direct \? 'direct'/);
 });
 
-test('findRoom reads all miners in one batch and survives a bad one', async () => {
+test('batchedStorageApi reads all miners in one batch', async () => {
   let multis = 0;
   const api = {
     rpc: { chain: {} },
-    at: async (hash) => ({ hash, query: { computeChannel: { rate: {
-      multi: async (keys) => { multis++; return keys.map((k) => ({ a: 20000n, b: 21000n, c: 0n })[k]); },
+    at: async () => ({ query: { computeChannel: { rate: {
+      multi: async (keys) => { multis++; return keys.map((k) => `${k}!`); },
     } } } }),
   };
-  const out = await findRoom({
-    api, head: '0xhead', miners: ['a', 'b', 'c', 'd'],
-    readCapacity: async (pinned, miner) => {
-      assert.equal(await pinned.rpc.chain.getFinalizedHead(), '0xhead');
-      const rate = await (await pinned.at('0xhead')).query.computeChannel.rate(miner);
-      if (miner === 'd') throw new Error('rpc');
-      return { fits: rate > 0n, reason: 'fully_reserved', rate };
-    },
-    planFor: (_miner, capacity) => directOpenPlan({ ...base, capacity }),
-  });
+  const pinned = batchedStorageApi(api, '0xhead');
+  assert.equal(await pinned.rpc.chain.getFinalizedHead(), '0xhead');
+  const got = await Promise.all(['a', 'b'].map(async (m) =>
+    (await pinned.at('0xhead')).query.computeChannel.rate(m)));
+  assert.deepEqual(got, ['a!', 'b!']);
   assert.equal(multis, 1);
-  assert.deepEqual(out.room.map((x) => x.miner), ['b', 'a']);
-  assert.match(out.rejected.find((x) => x.miner === 'd').plan.reason, /read failed/);
-});
-
-test('room is judged at the next block, where the open can land', () => {
-  const live = (state) => ({ fits: state.reservations.every((r) => r.lapsesAt <= state.block) });
-  const state = { block: 100n, reservations: [{ lapsesAt: 101n }] };
-  assert.equal(live(state).fits, false);
-  assert.equal(nextBlockCapacity(state, live).fits, true);
-  assert.equal(nextBlockCapacity({ ...state, block: 99n }, live).fits, false);
-  assert.equal(nextBlockCapacity(undefined, live), undefined);
 });
 
 test('direct tip outbids the usual top bid within the cap', () => {

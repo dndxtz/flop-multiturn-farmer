@@ -2236,7 +2236,7 @@ test('audit 926e792: proof skip, fail-soft mailbox offers', () => {
   // even when the reason contains "not ready".
   assert.ok(spend.includes(
     'e?.channelOpened || (e?.channelOpened !== false && ' +
-    '/Channel dibuka|not ready|tidak kunjung/i.test(msg))'));
+    '/not ready/i.test(msg))'));
   // HIGH: mailbox offers are fail-soft inside the parallel fetch,
   // so one indexer error cannot cancel the other sources.
   assert.ok(spend.includes('rt.offers(identity).catch((e) => {'));
@@ -2319,12 +2319,12 @@ test('max-parallel and slot CLI flags have no upper cap while keeping floor clam
   assert.equal(parseSpendArgs(['--slot', 'abc']).slot, null);
 });
 
-test('open-tip-max-flop CLI flag is optional and clamped to 0..5', () => {
+test('open-tip-max-flop CLI flag is optional and clamped to 0..12', () => {
   assert.equal(parseSpendArgs([]).openTipMaxFlop, null);
   assert.equal(parseSpendArgs(['--open-tip-max-flop', '0']).openTipMaxFlop, 0);
   assert.equal(parseSpendArgs(['--open-tip-max-flop', '1.20']).openTipMaxFlop, 1.2);
   assert.equal(parseSpendArgs(['--open-tip-max-flop', '5']).openTipMaxFlop, 5);
-  assert.equal(parseSpendArgs(['--open-tip-max-flop', '9.5']).openTipMaxFlop, 5);
+  assert.equal(parseSpendArgs(['--open-tip-max-flop', '12.5']).openTipMaxFlop, 12);
   assert.equal(parseSpendArgs(['--open-tip-max-flop', '-2']).openTipMaxFlop, 0);
   assert.equal(parseSpendArgs(['--open-tip-max-flop', 'bad']).openTipMaxFlop, null);
   // Must NOT be required by missingSpendOptions

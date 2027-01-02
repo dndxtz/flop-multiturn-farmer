@@ -577,3 +577,32 @@ test('spend signed-offer open passes offer expiry and falls back to forceOpen in
   // no maxValidBlock, so forceOpen keeps the full configured era.
   assert.match(spend, /forceOpenPlan\(target, opts\)/);
 });
+
+test('prepareMortalOpen signs from a context read ahead, without chain reads', async () => {
+  const { readSigningContext } = await import('../lib/open-transport.mjs');
+  const signed = [];
+  const reader = { rpc: {
+    chain: {
+      getFinalizedHead: async () => '0xhead',
+      getHeader: async (hash) => ({ number: hash ? 1000 : 1003 }),
+    },
+    system: { accountNextIndex: async () => 70 },
+  } };
+  const context = await readSigningContext(reader, '5Agent');
+  assert.deepEqual(context, { head: '0xhead', finalized: 1000n, best: 1003n, nonce: 70n });
+  const api = { // no rpc: any read would throw
+    tx: { computeChannel: { openChannel: () => ({
+      hash: { toHex: () => prepared.txHash }, toU8a: () => prepared.bytes,
+      signAsync: async (_pair, opts) => { signed.push(opts); },
+    }) } },
+    consts: { system: { blockHashCount: 4096 } },
+    registry: { createType: (_name, value) => value },
+  };
+  const out = await prepareMortalOpen({
+    api, pair: { address: '5Agent' }, method: 'openChannel', args: [], eraPeriod: 128n, context,
+    assertFresh: async () => { throw new Error('already checked when the context was read'); },
+  });
+  assert.equal(out.accountNonce, 70n);
+  assert.equal(signed[0].blockHash, '0xhead');
+  assert.deepEqual(signed[0].era, { current: 1000, period: 128 });
+});
