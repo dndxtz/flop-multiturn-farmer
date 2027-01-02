@@ -158,6 +158,22 @@ class DirectSlotTest(unittest.TestCase):
             got = self.sup.direct_candidates(rows, 10.0, set())
             self.assertEqual([m["miner"] for m in got], [B], str(bad))
 
+    def test_slot_miner_list_replaces_the_shared_one(self):
+        self.sup.DIRECT = self.parse(FLOP_DIRECT_MINERS_W0=C)
+        row = {"ready": True, "minEscrowFlop": "6"}
+        rows = [{**row, "miner": m} for m in (A, B, C)]
+
+        def pick(slot):
+            return [m["miner"] for m in
+                    self.sup.direct_candidates(rows, 10.0, set(), slot)]
+        self.assertEqual(pick(0), [C])
+        self.assertEqual(pick(1), [A, B])
+        for bad in ({"FLOP_DIRECT_MINERS_W1": C}, {"FLOP_DIRECT_MINERS_Wx": C},
+                    {"FLOP_DIRECT_MINERS_W0": "0xabc"},
+                    {"FLOP_DIRECT_MINERS_W0": ""}):
+            with self.assertRaises(SystemExit, msg=str(bad)):
+                self.parse(**bad)
+
     def test_open_lock_reports_waiters(self):
         lock = self.sup.open_lock
         with lock:

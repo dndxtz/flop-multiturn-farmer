@@ -126,6 +126,7 @@ export FLOP_FLOPSCAN_SHADOW_MIN_MEDIAN_VOUCHER="<MINIMUM_6H_MEDIAN_PAID_VOUCHER>
 export FLOP_OPEN_MODE="<offer-or-force>"
 export FLOP_DIRECT_SLOTS="<COMMA_SEPARATED_SLOTS_FOR_DIRECT_OPENS>"
 export FLOP_DIRECT_MINERS="<COMMA_SEPARATED_MINER_ADDRESSES>"
+export FLOP_DIRECT_MINERS_W<SLOT>="<OPTIONAL_MINER_ADDRESSES_FOR_ONE_SLOT>"
 export FLOP_DIRECT_MAX_DURATION="<DIRECT_WINDOW_CEILING_BLOCKS_600_TO_14400>"
 export FLOP_DIRECT_MIN_DURATION="<DIRECT_WINDOW_FLOOR_BLOCKS_600_TO_14400>"
 export FLOP_DIRECT_TURNS="<DIRECT_TURN_CEILING>"
@@ -143,7 +144,7 @@ Flopscan shadow evidence is log-only: similar-escrow ends, typical Gn/pace, and 
 
 `FLOP_OPEN_MODE` selects how a fresh channel may open and defaults to `force`: `offer` requires a live signed offer and skips or re-picks a miner when none is available, while `force` probes for signed offers first and then permits a force-open fallback. The `--open-mode <offer|force|direct>` command-line option overrides the environment setting, and invalid values fail closed.
 
-`FLOP_DIRECT_SLOTS` makes the listed slots open long channels with a bare `openChannel` instead, whatever `FLOP_OPEN_MODE` says; without it nothing changes. Each listed slot needs a `FLOP_SLOT_ESCROW_TARGETS` entry, which is the exact escrow it locks. `FLOP_DIRECT_MINERS` is required: only those miners are used, and never an offer or a force-open. Durations are in blocks and default to a window of 10000 to 12000 (about 5 to 6 hours); the other defaults are 240 turns, a 2 FLOP voucher estimate, the `FLOP_OPEN_TIP_FLOP` base tip, and a 240 second watch. Invalid values refuse to start.
+`FLOP_DIRECT_SLOTS` makes the listed slots open long channels with a bare `openChannel` instead, whatever `FLOP_OPEN_MODE` says; without it nothing changes. Each listed slot needs a `FLOP_SLOT_ESCROW_TARGETS` entry, which is the exact escrow it locks. `FLOP_DIRECT_MINERS` is required: only those miners are used, and never an offer or a force-open. `FLOP_DIRECT_MINERS_W<slot>` replaces that list for one slot, for example one with a larger escrow target. Durations are in blocks and default to a window of 10000 to 12000 (about 5 to 6 hours); the other defaults are 240 turns, a 2 FLOP voucher estimate, the `FLOP_OPEN_TIP_FLOP` base tip, and a 240 second watch. Invalid values refuse to start.
 
 A direct slot prepares its miners first (signed session-info proof, model identity, calibration, and an enclave key that at least two other agents' open channels confirm), then watches on-chain capacity on every WSS RPC and opens on the first one with room. Room usually lasts a few seconds and other wallets compete for it. A lost race moves no escrow but still costs the transaction fee plus tip, up to three times per run, so set the tips with that in mind. The tip follows recent `openChannel` tips up to `FLOP_OPEN_TIP_MAX_FLOP`. After the slot stop-loss trips, a direct slot opens nothing for six hours and then gets one new try; it does not fall back to normal opens. For one channel by hand, use `--open-mode direct` with `--miner` or `--miner-candidates` and `--direct-wait <SECONDS>`.
 
@@ -155,7 +156,7 @@ Recovery tip defaults to 0.07 FLOP, settable via `--tip` or `FLOP_RECOVER_TIP_FL
 
 When a positive slot escrow target is configured, its duration and finish-tier settings are also required.
 
-Long-haul sessions are opt-in: `FLOP_TURNS` and `FLOP_MIN_TURNS` (and the matching `--turns` / `--min-turns` flags) accept integers up to 256, and the supervisor spend subprocess budget covers the configured maximum channel duration plus a close allowance. `FLOP_SERVING_MAX_QUEUE` optionally raises or lowers the serving-queue ceiling (`waiting + in_progress`, integer 1..128, default 12) consistently across supervisor picks, calibration enrichment, and the spend pre-sign gate; `waiting` must still be 0, at least 3 slots must be free, utilisation must stay at or below 75%, and the Flopscan gate is unchanged.
+Long-haul sessions are opt-in: `FLOP_TURNS` and `FLOP_MIN_TURNS` (and the matching `--turns` / `--min-turns` flags) accept integers up to 320, and the supervisor spend subprocess budget covers the configured maximum channel duration plus a close allowance. `FLOP_SERVING_MAX_QUEUE` optionally raises or lowers the serving-queue ceiling (`waiting + in_progress`, integer 1..128, default 12) consistently across supervisor picks, calibration enrichment, and the spend pre-sign gate; `waiting` must still be 0, at least 3 slots must be free, utilisation must stay at or below 75%, and the Flopscan gate is unchanged.
 
 Path settings retain local defaults and may be overridden with `FLOP_REPO_DIR`, `FLOP_SUPERVISOR_DIR`, `FLOP_HOME`, `FLOP_FARM_LOG`, `FLOP_SUPERVISOR_LOG`, `FLOP_SEGMENT_DIR`, `FLOP_SUPERVISOR_STATE`, `FLOP_SUPERVISOR_METRICS`, and `FLOP_SUPERVISOR_LOCK`.
 

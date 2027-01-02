@@ -2244,18 +2244,18 @@ test('audit 926e792: proof skip, fail-soft mailbox offers', () => {
 });
 
 
-test('long-haul turns: cap is 256 in plan and CLI parsing', () => {
-  assert.equal(MAX_TURNS_LIMIT, 256);
+test('long-haul turns: cap is 320 in plan and CLI parsing', () => {
+  assert.equal(MAX_TURNS_LIMIT, 320);
   assert.deepEqual(
-    adaptiveTurnPlan({ maxTurns: 256, minTurns: 128, offerMaxTurns: 200 }),
-    { minTurns: 128, maxTurns: 256, effectiveMaxTurns: 200 });
-  assert.equal(adaptiveTurnPlan({ maxTurns: 300, minTurns: 300 }).maxTurns, 256);
-  const opts = parseSpendArgs(['--turns', '256', '--min-turns', '128']);
-  assert.equal(opts.turns, 256);
+    adaptiveTurnPlan({ maxTurns: 320, minTurns: 128, offerMaxTurns: 200 }),
+    { minTurns: 128, maxTurns: 320, effectiveMaxTurns: 200 });
+  assert.equal(adaptiveTurnPlan({ maxTurns: 400, minTurns: 400 }).maxTurns, 320);
+  const opts = parseSpendArgs(['--turns', '320', '--min-turns', '128']);
+  assert.equal(opts.turns, 320);
   assert.equal(opts.minTurns, 128);
-  assert.equal(parseSpendArgs(['--turns', '300']).turns, 256);
+  assert.equal(parseSpendArgs(['--turns', '400']).turns, 320);
   assert.equal(
-    parseSpendArgs(['--turns', '300', '--min-turns', '300']).minTurns, 256);
+    parseSpendArgs(['--turns', '400', '--min-turns', '400']).minTurns, 320);
   // Existing recipes are unchanged.
   assert.equal(parseSpendArgs(['--turns', '24', '--min-turns', '8']).turns, 24);
 });

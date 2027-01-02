@@ -135,11 +135,11 @@ def channel_cost(escrow):
     # reserve gate prices that ceiling, not the quiet-mempool base.
     tip = max(float(OPEN_TIP_FLOP), float(OPEN_TIP_MAX_FLOP or 0))
     return float(escrow) + SIGNED_OFFER_FEE_EST + tip
-MAX_TURNS_LIMIT = 256
+MAX_TURNS_LIMIT = 320
 def parse_turns_env(env):
     """Adaptive turns: FLOP_TURNS is the ceiling, FLOP_MIN_TURNS the
     floor (miner gate + offer filter). The long-haul ceiling is
-    MAX_TURNS_LIMIT (256), mirrored by MAX_TURNS_LIMIT in
+    MAX_TURNS_LIMIT (320), mirrored by MAX_TURNS_LIMIT in
     lib/common.mjs; defaults are unchanged, operators opt in by
     configuring more turns. Allowance/window/tariff brakes still
     stop weaker channels near the floor. Invalid values refuse
@@ -713,15 +713,30 @@ def parse_direct_env(env, max_parallel, targets):
         raise SystemExit(
             "FLOP_DIRECT_SLOTS must list slot numbers that have a "
             f"FLOP_SLOT_ESCROW_TARGETS entry, got: {raw!r}")
-    miners = tuple(dict.fromkeys(
-        m.strip() for m in str(env.get("FLOP_DIRECT_MINERS") or "").split(",")
-        if m.strip()))
-    if not miners or any(
-            not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{47,48}", m) for m in miners):
-        raise SystemExit(
-            "FLOP_DIRECT_MINERS must list miner addresses, comma separated")
+
+    def miner_list(name):
+        miners = tuple(dict.fromkeys(
+            m.strip() for m in str(env.get(name) or "").split(",")
+            if m.strip()))
+        if not miners or any(
+                not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{47,48}", m)
+                for m in miners):
+            raise SystemExit(
+                f"{name} must list miner addresses, comma separated")
+        return miners
+    miners = miner_list("FLOP_DIRECT_MINERS")
+    # FLOP_DIRECT_MINERS_W<slot> replaces the shared list for one slot,
+    # so a larger escrow only goes to miners that can use it.
+    slot_miners = {}
+    for name in env:
+        match = re.fullmatch(r"FLOP_DIRECT_MINERS_W(.*)", name)
+        if not match:
+            continue
+        if match[1] not in {str(s) for s in slots}:
+            raise SystemExit(f"{name} must name a FLOP_DIRECT_SLOTS slot")
+        slot_miners[int(match[1])] = miner_list(name)
     cfg = {
-        "slots": slots, "miners": miners,
+        "slots": slots, "miners": miners, "slotMiners": slot_miners,
         "maxDuration": number("FLOP_DIRECT_MAX_DURATION", 12000, 600, 14400),
         "minDuration": number("FLOP_DIRECT_MIN_DURATION", 10000, 600, 14400),
         "turns": number("FLOP_DIRECT_TURNS", 240, 1, MAX_TURNS_LIMIT),
@@ -770,7 +785,7 @@ def direct_spend_args():
             "--direct-wait", str(DIRECT["wait"])]
 
 
-def direct_candidates(rows, escrow, excluded):
+def direct_candidates(rows, escrow, excluded, slot=None):
     """Listed miners this slot may watch, in configured order. Room is
     not checked here: it lasts seconds, so spend watches the chain
     itself (openDirect in spend_multiturn.mjs)."""
@@ -782,7 +797,8 @@ def direct_candidates(rows, escrow, excluded):
                     and float(m.get("minEscrowFlop")) <= escrow)
         except (TypeError, ValueError):
             return False
-    return [by_miner[m] for m in DIRECT["miners"]
+    miners = DIRECT["slotMiners"].get(slot, DIRECT["miners"])
+    return [by_miner[m] for m in miners
             if m in by_miner and m.lower() not in excluded
             and usable(by_miner[m])][:DIRECT_CANDIDATES]
 def _parse_bounded_int_env(env, name, default, low, high):
@@ -5101,7 +5117,7 @@ def worker(slot):
                     # miners belong to one operator.
                     reserved_ops = set()
                     pool = direct_candidates(
-                        data, escrow_target, reserved_miners | banned)
+                        data, escrow_target, reserved_miners | banned, slot)
                     # While another slot holds the lock its watch has
                     # reserved most of the list: pick after it ends.
                     if (not pool or open_lock.locked()

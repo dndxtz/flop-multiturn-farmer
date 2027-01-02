@@ -206,11 +206,11 @@ class SupervisorStateTest(unittest.TestCase):
             self.sup.parse_turns_env({"FLOP_TURNS": "40", "FLOP_MIN_TURNS": "8"}), (40, 8))
         self.assertEqual(
             self.sup.parse_turns_env(
-                {"FLOP_TURNS": "256", "FLOP_MIN_TURNS": "128"}), (256, 128))
+                {"FLOP_TURNS": "320", "FLOP_MIN_TURNS": "128"}), (320, 128))
 
     def test_turns_env_rejects_invalid(self):
-        for env in ({"FLOP_TURNS": "0"}, {"FLOP_TURNS": "257"},
-                    {"FLOP_TURNS": "256", "FLOP_MIN_TURNS": "257"},
+        for env in ({"FLOP_TURNS": "0"}, {"FLOP_TURNS": "321"},
+                    {"FLOP_TURNS": "320", "FLOP_MIN_TURNS": "321"},
                     {"FLOP_TURNS": "abc"}, {"FLOP_TURNS": "8.5"},
                     {"FLOP_TURNS": "8", "FLOP_MIN_TURNS": "16"},
                     {"FLOP_MIN_TURNS": "0"}):
