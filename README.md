@@ -230,6 +230,8 @@ python3 discord_notify.py
 
 Set `DISCORD_MENTION_USER_ID` to your numeric Discord user ID to be pinged on every message.
 
+`BANNER_RENDERER` is an optional program that receives each alert as JSON on stdin and writes a PNG to stdout; the image is attached to the message, and a failure falls back to the plain embed. `--preview` posts the latest settled channel once.
+
 The webhook URL is a secret: keep it only in `~/.flop-discord.env`, which git ignores.
 
 ## Recovery

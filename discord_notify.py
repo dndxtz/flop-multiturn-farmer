@@ -3,13 +3,14 @@
 
 Config: ~/.flop-discord.env (DISCORD_WEBHOOK_URL, WATCH_WALLETS,
 IDLE_ALERT_MINUTES, optional DISCORD_MENTION_USER_ID,
-WALLET_LINK, NOTIFIER_NAME). State: ~/.flop-discord-state.json.
+WALLET_LINK, NOTIFIER_NAME, BANNER_RENDERER). State: ~/.flop-discord-state.json.
 The webhook URL is a secret: it is never logged or printed.
 """
 import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -76,8 +77,11 @@ def load_config(path=ENV_PATH):
     link = values.get("WALLET_LINK", "")
     if link and not (link.startswith("https://") and "{wallet}" in link):
         raise SystemExit("WALLET_LINK must be an https URL containing {wallet}")
+    renderer = os.path.expanduser(values.get("BANNER_RENDERER", ""))
+    if renderer and not (os.path.isabs(renderer) and os.access(renderer, os.X_OK)):
+        raise SystemExit("BANNER_RENDERER must be the absolute path of a program")
     return {"webhook": webhook, "wallets": wallets, "idle": idle,
-            "mention": mention, "link": link,
+            "mention": mention, "link": link, "renderer": renderer,
             "name": values.get("NOTIFIER_NAME") or "FLOP Discord Notifier"}
 
 
@@ -124,24 +128,60 @@ def voucher_total(address):
         return "unavailable"
 
 
-def send(config, embed):
-    """True when Discord accepted the embed (HTTP 204)."""
+def render_banner(config, banner):
+    """PNG from BANNER_RENDERER (JSON on stdin, PNG on stdout), or None.
+    A separate program keeps image libraries out of this process."""
+    if not config["renderer"] or not banner:
+        return None
+    try:
+        png = subprocess.run(
+            [config["renderer"]], input=json.dumps(banner).encode(),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30, check=True).stdout
+        if png.startswith(b"\x89PNG") and len(png) < 8_000_000:
+            return png
+        log("banner skipped: not a usable PNG")
+    except Exception as e:
+        log(f"banner skipped: {type(e).__name__}")
+    return None
+
+
+def multipart(payload, png):
+    boundary = os.urandom(16).hex()
+    head = (f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"'
+            f"\r\nContent-Type: application/json\r\n\r\n{json.dumps(payload)}\r\n"
+            f'--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; '
+            'filename="banner.png"\r\nContent-Type: image/png\r\n\r\n')
+    return (head.encode() + png + f"\r\n--{boundary}--\r\n".encode(),
+            f"multipart/form-data; boundary={boundary}")
+
+
+def send(config, embed, banner=None):
+    """True when Discord accepted the message."""
     payload = {"embeds": [embed], "allowed_mentions": {"parse": []}}
     # A mention only pings from the message text, never from an embed.
     if config["mention"]:
         payload["content"] = f"<@{config['mention']}>"
         payload["allowed_mentions"]["users"] = [config["mention"]]
-    data = json.dumps(payload).encode()
+    png = render_banner(config, banner)
+    if png:
+        # The banner already carries the numbers.
+        payload["embeds"] = [{**embed, "fields": [],
+                              "image": {"url": "attachment://banner.png"}}]
+        data, content_type = multipart(payload, png)
+    else:
+        data, content_type = json.dumps(payload).encode(), "application/json"
     for _ in range(3):
         try:
             request = urllib.request.Request(
                 config["webhook"], data=data, method="POST",
-                headers={"Content-Type": "application/json",
+                headers={"Content-Type": content_type,
                          "User-Agent": USER_AGENT})
             with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-                if response.status != 204:
+                # 204 for plain JSON; an upload may answer 200.
+                if response.status not in (200, 204):
                     log(f"discord HTTP {response.status}")
-                return response.status == 204
+                return response.status in (200, 204)
         except urllib.error.HTTPError as e:
             log(f"discord HTTP {e.code}")
             if e.code != 429:
@@ -203,6 +243,32 @@ def channel_embed(config, row, label, address):
         ("Channel", short)])
 
 
+def channel_banner(row, label, address, history):
+    """Facts for the optional renderer; unknown values are None."""
+    gn = row.get("aggregateGn")
+    try:
+        blocks = int(row["statusBlockNumber"]) - int(row["openedBlock"])
+    except (KeyError, TypeError, ValueError):
+        blocks = None
+    return {
+        "kind": row["status"], "label": label, "wallet": address,
+        "channel": row["channelId"],
+        "escrow": int(row.get("escrow") or 0) / 1e18,
+        "vouchers": None if gn in (None, "") else int(gn) * VOUCHER_PER_GN,
+        "cap": row.get("capGflopsPerSec"), "blocks": blocks,
+        "payment": row.get("paymentStatus"), "history": history,
+        "total": voucher_total(address) if row["status"] == "settled" else None,
+    }
+
+
+def settled_history(rows):
+    """Vouchers of the latest settled channels, oldest first."""
+    settled = [r for r in rows.values()
+               if r.get("status") == "settled" and r.get("aggregateGn")]
+    settled.sort(key=lambda r: r.get("statusBlockNumber") or 0)
+    return [int(r["aggregateGn"]) * VOUCHER_PER_GN for r in settled[-12:]]
+
+
 def load_state():
     try:
         with open(STATE_PATH, encoding="utf-8") as f:
@@ -240,7 +306,8 @@ def check_wallet(config, state, label, address, now):
                 before in RANK and RANK[status] <= RANK[before]):
             continue
         # Recorded only once delivered, so a failed send is retried.
-        if send(config, channel_embed(config, row, label, address)):
+        if send(config, channel_embed(config, row, label, address),
+                channel_banner(row, label, address, settled_history(rows))):
             seen[cid] = {"status": status, "block": row.get("openedBlock") or 0}
             save_state(state)
             log(f"{label}: {cid[:10]} {before or 'new'} -> {status}")
@@ -262,7 +329,9 @@ def check_wallet(config, state, label, address, now):
             entry["idleSent"] = send(config, make_embed(
                 config,
                 "🟡 IDLE ALERT", YELLOW, label, address,
-                [("Open channels", "0"), ("Idle for", f"{minutes:.0f} min")]))
+                [("Open channels", "0"), ("Idle for", f"{minutes:.0f} min")]),
+                {"kind": "idle", "label": label, "wallet": address,
+                 "minutes": round(minutes), "history": settled_history(rows)})
             if entry["idleSent"]:
                 log(f"{label}: idle alert sent")
     entry["lastOk"] = now
@@ -283,6 +352,19 @@ def main():
         return 0 if ok else 1
     if not config["wallets"]:
         raise SystemExit("WATCH_WALLETS is empty")
+    if "--preview" in sys.argv[1:]:
+        label, address = config["wallets"][0]
+        rows = fetch_channels(address, set())
+        newest = max((r for r in rows.values() if r.get("status") == "settled"),
+                     key=lambda r: r.get("statusBlockNumber") or 0, default=None)
+        if newest is None:
+            raise SystemExit("No settled channel to preview")
+        embed = channel_embed(config, newest, label, address)
+        embed["title"] = "PREVIEW · " + embed["title"]
+        ok = send(config, embed, channel_banner(
+            newest, label, address, settled_history(rows)))
+        print("Preview: " + ("OK" if ok else "FAILED"))
+        return 0 if ok else 1
     lock = open(LOCK_PATH, "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

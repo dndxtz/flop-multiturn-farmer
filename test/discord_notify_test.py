@@ -43,7 +43,8 @@ class NotifyTest(unittest.TestCase):
         rows = sorted(self.rows, key=lambda r: -r["openedBlock"])
         return {"data": rows[offset:offset + notify.PAGE]}
 
-    def send(self, config, embed):
+    def send(self, config, embed, banner=None):
+        self.banner = banner
         if self.accept:
             self.sent.append(embed)
         return self.accept
@@ -75,6 +76,8 @@ class NotifyTest(unittest.TestCase):
         self.rows[0] = channel(1, "settled", aggregateGn="200000000")
         self.assertEqual(self.poll(), ["SETTLED"])
         self.assertIn("+4.0000 vouchers", self.sent[0]["title"])
+        self.assertEqual((self.banner["kind"], self.banner["vouchers"],
+                          self.banner["history"]), ("settled", 4.0, [4.0]))
         self.rows[2] = channel(3, "timedout")
         self.assertEqual(self.poll(), ["TIMEDOUT"])
         self.assertEqual(stat.S_IMODE(os.stat(notify.STATE_PATH).st_mode), 0o600)
@@ -128,7 +131,7 @@ class NotifyTest(unittest.TestCase):
         notify.urllib.request.urlopen = fail
         notify.log = print
         with contextlib.redirect_stdout(out):
-            self.assertFalse(REAL_SEND({"webhook": WEBHOOK, "mention": ""}, {}))
+            self.assertFalse(REAL_SEND({"webhook": WEBHOOK, "mention": "", "renderer": ""}, {}))
         self.assertIn("OSError", out.getvalue())
         self.assertNotIn("Token", out.getvalue())
 
@@ -148,10 +151,38 @@ class NotifyTest(unittest.TestCase):
         notify.urllib.request.urlopen = accept
         user = "1" * 18
         for mention in ("", user):
-            self.assertTrue(REAL_SEND({"webhook": WEBHOOK, "mention": mention}, {}))
+            self.assertTrue(REAL_SEND(
+                {"webhook": WEBHOOK, "mention": mention, "renderer": ""}, {}))
         self.assertNotIn("content", sent[0])
         self.assertEqual(sent[1]["content"], f"<@{user}>")
         self.assertEqual(sent[1]["allowed_mentions"], {"parse": [], "users": [user]})
+
+    def test_banner_is_attached_and_failures_fall_back(self):
+        script = os.path.join(self.dir, "render")
+        config = {"webhook": WEBHOOK, "mention": "", "renderer": script}
+        requests = []
+
+        class Accepted:
+            status = 200
+            __enter__ = lambda self: self
+            __exit__ = lambda self, *error: None
+
+        def accept(request, timeout):
+            requests.append(request)
+            return Accepted()
+        original = notify.urllib.request.urlopen
+        self.addCleanup(setattr, notify.urllib.request, "urlopen", original)
+        notify.urllib.request.urlopen = accept
+        for body in ("printf '\\211PNG-data'", "exit 1", "echo text"):
+            with open(script, "w") as f:
+                f.write(f"#!/bin/sh\ncat >/dev/null\n{body}\n")
+            os.chmod(script, 0o700)
+            embed = {"title": "t", "fields": [1]}
+            self.assertTrue(REAL_SEND(config, embed, {"kind": "open"}))
+        self.assertIn(b"\x89PNG-data", requests[0].data)
+        self.assertIn(b"attachment://banner.png", requests[0].data)
+        for request in requests[1:]:
+            self.assertEqual(json.loads(request.data)["embeds"][0]["fields"], [1])
 
 
 REAL_SEND = notify.send
