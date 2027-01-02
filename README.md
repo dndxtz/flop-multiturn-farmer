@@ -216,6 +216,22 @@ Read-only status:
 node claim_async.mjs --status --address "<YOUR_TESTNET_SS58_ADDRESS>"
 ```
 
+## Discord notifier
+
+`discord_notify.py` is an optional, read-only watcher that runs apart from the farmer and needs only Python 3. Every 60 seconds it reads the public channel API for each listed wallet and posts a Discord embed when a channel opens, starts settling, settles, or times out, and once when a wallet has had no open channel for `IDLE_ALERT_MINUTES`. The first run records existing channels without posting them.
+
+```bash
+cp .flop-discord.env.example ~/.flop-discord.env
+chmod 600 ~/.flop-discord.env
+# Fill in DISCORD_WEBHOOK_URL and WATCH_WALLETS, then:
+python3 discord_notify.py --test
+python3 discord_notify.py
+```
+
+Set `DISCORD_MENTION_USER_ID` to your numeric Discord user ID to be pinged on every message.
+
+The webhook URL is a secret: keep it only in `~/.flop-discord.env`, which git ignores.
+
 ## Recovery
 
 Inspect first:

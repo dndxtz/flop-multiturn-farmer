@@ -30,3 +30,5 @@ segments/
 .flop-supervisor/
 __pycache__/
 miner-outcomes.json
+.flop-discord*
+!.flop-discord.env.example
